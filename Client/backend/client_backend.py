@@ -1,7 +1,5 @@
 """Coordinate signup, local account restoration, and directory reads."""
 
-from ..inspection.demo_capture import freeze
-from collections import OrderedDict
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -10,7 +8,6 @@ from Security.models.group_models.managed_group_state import ManagedGroupState
 from Security.models.key_models.key_package import PrivateKeyPackage
 from Security.models.user import User
 from Security.services.group_services.group_service import GroupService
-from Security.services.group_services.group_service_helpers.epoch_key_schedule import CapturedEpoch
 from Security.services.group_services.group_service_helpers.group_state_codec import decode_epoch_zero, encode_epoch_zero
 from Security.services.group_services.key_services.key_package_service import KeyPackageService, TrustedIdentity
 from Security.services.group_services.key_services.tree_key_service import TreeKeyService
@@ -28,8 +25,6 @@ from ..models.invitations.local_invitation_package import LocalInvitationPackage
 from ..models.invitations.server_invitation import ServerInvitation
 from ..models.invitations.types import InvitationDecision
 from ..models.accounts.user_profile import UserProfile
-from ..inspection.protocol_events import ProtocolFeed, epoch_event
-from ..inspection.protocol_snapshot import ProtocolSnapshot, build_snapshot
 from ..storage.state_store import ClientStateStore
 
 
@@ -46,8 +41,6 @@ class ClientBackend:
         identity_service: IdentityService,
         api_client: ApiClient,
         websocket_url: str,
-        demo_capture: bool = False,
-        protocol_feed: ProtocolFeed | None = None,
     ) -> None:
         self._state_store: ClientStateStore = state_store
         self._identity_service: IdentityService = identity_service
@@ -56,14 +49,10 @@ class ClientBackend:
         self._key_packages: KeyPackageService = KeyPackageService()
         self._groups: GroupService = GroupService(self._key_packages, TreeKeyService())
         self._membership: MembershipService = MembershipService(
-            self._state_store, self._api_client, self._groups, self._key_packages, protocol_feed,
+            self._state_store, self._api_client, self._groups, self._key_packages,
         )
 
-        self._demo_capture: bool = demo_capture
-        self._protocol_feed: ProtocolFeed | None = protocol_feed
-        self._capture_protocol_trace: bool = protocol_feed is not None and protocol_feed.capture_ratchet_steps
-        self._pending_genesis: OrderedDict[str, CapturedEpoch] = OrderedDict()
-        self._chat: ChatService = ChatService(state_store, api_client, self._membership, protocol_feed)
+        self._chat: ChatService = ChatService(state_store, api_client, self._membership)
         self._membership.before_advance = self._chat.drain_closed_epoch
 
     def get_registered_profile(self) -> UserProfile | None:
@@ -100,25 +89,18 @@ class ClientBackend:
         except ValueError:
             raise GroupStateMismatch("The saved account signing key is invalid.") from None
         founder = User(identity.profile.id, identity.profile.display_name, signing_key)
-        captures: list[CapturedEpoch] = []
-        state = self._groups.create_group(
-            founder, title, capture_epoch=captures.append if self._capture_protocol_trace else None,
-        )
+        state = self._groups.create_group(founder, title)
         pending = LocalGroup(GroupSummary(state.group_id, state.title, founder.user_id), encode_epoch_zero(state))
         self._state_store.save_pending_group(pending)
-        if captures:
-            self._pending_genesis[state.group_id] = captures[0]
-            if len(self._pending_genesis) > 64:
-                _ = self._pending_genesis.popitem(last=False)
-        return self._register_group(pending, token, state, identity.profile)
+        return self._register_group(pending, token)
 
     def retry_group_creation(self, group_id: str) -> GroupSummary:
         identity, token = self._registered_identity()
         group = self._owned_group(group_id, identity)
         if group.status == "confirmed":
             return group.summary
-        state = self._decode_group(group, identity)
-        return self._register_group(group, token, state, identity.profile)
+        _ = self._decode_group(group, identity)
+        return self._register_group(group, token)
 
     def restore_group_state(self, group_id: str) -> ManagedGroupState:
         identity, _ = self._registered_identity()
@@ -151,34 +133,6 @@ class ClientBackend:
             return ()
         return tuple(dict.fromkeys(user.websocket_url for user in self._api_client.list_users(token)
                                   if user.profile.id in peers))
-
-    def capture_chat(self, group_id: str) -> tuple[str, str]:
-        if not self._demo_capture:
-            raise ValueError("Inspector demo is disabled.")
-        identity, token = self._registered_identity()
-        state = self._chat.applied_state(identity, group_id)
-        entries = self._api_client.transcript(token, group_id)
-        if self._api_client.archive_status(token, group_id, state.epoch).active_epoch != state.epoch:
-            raise ValueError("Sync the selected group before capturing.")
-        cutoff = max((entry.index for entry in entries), default=0)
-        capture = freeze(state, identity.profile, cutoff)
-        return capture.model_dump_json(), f"Copied demo capture for {state.title} at #{cutoff}."
-
-    def protocol_snapshot(self, group_id: str) -> ProtocolSnapshot | None:
-        with self._state_store.read_transaction():
-            identity = self._state_store.load_identity()
-            if identity is None or identity.api_token is None:
-                return None
-            group = self._state_store.load_group(group_id)
-            if group is None or group.status != "confirmed":
-                return None
-            membership = self._state_store.load_membership(group_id)
-            if membership is None and group.summary.founder_id != identity.profile.id:
-                return None
-            if membership is not None and not membership.active:
-                return None
-            state, roster = self._chat.applied_state_and_roster(identity, group_id)
-        return build_snapshot(state, roster, identity.profile, capture_trace=self._capture_protocol_trace)
 
     def chat_epoch(self, group_id: str) -> int:
         identity, _ = self._registered_identity()
@@ -226,9 +180,7 @@ class ClientBackend:
             raise GroupStateMismatch("The saved founder state does not match the local group.")
         return state
 
-    def _register_group(
-        self, group: LocalGroup, token: str, state: ManagedGroupState, profile: UserProfile,
-    ) -> GroupSummary:
+    def _register_group(self, group: LocalGroup, token: str) -> GroupSummary:
         summary = group.summary
         result = self._api_client.register_group(token, summary.id, summary.name)
         if (result.group_id, result.group_name, result.founder_user_id) != (
@@ -238,13 +190,6 @@ class ClientBackend:
         if result.current_epoch != 0:
             raise GroupStateMismatch("The server group has advanced beyond the saved epoch-zero state.")
         self._state_store.confirm_group(summary.id, summary.founder_id)
-        captured = self._pending_genesis.pop(summary.id, None)
-        if self._protocol_feed is not None and captured is not None:
-            roster = (profile.id,)
-            snapshot = build_snapshot(state, roster, profile, capture_trace=True, captured_epoch=captured)
-            self._protocol_feed.publish(epoch_event(
-                summary.id, None, state.epoch, None, snapshot, None, roster, client_id=profile.id,
-            ))
         return summary
 
     def invite_user(self, group_id: str, user_id: str) -> ServerInvitation:

@@ -8,27 +8,25 @@ import run_all_tests as runner
 
 
 def test_main_selects_all_suites_and_propagates_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    commands: list[tuple[Path, tuple[str, ...]]] = []
+    commands: list[tuple[str, ...]] = []
 
-    def check(label: str, command: Sequence[str], env: Mapping[str, str], *, cwd: Path = runner.ROOT) -> bool:
-        commands.append((cwd, tuple(command)))
+    def check(label: str, command: Sequence[str], env: Mapping[str, str]) -> bool:
+        commands.append(tuple(command))
         assert env["RUN_POSTGRES_TESTS"] == "0"
         assert "SERVER_DATABASE_URL" not in env
-        return label != "Inspector frontend tests"
+        return label != "repository-wide BasedPyright"
 
     def database_suites(env: Mapping[str, str]) -> bool:
-        return check("PostgreSQL tests", [*runner.PYTEST, "Server/tests", "Inspector/backend/tests"], env)
+        return check("PostgreSQL tests", [*runner.PYTEST, "Server/tests"], env)
 
     monkeypatch.setenv("SERVER_DATABASE_URL", "developer-db")
     monkeypatch.setattr(runner, "check", check)
     monkeypatch.setattr(runner, "run_database_suites", database_suites)
     assert runner.main() == 1
     assert commands == [
-        (runner.ROOT, (*runner.PYTEST, "tests", "Client/tests", "Security/tests")),
-        (runner.ROOT, (*runner.PYTEST, "Server/tests", "Inspector/backend/tests")),
-        (runner.FRONTEND, ("npm", "test")),
-        (runner.FRONTEND, ("npm", "run", "build")),
-        (runner.ROOT, (runner.PYTEST[0], "-m", "basedpyright", ".")),
+        (*runner.PYTEST, "tests", "Client/tests", "Security/tests"),
+        (*runner.PYTEST, "Server/tests"),
+        (runner.PYTEST[0], "-m", "basedpyright", "--pythonpath", runner.PYTEST[0]),
     ]
 
 
@@ -45,7 +43,7 @@ def test_database_readiness_and_cleanup(
             return ""
         project = command[command.index("--project-name") + 1]
         project_names.append(project)
-        assert project.startswith("6200-tests-") and project != "developer-demo"
+        assert project.startswith("group-chat-tests-") and project != "developer-deployment"
         assert env["COMPOSE_PROJECT_NAME"] == project
         assert env["CHAT_APP_PASSWORD"] != "developer-password"
         env_file = Path(command[command.index("--env-file") + 1])
@@ -72,7 +70,7 @@ def test_database_readiness_and_cleanup(
         return ""
 
     def check(_label: str, command: Sequence[str], env: Mapping[str, str]) -> bool:
-        assert tuple(command[-2:]) == runner.DATABASE_SUITES
+        assert tuple(command[-1:]) == runner.DATABASE_SUITES
         if env["RUN_POSTGRES_TESTS"] == "1":
             assert env["SERVER_DATABASE_URL"].endswith("@127.0.0.1:45123/chat_demo")
             assert env["SERVER_MIGRATION_TEST_URL"].endswith("@127.0.0.1:45123/chat_demo_migration_test")
@@ -84,7 +82,7 @@ def test_database_readiness_and_cleanup(
     monkeypatch.setattr(runner, "compose", compose)
     monkeypatch.setattr(runner, "check", check)
     assert runner.run_database_suites({
-        "COMPOSE_PROJECT_NAME": "developer-demo", "CHAT_APP_PASSWORD": "developer-password", "RUN_POSTGRES_TESTS": "0",
+        "COMPOSE_PROJECT_NAME": "developer-deployment", "CHAT_APP_PASSWORD": "developer-password", "RUN_POSTGRES_TESTS": "0",
     }) == (failure is None)
     assert len(set(project_names)) == 1
     assert all(not path.exists() for path in temp_paths)
@@ -100,7 +98,7 @@ def test_missing_docker_reports_required_live_suites_blocked(
         raise FileNotFoundError("docker")
 
     def check(_label: str, command: Sequence[str], env: Mapping[str, str]) -> bool:
-        assert tuple(command[-2:]) == runner.DATABASE_SUITES
+        assert tuple(command[-1:]) == runner.DATABASE_SUITES
         assert env["RUN_POSTGRES_TESTS"] == "0"
         return True
 
@@ -108,5 +106,5 @@ def test_missing_docker_reports_required_live_suites_blocked(
     monkeypatch.setattr(runner, "check", check)
     assert not runner.run_database_suites({"RUN_POSTGRES_TESTS": "0"})
     error = capsys.readouterr().err
-    assert "BLOCKED: Server and Inspector PostgreSQL tests" in error
+    assert "BLOCKED: Server PostgreSQL tests" in error
     assert "python run_all_tests.py" in error

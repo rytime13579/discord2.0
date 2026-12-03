@@ -5,7 +5,6 @@ COPY requirements.txt /tmp/server-requirements.txt
 RUN python -m pip install --no-cache-dir -r /tmp/server-requirements.txt
 COPY Server/ Server/
 COPY Security/ Security/
-COPY demo_config.py .
 RUN chmod -R a+rX /app/Server /app/Security
 USER 10001:10001
 EXPOSE 8000

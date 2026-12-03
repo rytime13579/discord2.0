@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the repository's Python and Inspector frontend checks."""
+"""Run the repository's Python tests and type checks."""
 
 import os
 import subprocess
@@ -12,16 +12,15 @@ from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parent
-FRONTEND = ROOT / "Inspector" / "frontend"
 PYTEST = (sys.executable, "-m", "pytest", "-q", "-ra")
 LOCAL_SUITES = ("tests", "Client/tests", "Security/tests")
-DATABASE_SUITES = ("Server/tests", "Inspector/backend/tests")
+DATABASE_SUITES = ("Server/tests",)
 
 
-def check(label: str, command: Sequence[str], env: Mapping[str, str], *, cwd: Path = ROOT) -> bool:
+def check(label: str, command: Sequence[str], env: Mapping[str, str]) -> bool:
     print(f"Running {label}", flush=True)
     try:
-        status = subprocess.run(command, cwd=cwd, env=env, check=False).returncode
+        status = subprocess.run(command, cwd=ROOT, env=env, check=False).returncode
     except OSError as error:
         print(f"{label} could not run: {error}", file=sys.stderr, flush=True)
         return False
@@ -41,11 +40,11 @@ def compose(
 
 
 def run_database_suites(env: Mapping[str, str]) -> bool:
-    project = f"6200-tests-{uuid4().hex}"
-    # An explicit env file and Compose project keep the demo's configuration out of this run.
+    project = f"group-chat-tests-{uuid4().hex}"
+    # An explicit env file and Compose project keep the local deployment's configuration out of this run.
     docker_env = dict(env, POSTGRES_PASSWORD=token_hex(24), CHAT_APP_PASSWORD=token_hex(24),
-                      COMPOSE_PROJECT_NAME=project, ENABLE_DEMO="false", DEMO_KEY="", SERVER_DEMO_IDENTITIES="[]")
-    with TemporaryDirectory(prefix="6200-tests-") as directory:
+                      COMPOSE_PROJECT_NAME=project)
+    with TemporaryDirectory(prefix="group-chat-tests-") as directory:
         env_file = Path(directory) / "test.env"
         _ = env_file.write_text("", encoding="utf-8")
         override = Path(directory) / "ports.yaml"
@@ -76,7 +75,7 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as error:
             blocked = True
             print(
-                "BLOCKED: Server and Inspector PostgreSQL tests require Docker Compose and a ready database. "
+                "BLOCKED: Server PostgreSQL tests require Docker Compose and a ready database. "
                 + f"Check `docker compose version` and `docker info`, then rerun `python run_all_tests.py`. {error}",
                 file=sys.stderr, flush=True,
             )
@@ -84,7 +83,7 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
             app_url = f"postgresql+psycopg://chat_demo_app:{docker_env['CHAT_APP_PASSWORD']}@{address}"
             live_env = dict(env, RUN_POSTGRES_TESTS="1", SERVER_DATABASE_URL=f"{app_url}/chat_demo",
                             SERVER_MIGRATION_TEST_URL=f"{app_url}/chat_demo_migration_test")
-            passed = check("Server and Inspector tests with PostgreSQL", [*PYTEST, *DATABASE_SUITES], live_env)
+            passed = check("Server tests with PostgreSQL", [*PYTEST, *DATABASE_SUITES], live_env)
         finally:
             if started:
                 try:
@@ -93,21 +92,18 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
                     print(f"Cleanup failed for the test project {project}: {error}", file=sys.stderr, flush=True)
                     cleaned = False
         if blocked:
-            _ = check("Server and Inspector tests without PostgreSQL", [*PYTEST, *DATABASE_SUITES], env)
+            _ = check("Server tests without PostgreSQL", [*PYTEST, *DATABASE_SUITES], env)
         return passed and cleaned
 
 
 def main() -> int:
     env = dict(os.environ, RUN_POSTGRES_TESTS="0")
-    for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_DEMO_IDENTITIES",
-                "SERVER_PUBLIC_SIGNUP_ENABLED", "ENABLE_DEMO", "DEMO_KEY"):
+    for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_PUBLIC_SIGNUP_ENABLED"):
         _ = env.pop(key, None)
     results = [
         check("runner, Client and Security Python tests", [*PYTEST, *LOCAL_SUITES], env),
         run_database_suites(env),
-        check("Inspector frontend tests", ["npm", "test"], env, cwd=FRONTEND),
-        check("Inspector production build and TypeScript", ["npm", "run", "build"], env, cwd=FRONTEND),
-        check("repository-wide BasedPyright", [sys.executable, "-m", "basedpyright", "."], env),
+        check("repository-wide BasedPyright", [sys.executable, "-m", "basedpyright", "--pythonpath", sys.executable], env),
     ]
     return 0 if all(results) else 1
 

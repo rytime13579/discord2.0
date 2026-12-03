@@ -1,10 +1,9 @@
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import ChatGroup, EpochMember, GroupEpoch, Message
-from ..schemas.demo_group import DemoGroup
 from ..schemas.archive_receipt import ArchiveReceipt
 from ..schemas.archived_message_response import ArchivedMessageResponse
 from ..schemas.encrypted_message_upload import EncryptedMessageUpload
@@ -102,18 +101,3 @@ def retrieve(db: Session, group_id: str, index: int, caller: str) -> ArchivedMes
         if message is None:
             raise ArchiveNotFound("Unknown transcript entry")
         return ArchivedMessageResponse.model_validate(message, from_attributes=True)
-
-def demo_groups(db: Session) -> list[DemoGroup]:
-    epoch = select(func.max(GroupEpoch.epoch)).where(GroupEpoch.group_id == ChatGroup.group_id).scalar_subquery()
-    query = select(ChatGroup.group_id, ChatGroup.group_name, epoch.label("active_epoch"),
-                   (ChatGroup.next_transcript_index - 1).label("last_transcript_index")).order_by(ChatGroup.group_id)
-    with db.begin():
-        return [DemoGroup.model_validate(row) for row in db.execute(query).mappings()]
-
-
-def demo_transcript(db: Session, group_id: str) -> list[ArchivedMessageResponse]:
-    with db.begin():
-        if db.get(ChatGroup, group_id) is None:
-            raise ArchiveNotFound("Unknown group")
-        query = select(Message).where(Message.group_id == group_id).order_by(Message.transcript_index)
-        return [ArchivedMessageResponse.model_validate(row, from_attributes=True) for row in db.scalars(query)]

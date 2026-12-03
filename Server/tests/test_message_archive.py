@@ -51,7 +51,7 @@ def test_routes_authentication_and_validation(client: TestClient) -> None:
     assert "put" in schema.json()["paths"][base + "/{message_ref}"]
     assert "get" in schema.json()["paths"][base + "/{message_ref}"]
     path = f"{MESSAGES}/{FIRST}"
-    for headers in ({}, auth("invalid")):
+    for headers in ({}, auth("invalid"), {"X-Demo-Key": "legacy-demo-key"}):
         assert client.put(path, headers=headers, json=packet()).status_code == 401
         assert client.get(MESSAGES, headers=headers).status_code == 401
         assert client.get(MESSAGES + "/1", headers=headers).status_code == 401

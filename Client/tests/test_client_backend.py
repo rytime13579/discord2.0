@@ -309,18 +309,17 @@ def test_failed_token_write_keeps_identity_pending(store: ClientStateStore, tmp_
 
 
 def test_directory_uses_saved_token_and_excludes_self_by_id(store: ClientStateStore) -> None:
-    profile = UserProfile("self", _NAME)
+    profile = _register_account(store, "self")
     same_name = UserProfile("z-peer", _NAME)
     other = UserProfile("a-peer", "Alice")
-    identity = IdentityService.create_pending_identity(profile)
-    store.save_pending_identity(identity)
-    store.save_registered_identity(profile.id, _TOKEN)
+    identity = store.load_identity()
+    assert identity is not None
+    public_key = b64encode(IdentityService.public_key_bytes(identity)).decode("ascii")
 
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
         assert request.url.path == "/api/users"
         assert request.headers["Authorization"] == f"Bearer {_TOKEN}"
-        public_key = b64encode(IdentityService.public_key_bytes(identity)).decode("ascii")
         return httpx.Response(200, json=[
             {"user_id": user.id, "display_name": user.display_name, "websocket_url": _URL,
              "signing_public_key_b64": public_key}
@@ -341,9 +340,7 @@ def test_directory_requires_token_before_making_request(store: ClientStateStore,
 
 
 def test_directory_401_preserves_registered_identity(store: ClientStateStore) -> None:
-    profile = UserProfile("self", _NAME)
-    store.save_pending_identity(IdentityService.create_pending_identity(profile))
-    store.save_registered_identity(profile.id, _TOKEN)
+    profile = _register_account(store, "self")
     saved = store.load_identity()
 
     with _backend(store, lambda _request: httpx.Response(401)) as backend:
@@ -356,11 +353,18 @@ def test_directory_401_preserves_registered_identity(store: ClientStateStore) ->
     assert store.load_identity() == saved
 
 
-def _save_account(store: ClientStateStore) -> UserProfile:
-    profile = UserProfile("founder", _NAME)
+def _register_account(store: ClientStateStore, user_id: str = "founder") -> UserProfile:
+    profile = UserProfile(user_id, _NAME)
     store.save_pending_identity(IdentityService.create_pending_identity(profile))
-    store.save_registered_identity(profile.id, _TOKEN)
-    return profile
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _CHALLENGES:
+            return _challenge(_FIRST_ID, _NONCE)
+        assert request.url.path == _REGISTRATIONS
+        return _registered(_body(request))
+
+    with _backend(store, respond) as backend:
+        return backend.register(_NAME)
 
 
 def _group_response(group: GroupSummary, **overrides: object) -> httpx.Response:
@@ -385,7 +389,7 @@ def test_lost_group_response_retries_original_snapshot_and_restores_offline(tmp_
         return _group_response(row.summary)
 
     with closing(ClientStateStore(tmp_path)) as store, _backend(store, handle) as backend:
-        _ = _save_account(store)
+        _ = _register_account(store)
         with pytest.raises(ApiTransportError):
             _ = backend.create_group("  Équipe  ")
         pending, = backend.list_pending_groups()
@@ -411,7 +415,7 @@ def test_lost_group_response_retries_original_snapshot_and_restores_offline(tmp_
     ("founder_user_id", "wrong-founder"), ("current_epoch", 1),
 ])
 def test_group_registration_mismatch_leaves_pending(store: ClientStateStore, field: str, value: object) -> None:
-    profile = _save_account(store)
+    profile = _register_account(store)
 
     def handle(request: httpx.Request) -> httpx.Response:
         group = GroupSummary(request.url.path.rsplit("/", 1)[-1], "Title", profile.id)
@@ -425,7 +429,7 @@ def test_group_registration_mismatch_leaves_pending(store: ClientStateStore, fie
 
 
 def test_group_retry_validates_saved_metadata_before_http(store: ClientStateStore) -> None:
-    _ = _save_account(store)
+    _ = _register_account(store)
     with _backend(store, lambda _request: httpx.Response(409)) as backend:
         with pytest.raises(ApiHttpError) as error:
             _ = backend.create_group("Title")
@@ -442,7 +446,7 @@ def test_group_retry_validates_saved_metadata_before_http(store: ClientStateStor
 
 
 def test_failed_group_confirmation_keeps_pending_snapshot(store: ClientStateStore, tmp_path: Path) -> None:
-    profile = _save_account(store)
+    profile = _register_account(store)
     with closing(sqlite3.connect(tmp_path / "client.sqlite")) as connection, connection:
         _ = connection.execute("""
             CREATE TRIGGER fail_confirmation AFTER UPDATE ON local_group
@@ -461,7 +465,7 @@ def test_failed_group_confirmation_keeps_pending_snapshot(store: ClientStateStor
 
 
 def test_invite_requires_confirmed_owned_group_and_another_user(store: ClientStateStore) -> None:
-    profile = _save_account(store)
+    profile = _register_account(store)
     store.save_pending_group(LocalGroup(GroupSummary("own", "Title", profile.id), b"snapshot"))
     store.save_pending_group(LocalGroup(GroupSummary("other", "Title", "other-founder"), b"snapshot"))
     store.confirm_group("other", "other-founder")
@@ -477,7 +481,7 @@ def test_invite_requires_confirmed_owned_group_and_another_user(store: ClientSta
 
 @pytest.mark.parametrize("mismatch", [None, "group_id", "group_name", "inviter_user_id", "invitee_user_id"])
 def test_invitation_uses_saved_token_and_validates_response(store: ClientStateStore, mismatch: str | None) -> None:
-    profile = _save_account(store)
+    profile = _register_account(store)
     store.save_pending_group(LocalGroup(GroupSummary("own", "Title", profile.id), b"snapshot"))
     store.confirm_group("own", profile.id)
 
@@ -556,7 +560,7 @@ def test_acceptance_saves_package_and_recovers_after_lost_response(
         return httpx.Response(200, json=_decision_response("founder", server_status))
 
     with closing(ClientStateStore(tmp_path)) as store, _backend(store, handle) as backend:
-        _ = _save_account(store)
+        _ = _register_account(store)
         with pytest.raises(ApiTransportError):
             _ = backend.respond_to_invitation(_FIRST_ID, "accept")
         assert len(submitted) == 1
@@ -580,7 +584,7 @@ def test_acceptance_saves_package_and_recovers_after_lost_response(
 
 
 def test_failed_local_save_never_sends_decision_request(store: ClientStateStore, tmp_path: Path) -> None:
-    profile = _save_account(store)
+    profile = _register_account(store)
     with closing(sqlite3.connect(tmp_path / "client.sqlite")) as connection, connection:
         _ = connection.execute("""
             CREATE TRIGGER fail_package_save AFTER INSERT ON local_invitation_package
@@ -598,7 +602,7 @@ def test_failed_local_save_never_sends_decision_request(store: ClientStateStore,
 
 
 def test_decline_creates_no_package_and_is_idempotent(store: ClientStateStore) -> None:
-    profile = _save_account(store)
+    profile = _register_account(store)
     current: ServerInvitationStatus = "pending"
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -615,7 +619,7 @@ def test_decline_creates_no_package_and_is_idempotent(store: ClientStateStore) -
 
 
 def test_outgoing_invitation_cannot_be_decided(store: ClientStateStore) -> None:
-    profile = _save_account(store)
+    profile = _register_account(store)
 
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"

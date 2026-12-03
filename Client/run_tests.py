@@ -1,7 +1,5 @@
 """Run the client test suite with the active Python environment's pytest.
 
-test_prototype_backend.py exercises the in-memory chat backend, including
-signup, invitations, delayed joins, messaging, and member removal.
 test_state_store.py uses pytest's tmp_path to exercise SQLite initialization,
 identity persistence, registration retries, rejected writes, and rollback.
 test_identity_service.py covers Ed25519 key generation, signup proof encoding
@@ -37,7 +35,7 @@ notification failures, and archive catch-up across rotation.
 Configured startup tests cover first registration, saved identity restore,
 and offline pending signup recovery.
 
-The suite uses loopback sockets and requires neither a display nor a deployed server.
+The suite uses loopback sockets and requires no deployed server. Tk window tests skip when no display is available.
 """
 
 import subprocess

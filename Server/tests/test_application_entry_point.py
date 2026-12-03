@@ -2,9 +2,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from secrets import token_urlsafe
 
-import pytest
 from fastapi.testclient import TestClient
 from starlette.routing import Match
 from starlette.types import Scope
@@ -14,10 +12,12 @@ from Server.main import app
 from Server.routes.router import router
 
 
-def test_app_starts_without_server_settings() -> None:
+def test_app_starts_without_server_or_demo_settings() -> None:
     env = os.environ.copy()
-    for name in ("SERVER_DATABASE_URL", "SERVER_DEMO_IDENTITIES", "ENABLE_DEMO", "DEMO_KEY"):
-        _ = env.pop(name, None)
+    _ = env.pop("SERVER_DATABASE_URL", None)
+    for name in tuple(env):
+        if name == "ENABLE_DEMO" or name.startswith(("DEMO_", "INSPECTOR_", "SERVER_DEMO_", "SERVER_INSPECTOR_")):
+            _ = env.pop(name)
 
     code = """
             from fastapi.testclient import TestClient
@@ -38,33 +38,13 @@ def test_aggregate_router_uses_api_prefix() -> None:
     assert router.prefix == "/api"
 
 
-@pytest.mark.parametrize("key", [None, " \t "])
-def test_app_rejects_blank_demo_key_at_startup(monkeypatch: pytest.MonkeyPatch, key: str | None) -> None:
-    monkeypatch.setenv("ENABLE_DEMO", " TRUE ")
-    if key is None:
-        monkeypatch.delenv("DEMO_KEY", raising=False)
-    else:
-        monkeypatch.setenv("DEMO_KEY", key)
-    with pytest.raises(ValueError, match="DEMO_KEY must be nonblank"), TestClient(app):
-        pytest.fail("The API started with a blank demo key.")
-
-
-def test_app_rejects_invalid_demo_switch_without_disclosing_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    key = token_urlsafe()
-    monkeypatch.setenv("ENABLE_DEMO", "yes")
-    monkeypatch.setenv("DEMO_KEY", key)
-    with pytest.raises(ValueError, match="ENABLE_DEMO must be true or false") as error, TestClient(app):
-        pytest.fail("The API started with an invalid demo switch.")
-    assert key not in str(error.value)
-
-
 def test_docs_returns_html() -> None:
     with TestClient(app) as client:
         response = client.get("/docs")
 
     assert response.status_code == 200
     assert response.headers["content-type"].split(";")[0] == "text/html"
-    assert "<title>6200 Foward-Secure Group Messaging - Swagger UI</title>" in response.text
+    assert "<title>Forward-Secure Group Chat - Swagger UI</title>" in response.text
 
 
 def test_openapi_exposes_title_and_paths() -> None:
@@ -72,7 +52,7 @@ def test_openapi_exposes_title_and_paths() -> None:
         response = client.get("/openapi.json")
 
     assert response.status_code == 200
-    assert response.json()["info"]["title"] == "6200 Foward-Secure Group Messaging"
+    assert response.json()["info"]["title"] == "Forward-Secure Group Chat"
     assert isinstance(response.json()["paths"], dict)
 
 

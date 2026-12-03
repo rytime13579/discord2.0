@@ -14,7 +14,7 @@ from Security.services.group_services.key_services.key_package_service import (
     KeyPackageService, TrustedIdentity,
 )
 from Security.services.group_services.key_services.tree_key_service import TreeKeyService
-from Security.services.message_services.message_service import CapturedRatchetStep, MessageService, RatchetStep
+from Security.services.message_services.message_service import MessageService, RatchetStep
 
 
 Chat = tuple[GroupService, MessageService, list[User], str]
@@ -68,57 +68,44 @@ def rotate(groups: GroupService, members: list[User], gid: str) -> SignedCommit:
     return result.commit
 
 
-def test_capture_records_the_verified_ratchet_step_once(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ratchet_advances_only_after_signature_verification(chat: Chat, monkeypatch: pytest.MonkeyPatch) -> None:
     _, messages, (alice, bob, charlie), gid = chat
-    sender, receiver, unobserved = (managed(peer, gid) for peer in (alice, bob, charlie))
+    sender, receiver, other = (managed(peer, gid) for peer in (alice, bob, charlie))
     leaf = sender.own_leaf_index
-    initial = messages.current_receive_chains(sender)[leaf]
-    assert initial is not None
-    steps: list[CapturedRatchetStep] = []
+    initial: list[SenderRatchet] = []
     derived: list[RatchetStep] = []
     advance = messages.advance_ratchet
 
     def count_derivation(ratchet: SenderRatchet) -> RatchetStep:
+        initial.append(ratchet)
         step = advance(ratchet)
         derived.append(step)
         return step
 
     monkeypatch.setattr(messages, "advance_ratchet", count_derivation)
-    packet = messages.encrypt(alice, sender, "Verified message", capture_step=steps.append)
-    assert len(derived) == len(steps) == 1
-    sent = steps[0]
+    packet = messages.encrypt(alice, sender, "Verified message")
+    assert len(derived) == 1 and initial[0].next_generation == 0
 
-    # Sender metadata and AES authentication still pass with the wrong public signing key.
     keys = list(receiver.member_signing_keys)
     keys[leaf] = charlie.signing_key.public_key().public_bytes_raw()
     with monkeypatch.context() as wrong_signer:
         wrong_signer.setattr(receiver, "member_signing_keys", tuple(keys))
         with pytest.raises(InvalidSignature):
-            _ = messages.decrypt_with_sender(receiver, packet, capture_step=steps.append)
+            _ = messages.decrypt_with_sender(receiver, packet)
     assert receiver.epoch_message_count == 0
-    assert len(derived) == 2 and len(steps) == 1
+    assert receiver.get_sender_ratchet(leaf) is None
+    assert len(derived) == 2
 
-    assert messages.decrypt_with_sender(receiver, packet, capture_step=steps.append) == (leaf, "Verified message")
-    assert messages.decrypt(unobserved, packet) == "Verified message"
-    assert len(derived) == 4 and len(steps) == 2
-    captures_match = sent == steps[1]
-    assert captures_match
-    input_matches = sent.input_chain_secret == initial.chain_secret and sent.generation == initial.next_generation
-    assert input_matches
-    assert sent.generation == 0 and sent.next_generation == 1
-    key_matches = sent.message_key.key == derived[0].message_key
-    assert key_matches
-    secrets = sender.epoch_secrets
-    assert secrets is not None
-    assert messages.open_with_message_key(
-        packet, sender.transcript_hash, secrets.sender_data_secret, sender.require_active_signing_key, sent.message_key,
-    ) == "Verified message"
-    assert sender.get_sender_ratchet(leaf) is derived[0].next_ratchet
-    for state in (sender, receiver, unobserved):
+    assert messages.decrypt_with_sender(receiver, packet) == (leaf, "Verified message")
+    assert messages.decrypt(other, packet) == "Verified message"
+    assert len(derived) == 4
+    assert all(chain.chain_secret == initial[0].chain_secret and chain.next_generation == 0 for chain in initial)
+    assert all(step.message_key == derived[0].message_key and step.nonce == derived[0].nonce for step in derived)
+    expected_chain = derived[0].next_ratchet.chain_secret
+    for state in (sender, receiver, other):
         chain = state.get_sender_ratchet(leaf)
         assert chain is not None
-        output_matches = (chain.chain_secret, chain.next_generation) == (sent.next_chain_secret, sent.next_generation)
-        assert output_matches
+        assert chain.chain_secret == expected_chain and chain.next_generation == 1
         assert state.epoch_message_count == 1
 
 

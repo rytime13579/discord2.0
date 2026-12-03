@@ -1,6 +1,7 @@
 import os
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,15 +13,20 @@ from sqlalchemy import Engine, create_engine, func, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
+from Client.identity.service import IdentityService
+from Client.models.accounts.local_identity import LocalIdentity
+from Client.models.accounts.user_profile import UserProfile
 from Security.models.key_models.key_package import PublicKeyPackage
 from Security.models.user import User as ClientUser
 from Security.services.group_services.key_services.key_package_service import KeyPackageService
 from Server.core import dependencies
 from Server.core.database import Base
 from Server.main import app
-from Server.models import ApiCredential, KeyPackage, User
-from Server.models.api_credential import digest_api_token
+from Server.models import KeyPackage
 from Server.schemas.public_key_package import PublicKeyPackagePayload, encode_binary
+from Server.schemas.registration_challenge_request import RegistrationChallengeRequest
+from Server.schemas.registration_request import RegistrationRequest
+from Server.services import registration
 
 
 @pytest.fixture
@@ -84,22 +90,45 @@ def client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[TestClient]:
     factory = sessionmaker(engine)
-    with factory.begin() as db:
+    with factory() as db:
         for account in (alice, bob):
-            seed_account(db, account.user_id, account.signing_key.public_key().public_bytes_raw(),
-                         "test-" + account.user_id)
+            register_test_account(db, account)
     monkeypatch.setattr(dependencies, "get_session_factory", lambda: factory)
     with TestClient(app) as c:
         yield c
 
 
-def seed_account(db: Session, user_id: str, public_key: bytes, token: str) -> None:
-    db.add(User(
-        user_id=user_id, display_name=user_id.title(), websocket_url="ws://localhost:5555",
-        signing_public_key=public_key,
+class _SQLiteRegistrationClock:
+    @staticmethod
+    def now(_timezone: tzinfo | None = None) -> datetime:
+        return datetime.now(UTC).replace(tzinfo=None)
+
+
+def register_test_account(db: Session, account: ClientUser) -> None:
+    """Register a test-owned identity with the token expected by the route tests."""
+    profile = UserProfile(account.user_id, account.display_name)
+    identity = LocalIdentity(profile, account.signing_key.private_bytes_raw())
+    public_key = IdentityService.public_key_bytes(identity)
+    challenge = registration.issue(db, RegistrationChallengeRequest(
+        user_id=profile.id, signing_public_key_b64=public_key,
     ))
-    db.flush()
-    db.add(ApiCredential(user_id=user_id, token_digest=digest_api_token(token)))
+    url = "ws://localhost:5555"
+    signature = IdentityService.sign_registration_proof(identity, challenge.challenge_id, challenge.challenge_b64, url)
+    token = "test-" + profile.id
+
+    def issue_test_token(_size: int) -> str:
+        return token
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(registration, "token_urlsafe", issue_test_token)
+        if db.get_bind().dialect.name == "sqlite":
+            # SQLite drops timezone information when it reloads the challenge.
+            patch.setattr(registration, "datetime", _SQLiteRegistrationClock)
+        result = registration.register(db, RegistrationRequest(
+            user_id=profile.id, display_name=profile.display_name, websocket_url=url,
+            signing_public_key_b64=public_key, challenge_id=challenge.challenge_id, proof_signature_b64=signature,
+        ))
+    assert result.api_token == token
 
 
 def auth(user: str) -> dict[str, str]:

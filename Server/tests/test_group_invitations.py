@@ -21,7 +21,7 @@ from Server.services import groups, invitation
 
 from .test_public_registration import SIGNUP, signed_request
 from .test_user_directory_and_key_packages import (
-    alice as alice, auth, bob as bob, client as client, engine as engine, seed_account,
+    alice as alice, auth, bob as bob, client as client, engine as engine, register_test_account,
 )
 
 pytestmark = pytest.mark.parametrize("engine", ["postgres"], indirect=True)
@@ -120,8 +120,8 @@ def test_end_to_end_invitation(client: TestClient, bob: ClientUser, engine: Engi
 
 
 def test_access_validation_and_legacy_claim_cutover(client: TestClient, engine: Engine, bob: ClientUser) -> None:
-    with Session(engine) as db, db.begin():
-        seed_account(db, "charlie", bytes(32), "test-charlie")
+    with Session(engine) as db:
+        register_test_account(db, ClientUser("charlie", "Charlie"))
     new_group(client)
     assert invite(client, caller="bob").status_code == 403
     assert invite(client, invitee="missing").status_code == 404
@@ -220,8 +220,8 @@ def test_decline_expiry_and_resume(client: TestClient, engine: Engine, bob: Clie
 
 def test_epoch_conflicts_preserve_state(client: TestClient, engine: Engine, bob: ClientUser) -> None:
     charlie = ClientUser("charlie", "Charlie")
-    with Session(engine) as db, db.begin():
-        seed_account(db, charlie.user_id, charlie.signing_key.public_key().public_bytes_raw(), "test-charlie")
+    with Session(engine) as db:
+        register_test_account(db, charlie)
     new_group(client)
     new_group(client, "other")
     wrong_group = claimed_invitation(client, "other", bob)

@@ -1,8 +1,6 @@
 import os
-from base64 import b64encode
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,10 +15,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from Server.core.config import DemoIdentity
 from Server.core.database import Base
 from Server.models import ApiCredential, ChatGroup, GroupEpoch, GroupInvitation, KeyPackage, MembershipDelivery, Message, User
-from Server.tools.backfill_api_credentials import BackfillConflict, BackfillCounts, backfill
 
 INITIAL = "0001_initial_schema"
 SIGNUP = "0002_registration_invites"
@@ -38,7 +34,7 @@ def config(connection: Connection | None = None) -> Config:
 @pytest.fixture
 def migration_engine() -> Iterator[Engine]:
     if os.getenv("RUN_POSTGRES_TESTS") != "1":
-        pytest.skip("Enable PostgreSQL to test upgrades and backfill")
+        pytest.skip("Enable PostgreSQL to test schema upgrades")
     raw = os.getenv("SERVER_MIGRATION_TEST_URL")
     if not raw or make_url(raw).database != "chat_demo_migration_test":
         pytest.fail("Set SERVER_MIGRATION_TEST_URL to the disposable chat_demo_migration_test database")
@@ -160,55 +156,6 @@ def test_invitation_constraints(migrated: Engine) -> None:
             ))
         assert isinstance(error.value.orig, Error)
         assert error.value.orig.sqlstate == "23503"
-
-
-def identity(user_id: str, token: str, key: bytes = b"k" * 32) -> DemoIdentity:
-    return DemoIdentity.model_validate({
-        "user_id": user_id, "api_token": token,
-        "signing_public_key_b64": b64encode(key).decode("ascii"),
-    })
-
-
-def test_backfill_insert_skip_and_retry(migrated: Engine) -> None:
-    with Session(migrated) as db, db.begin():
-        db.add(user("alice"))
-    token = " test-☃ "
-    identities = [identity("alice", token), identity("missing", "unused")]
-    with Session(migrated) as db:
-        assert backfill(db, identities) == BackfillCounts(1, 0, ("missing",))
-        assert backfill(db, identities) == BackfillCounts(0, 1, ("missing",))
-        rows = list(db.scalars(select(ApiCredential)))
-        assert [(row.user_id, row.token_digest) for row in rows] == [
-            ("alice", sha256(token.encode("utf-8")).digest())
-        ]
-
-
-@pytest.mark.parametrize(
-    ("case", "reason"),
-    [("key", "Signing key mismatch"), ("token", "Existing credential differs"),
-     ("owner", "assigned to another user")],
-)
-def test_backfill_conflicts_roll_back(migrated: Engine, case: str, reason: str) -> None:
-    token = "conflicting-token"
-    existing = sha256(token.encode("utf-8")).digest() if case == "owner" else b"x" * 32
-    owner = "existing" if case == "owner" else "zed"
-    with Session(migrated) as db, db.begin():
-        db.add_all([user("alice"), user("zed"), user("existing")])
-        db.flush()
-        if case != "key":
-            db.add(ApiCredential(user_id=owner, token_digest=existing))
-
-    identities = [identity("alice", "valid-token"), identity(
-        "zed", token, b"z" * 32 if case == "key" else b"k" * 32,
-    )]
-    with Session(migrated) as db:
-        with pytest.raises(BackfillConflict, match=reason) as error:
-            _ = backfill(db, identities)
-        assert token not in str(error.value)
-        rows = list(db.scalars(select(ApiCredential)))
-        assert [(row.user_id, row.token_digest) for row in rows] == (
-            [] if case == "key" else [(owner, existing)]
-        )
 
 
 def test_duplicate_token_digest_is_rejected(migrated: Engine) -> None:

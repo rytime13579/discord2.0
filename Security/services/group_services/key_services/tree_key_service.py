@@ -27,7 +27,6 @@ class TreeUpdateSecrets:
 
     commit_secret: bytes
     private_tree_keys: dict[int, X25519PrivateKey]
-    root_path_secret: bytes | None
 
 
 """Pair a committer’s public update path with its local tree update secrets. The path
@@ -73,10 +72,8 @@ class TreeKeyService:
         private_keys = {sender.node_index: leaf_key}
         nodes: list[UpdatePathNode] = []
         secret = token_bytes(32)
-        root_path_secret = None
 
         for parent, recipients in steps:
-            root_path_secret = secret  # The last ancestor is the root.
             node_key = X25519PrivateKey.from_private_bytes(
                 self._expand(secret, b"node")
             )
@@ -100,7 +97,7 @@ class TreeKeyService:
 
         return BuiltUpdate(
             UpdatePath(leaf_key.public_key().public_bytes_raw(), nodes),
-            TreeUpdateSecrets(self._expand(secret, b"commit"), private_keys, root_path_secret),
+            TreeUpdateSecrets(self._expand(secret, b"commit"), private_keys),
         )
 
     def process_updates(
@@ -132,7 +129,6 @@ class TreeKeyService:
             raise ValueError("The local leaf private key is missing.")
 
         secret: bytes | None = None
-        root_path_secret: bytes | None = None
         private_keys: dict[int, X25519PrivateKey] = {}
 
         for (parent, recipients), update in zip(steps, path.nodes, strict=True):
@@ -162,13 +158,12 @@ class TreeKeyService:
                     raise ValueError("Derived public key does not match the update.")
 
                 private_keys[parent.node_index] = node_key
-                root_path_secret = secret
                 secret = self.derive_path_secret(secret)
 
         if secret is None:
             raise ValueError("The update path has no secret for this member.")
 
-        return TreeUpdateSecrets(self._expand(secret, b"commit"), private_keys, root_path_secret)
+        return TreeUpdateSecrets(self._expand(secret, b"commit"), private_keys)
 
     def _path_steps(
         self, 

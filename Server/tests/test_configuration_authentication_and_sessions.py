@@ -1,5 +1,3 @@
-import base64
-import json
 import os
 import subprocess
 import sys
@@ -10,18 +8,18 @@ from pathlib import Path
 from typing import Annotated
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 from sqlalchemy.orm import sessionmaker
 
+from Security.models.user import User
 from Server.core import dependencies
 from Server.core.config import get_settings
 from Server.core.database import get_engine, get_session_factory
 from Server.core.dependencies import CurrentIdentity, get_current_identity, get_db
 
-from .test_user_directory_and_key_packages import engine as engine, seed_account
+from .test_user_directory_and_key_packages import auth, engine as engine, register_test_account
 
 
 def clear_caches() -> None:
@@ -33,34 +31,26 @@ def clear_caches() -> None:
 
 
 @pytest.fixture
-def identities(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, str]]]:
+def identities() -> tuple[User, User]:
+    return User("Alice", "Alice"), User("Bob", "Bob")
+
+
+@pytest.fixture
+def server_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     clear_caches()
-    rows: list[dict[str, str]] = []
-
-    for name in ("Alice", "Bob"):
-        key = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
-        rows.append({
-            "user_id": name,
-            "api_token": f"test-token-{name}",
-            "signing_public_key_b64": base64.b64encode(key).decode(),
-        })
-
     monkeypatch.setenv(
         "SERVER_DATABASE_URL",
-        "postgresql+psycopg://demo:test-password@127.0.0.1:1/chat_demo",
+        "postgresql+psycopg://chat_app:test-password@127.0.0.1:1/chat_demo",
     )
-    monkeypatch.setenv("SERVER_DEMO_IDENTITIES", json.dumps(rows))
-
     try:
-        yield rows
+        yield
     finally:
         clear_caches()
 
 
 def test_base_imports_without_server_configuration() -> None:
     env = os.environ.copy()
-    for name in ("SERVER_DATABASE_URL", "SERVER_DEMO_IDENTITIES"):
-        _ = env.pop(name, None)
+    _ = env.pop("SERVER_DATABASE_URL", None)
 
     _ = subprocess.run(
         [sys.executable, "-c", "from Server.core.database import Base"],
@@ -70,51 +60,23 @@ def test_base_imports_without_server_configuration() -> None:
     )
 
 
-def test_settings_load_pinned_keys_and_mask_secrets(
-    identities: list[dict[str, str]],
-) -> None:
+@pytest.mark.usefixtures("server_settings")
+def test_settings_mask_database_password() -> None:
     settings = get_settings()
     assert settings is get_settings()
-    assert [(i.user_id, i.signing_public_key) for i in settings.demo_identities] == [
-        (row["user_id"], base64.b64decode(row["signing_public_key_b64"]))
-        for row in identities
-    ]
-
-    for secret in ("test-password", *(row["api_token"] for row in identities)):
-        assert secret not in repr(settings)
+    assert settings.database_url.get_secret_value().endswith("/chat_demo")
+    assert "test-password" not in repr(settings)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        pytest.param("signing_public_key_b64", "!", id="invalid-base64"),
-        pytest.param("signing_public_key_b64", "YQ==", id="short-key"),
-        pytest.param("user_id", "Alice", id="duplicate-user"),
-        pytest.param("api_token", "test-token-Alice", id="duplicate-token"),
-        pytest.param("user_id", " ", id="blank-user"),
-        pytest.param("api_token", "", id="empty-token"),
-    ],
-)
-def test_invalid_identity_rejected_without_secret_leak(
-    identities: list[dict[str, str]],
-    monkeypatch: pytest.MonkeyPatch,
-    field: str,
-    value: str,
-) -> None:
-    monkeypatch.setenv(
-        "SERVER_DEMO_IDENTITIES",
-        json.dumps([identities[0], identities[1] | {field: value}]),
-    )
-
-    with pytest.raises(ValueError) as error:
+@pytest.mark.usefixtures("server_settings")
+def test_invalid_database_url_does_not_leak_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SERVER_DATABASE_URL", "postgresql://chat:test-password@example.test/chat")
+    with pytest.raises(ValueError, match="Invalid SERVER_DATABASE_URL") as error:
         _ = get_settings()
-
-    message = "".join(traceback.format_exception(error.value))
-    for secret in ("test-password", *(row["api_token"] for row in identities)):
-        assert secret not in message
+    assert "test-password" not in "".join(traceback.format_exception(error.value))
 
 
-@pytest.mark.usefixtures("identities")
+@pytest.mark.usefixtures("server_settings")
 def test_cached_factory_creates_distinct_offline_sessions() -> None:
     engine = get_engine()
     factory = get_session_factory()
@@ -167,13 +129,12 @@ def test_failed_request_rolls_back_closes_and_propagates(session_events: list[st
 
 @pytest.fixture
 def client(
-    engine: Engine, identities: list[dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+    engine: Engine, identities: tuple[User, User], monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[TestClient]:
     factory = sessionmaker(engine)
-    with factory.begin() as db:
-        for row in identities:
-            seed_account(db, row["user_id"], base64.b64decode(row["signing_public_key_b64"]),
-                         row["api_token"])
+    with factory() as db:
+        for account in identities:
+            register_test_account(db, account)
     monkeypatch.setattr(dependencies, "get_session_factory", lambda: factory)
     app = FastAPI()
 
@@ -190,23 +151,19 @@ def client(
 @pytest.mark.parametrize("index", [0, 1], ids=["alice", "bob"])
 def test_bearer_token_returns_pinned_identity(
     client: TestClient,
-    identities: list[dict[str, str]],
+    identities: tuple[User, User],
     index: int,
 ) -> None:
-    row = identities[index]
-    response = client.get(
-        "/whoami",
-        headers={"Authorization": "Bearer " + row["api_token"]},
-    )
+    account = identities[index]
+    response = client.get("/whoami", headers=auth(account.user_id))
 
     assert response.status_code == 200
     assert response.json() == [
-        row["user_id"],
-        base64.b64decode(row["signing_public_key_b64"]).hex(),
+        account.user_id,
+        account.signing_key.public_key().public_bytes_raw().hex(),
     ]
 
 
-@pytest.mark.usefixtures("identities")
 @pytest.mark.parametrize(
     "header",
     [None, "Bearer", "Basic example", "Bearer unknown"],

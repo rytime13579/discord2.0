@@ -6,9 +6,6 @@ from fastapi import APIRouter, Depends, HTTPException, Path
 from sqlalchemy.orm import Session
 
 from Server.core.dependencies import CurrentIdentity, get_current_identity, get_db
-from ..core.demo_read import DemoKey, require_demo
-from ..schemas.demo_group import DemoGroup
-from ..services.archive import demo_groups
 from ..schemas.epoch_roster_update import EpochRosterResponse, EpochRosterUpdate
 from ..schemas.group_registration import GroupRegistration, GroupResponse
 from ..services import groups
@@ -69,9 +66,3 @@ def publish(
         return groups.publish(
             db, group_id, epoch, caller.user_id, data.member_user_ids, data.invitation_id, data.membership,
         )
-
-
-@router.get("/", summary="List groups in the isolated inspector demo")
-def list_demo_groups(key: DemoKey, db: Database) -> list[DemoGroup]:
-    require_demo(key)
-    return demo_groups(db)

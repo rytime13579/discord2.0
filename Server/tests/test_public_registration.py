@@ -22,7 +22,7 @@ from Server.routes import registrations
 from Server.schemas.registration_challenge_response import RegistrationChallengeResponse
 from Server.services import registration
 
-from .test_user_directory_and_key_packages import engine as engine, seed_account
+from .test_user_directory_and_key_packages import engine as engine
 
 CHALLENGES = "/api/registration-challenges"
 SIGNUP = "/api/registrations"
@@ -181,15 +181,17 @@ def test_concurrent_registration(client: TestClient, engine: Engine, shared: boo
 def test_credential_collision_rolls_back(
     client: TestClient, engine: Engine, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with Session(engine) as db, db.begin():
-        seed_account(db, "bob", bytes(32), "already-in-use")
+    bob = client.post(SIGNUP, json=signed_request(client, Ed25519PrivateKey.generate(), user_id="bob"))
+    assert bob.status_code == 201
+    existing_token = cast(str, bob.json()["api_token"])
     request = signed_request(client, Ed25519PrivateKey.generate())
+
     def duplicate_token(_size: int) -> str:
-        return "already-in-use"
+        return existing_token
 
     monkeypatch.setattr(registration, "token_urlsafe", duplicate_token)
     result = client.post(SIGNUP, json=request)
-    assert result.status_code == 503 and "already-in-use" not in result.text
+    assert result.status_code == 503 and existing_token not in result.text
     with Session(engine) as db:
         assert db.get(User, "alice") is None and db.get(ApiCredential, "alice") is None
         assert db.get_one(RegistrationChallenge, UUID(request["challenge_id"])).consumed_at is None
@@ -203,8 +205,9 @@ def test_registered_identity_can_update_own_profile(client: TestClient, engine: 
     assert created.status_code == 201
     token = cast(str, created.json()["api_token"])
     headers = {"Authorization": f"Bearer {token}"}
-    with Session(engine) as db, db.begin():
-        seed_account(db, "bob", bytes(32), "bob-token")
+    bob = client.post(SIGNUP, json=signed_request(client, Ed25519PrivateKey.generate(), user_id="bob"))
+    assert bob.status_code == 201
+    bob_token = cast(str, bob.json()["api_token"])
 
     assert client.get("/api/users", headers=headers).status_code == 200
     rejected = client.get("/api/users", headers={"Authorization": "Bearer unknown"})
@@ -212,7 +215,7 @@ def test_registered_identity_can_update_own_profile(client: TestClient, engine: 
     updates = {"display_name": "New name", "websocket_url": "wss://new.example",
                "signing_public_key_b64": b64(bytes(32))}
     assert client.put("/api/users/alice", json=updates,
-                      headers={"Authorization": "Bearer bob-token"}).status_code == 403
+                      headers={"Authorization": f"Bearer {bob_token}"}).status_code == 403
     response = client.put("/api/users/alice", json=updates,
                           headers=headers)
     assert response.status_code == 200 and response.json()["display_name"] == "New name"

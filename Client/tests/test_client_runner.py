@@ -1,7 +1,9 @@
+import os
 import subprocess
 import sys
 import tkinter as tk
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock
@@ -9,6 +11,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from Client import client_runner
+from Client.networking.chat_live import SyncHints, listen
+from Client.ui.signup_frontend import SignupResult, SignupWorker
 
 
 def test_module_help_loads_the_client_packages() -> None:
@@ -61,6 +65,37 @@ def test_client_starts_real_backend_and_peer_listener(
     mainloop.assert_called_once_with()
     close_worker.assert_called_once_with()
     join_worker.assert_called_once_with()
+
+
+def test_standalone_startup_opens_fresh_state_without_demo_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    for name in tuple(os.environ):
+        if name == "ENABLE_DEMO" or name.startswith(("DEMO_", "INSPECTOR_", "SERVER_DEMO_", "SERVER_INSPECTOR_")):
+            monkeypatch.delenv(name)
+
+    workers: list[SignupWorker] = []
+
+    @contextmanager
+    def ephemeral_listener(hints: SyncHints, host: str, port: int, path: str) -> Generator[int]:
+        assert (host, port, path) == ("127.0.0.1", 8765, "/")
+        with listen(hints, host, 0, path) as bound_port:
+            yield bound_port
+
+    def mount_frontend(_root: tk.Tk, worker: SignupWorker) -> None:
+        workers.append(worker)
+
+    def check_startup() -> None:
+        result = workers[0].results.get(timeout=5)
+        assert isinstance(result, SignupResult)
+        assert result.profile is None and result.error is None
+        assert (tmp_path / "client.sqlite").is_file()
+
+    monkeypatch.setattr(tk, "Tk", lambda: MagicMock(mainloop=check_startup))
+    monkeypatch.setattr(client_runner, "SignupFrontend", mount_frontend)
+    monkeypatch.setattr(client_runner, "listen", ephemeral_listener)
+    # Omit --display-name so a first launch stops at the signup form.
+    client_runner.main(real_args(tmp_path)[:-2])
 
 
 @pytest.mark.parametrize("option", ["--server-url", "--websocket-url", "--data-dir"])

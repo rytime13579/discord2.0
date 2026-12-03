@@ -14,7 +14,7 @@ from Server.schemas.membership_delivery import MembershipInboxItem
 from .test_group_invitations import claimed_invitation, new_group
 from .test_message_archive import packet
 from .test_user_directory_and_key_packages import (
-    alice as alice, auth, bob as bob, client as client, engine as engine, seed_account,
+    alice as alice, auth, bob as bob, client as client, engine as engine, register_test_account,
 )
 
 pytestmark = pytest.mark.parametrize("engine", ["postgres"], indirect=True)
@@ -90,8 +90,8 @@ def test_continuing_members_get_commits_and_rotation_preserves_vacancy(
     client: TestClient, bob: User, engine: Engine,
 ) -> None:
     charlie = User("charlie", "Charlie")
-    with Session(engine) as db, db.begin():
-        seed_account(db, charlie.user_id, charlie.signing_key.public_key().public_bytes_raw(), "test-charlie")
+    with Session(engine) as db:
+        register_test_account(db, charlie)
     inbox = "/api/membership-inbox"
     inbox_items = TypeAdapter(list[MembershipInboxItem])
 

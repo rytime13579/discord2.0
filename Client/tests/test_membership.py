@@ -5,7 +5,9 @@ from base64 import b64encode
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import astuple, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from secrets import token_bytes
 from typing import TypedDict, cast
 from uuid import UUID, uuid4
 
@@ -20,7 +22,6 @@ from Security.services.message_services.message_service import MessageService
 from Client.networking.api_client import ApiClient, ApiTransportError
 from Client.backend.client_backend import ClientBackend
 from Client.identity.service import IdentityService
-from Client.models.accounts.local_identity import LocalIdentity
 from Client.models.accounts.user_profile import UserProfile
 from Client.storage.state_store import ClientStateStore
 
@@ -62,7 +63,7 @@ class DecisionWire(TypedDict):
 class Relay:
     def __init__(self, directory: Path) -> None:
         self.directory: Path = directory
-        self.identities: dict[str, LocalIdentity] = {}
+        self.directory_entries: dict[str, dict[str, str]] = {}
         self.invitations: dict[str, InvitationWire] = {}
         self.packages: dict[str, dict[str, str]] = {}
         self.inbox: list[dict[str, object]] = []
@@ -79,13 +80,15 @@ class Relay:
         identity_service = IdentityService()
         store = ClientStateStore(self.directory / user_id)
         api = ApiClient("http://example.test", transport=httpx.MockTransport(self.handle))
+        backend = ClientBackend(store, identity_service, api, "ws://example.test")
         try:
-            if user_id not in self.identities:
-                identity = identity_service.create_pending_identity(UserProfile(user_id, user_id.title()))
-                store.save_pending_identity(identity)
-                store.save_registered_identity(user_id, user_id)
-                self.identities[user_id] = identity
-            yield ClientBackend(store, identity_service, api, "ws://example.test"), store
+            # These unit tests address peers by name. Start with a pending
+            # identity and use the normal backend to complete registration.
+            if store.load_identity() is None:
+                store.save_pending_identity(identity_service.create_pending_identity(UserProfile(user_id, user_id.title())))
+            if backend.get_registered_profile() is None:
+                _ = backend.register(user_id.title())
+            yield backend, store
         finally:
             api.close()
             store.close()
@@ -101,10 +104,22 @@ class Relay:
         return invitation_id
 
     def handle(self, request: httpx.Request) -> httpx.Response:
-        _, token = request.headers["Authorization"].split()
         path = request.url.path.split("/")[2:]
         method = request.method
 
+        if path == ["registration-challenges"]:
+            return httpx.Response(201, json={
+                "challenge_id": str(uuid4()), "challenge_b64": b64encode(token_bytes(32)).decode(),
+                "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+            })
+        if path == ["registrations"]:
+            body = cast(dict[str, str], json.loads(request.content))
+            user_id = body["user_id"]
+            user = {field: body[field] for field in ("user_id", "display_name", "websocket_url", "signing_public_key_b64")}
+            self.directory_entries[user_id] = user
+            return httpx.Response(201, json={"user": user, "api_token": user_id, "token_type": "Bearer"})
+
+        _, token = request.headers["Authorization"].split()
         if path[-2:] == ["messages", "status"]:
             epoch = int(request.url.params["epoch"])
             return httpx.Response(200, json={"group_id": path[1], "epoch": epoch,
@@ -112,14 +127,7 @@ class Relay:
         if path[-1:] == ["messages"]:
             return httpx.Response(200, json=[])
         if path == ["users"]:
-            return httpx.Response(200, json=[
-                {
-                    "user_id": user_id, "display_name": identity.profile.display_name,
-                    "websocket_url": "ws://example.test",
-                    "signing_public_key_b64": b64encode(IdentityService().public_key_bytes(identity)).decode(),
-                }
-                for user_id, identity in self.identities.items()
-            ])
+            return httpx.Response(200, json=list(self.directory_entries.values()))
         if path[0] == "invitations":
             invitation = self.invitations[path[1]]
             if len(path) == 2:
@@ -219,7 +227,7 @@ def test_reconnect_retry_and_duplicate_welcome(tmp_path: Path) -> None:
 
 def test_defer_gap_and_exclude_removed_member(tmp_path: Path) -> None:
     relay = Relay(tmp_path)
-    with relay.open("alice") as (alice, _), relay.open("bob") as (bob, _):
+    with relay.open("alice") as (alice, alice_store), relay.open("bob") as (bob, _):
         group = alice.create_group("Study")
         alice.complete_join(_accept(relay, group.id, "bob"))
         assert bob.sync_membership().applied == 1
@@ -239,7 +247,9 @@ def test_defer_gap_and_exclude_removed_member(tmp_path: Path) -> None:
         assert new_state.epoch == old_state.epoch + 1
         assert old_state.epoch_secrets is not None and new_state.epoch_secrets is not None
         assert old_state.epoch_secrets.encryption_secret != new_state.epoch_secrets.encryption_secret
-        key = Ed25519PrivateKey.from_private_bytes(relay.identities["alice"].signing_private_key)
+        identity = alice_store.load_identity()
+        assert identity is not None
+        key = Ed25519PrivateKey.from_private_bytes(identity.signing_private_key)
         messages = MessageService()
         encrypted = messages.encrypt(User("alice", "Alice", key), new_state, "Founder only")
         with pytest.raises(ValueError, match="epoch mismatch"):

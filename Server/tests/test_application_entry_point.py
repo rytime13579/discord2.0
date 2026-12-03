@@ -12,9 +12,12 @@ from Server.main import app
 from Server.routes.router import router
 
 
-def test_app_starts_without_server_settings() -> None:
+def test_app_starts_without_server_or_demo_settings() -> None:
     env = os.environ.copy()
     _ = env.pop("SERVER_DATABASE_URL", None)
+    for name in tuple(env):
+        if name == "ENABLE_DEMO" or name.startswith(("DEMO_", "INSPECTOR_", "SERVER_DEMO_", "SERVER_INSPECTOR_")):
+            _ = env.pop(name)
 
     code = """
             from fastapi.testclient import TestClient

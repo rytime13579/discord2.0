@@ -119,7 +119,9 @@ def test_end_to_end_invitation(client: TestClient, bob: ClientUser, engine: Engi
         assert db.scalar(select(func.count()).select_from(PackageClaim)) == 0
 
 
-def test_access_validation_and_legacy_claim_cutover(client: TestClient, engine: Engine, bob: ClientUser) -> None:
+def test_access_validation_and_legacy_claim_cutover(
+    client: TestClient, engine: Engine, alice: ClientUser, bob: ClientUser,
+) -> None:
     with Session(engine) as db:
         register_test_account(db, ClientUser("charlie", "Charlie"))
     new_group(client)
@@ -135,11 +137,14 @@ def test_access_validation_and_legacy_claim_cutover(client: TestClient, engine: 
     assert accept(client, target, package, "alice").status_code == 404
     assert claim(client, target, "bob").status_code == 404
     assert claim(client, target).status_code == 409
+    assert client.get(INBOX, headers=auth("bob"), params={"status": "nonsense"}).status_code == 422
+    for invalid in (package | {"signature": "AAAA"}, package_for(alice)):
+        rejected = accept(client, target, invalid)
+        assert rejected.status_code == 422
+        assert rejected.json() == {"detail": "Package failed identity or signature verification"}
     with Session(engine) as db:
         pending = db.get_one(GroupInvitation, target)
         assert pending.status == "pending" and pending.package_id is None and pending.claimed_at is None
-    assert client.get(INBOX, headers=auth("bob"), params={"status": "nonsense"}).status_code == 422
-    assert accept(client, target, package | {"signature": "AAAA"}).status_code == 422
     assert client.put(f"{INBOX}/{target}/decision", headers=auth("bob"),
                       json={"decision": "decline", "key_package": None}).status_code == 422
     assert client.post("/api/users/bob/key-packages/claims", headers=auth("alice"),

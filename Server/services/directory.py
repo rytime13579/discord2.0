@@ -3,10 +3,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from Security.models.key_models.key_package import PublicKeyPackage
-from Security.services.group_services.key_services.key_package_service import (
-    KeyPackageService,
-    TrustedIdentity,
-)
+from Security.server import ServerSecurity
 
 from Server.core.dependencies import CurrentIdentity
 from ..models import KeyPackage, User
@@ -55,9 +52,9 @@ def verify_package(user_id: str, signing_key: bytes, payload: PublicKeyPackagePa
         payload.signing_public_key,
         payload.signature,
     )
-    expected = TrustedIdentity(user_id.encode("utf-8"), signing_key)
-
-    if not KeyPackageService().verify_package(package, expected):
+    if not ServerSecurity.verify_key_package(
+        package, expected_user_id=user_id, expected_signing_key=signing_key,
+    ):
         raise InvalidPackage("Package failed identity or signature verification")
 
 

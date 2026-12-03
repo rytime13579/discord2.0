@@ -207,7 +207,9 @@ def test_package_validation(client: TestClient, bob: ClientUser) -> None:
 
     other, = KeyPackageService().generate_packages(ClientUser("bob", "Bob"), b"bob", 1)
     assert publish(client, other) == 422
-    assert publish(client, replace(package, signature=bytes(64))) == 422
+    rejected = client.put(path, headers=auth("bob"), json=body | {"signature": encode_binary(bytes(64))})
+    assert rejected.status_code == 422
+    assert rejected.json() == {"detail": "Package failed identity or signature verification"}
 
 
 @pytest.mark.parametrize("engine", ["sqlite", "postgres"], indirect=True)

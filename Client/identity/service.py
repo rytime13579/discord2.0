@@ -4,6 +4,8 @@ from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from Security.client import ClientSecurity
+
 from ..models.accounts.local_identity import LocalIdentity
 from ..models.accounts.user_profile import UserProfile
 
@@ -45,6 +47,10 @@ class IdentityService:
     @staticmethod
     def public_key_bytes(identity: LocalIdentity) -> bytes:
         return _load_private_key(identity).public_key().public_bytes_raw()
+
+    @staticmethod
+    def client_security(identity: LocalIdentity) -> ClientSecurity:
+        return ClientSecurity(identity.profile.id, identity.profile.display_name, identity.signing_private_key)
 
     @staticmethod
     def sign_registration_proof(

@@ -45,10 +45,11 @@ class GroupService:
         self._welcomes: WelcomeService = WelcomeService()
 
     def create_group(
-        self, creator: User, title: str,
+        self, creator: User, title: str, *, group_id: str | None = None,
     ) -> ManagedGroupState:
         """Create a group with the given title for the creator, store its epoch-zero state on the creator, and return that state."""
-        group_id = uuid4().hex
+        if group_id is None:
+            group_id = uuid4().hex
         leaf_key = X25519PrivateKey.generate()
         public_key = leaf_key.public_key().public_bytes_raw()
         signing_key = creator.signing_key.public_key().public_bytes_raw()

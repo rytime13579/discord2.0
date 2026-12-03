@@ -4,15 +4,12 @@ from collections.abc import Callable
 from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from Security.client import ClientSecurity, TrustedIdentity
 from Security.models.group_models.managed_group_state import ManagedGroupState
-from Security.models.user import User
-from Security.services.group_services.group_service import GroupService
 from Security.services.group_services.group_service_helpers.group_state_codec import decode_epoch_zero
-from Security.services.group_services.group_service_helpers.welcome_service import WelcomeService
-from Security.services.group_services.key_services.key_package_service import KeyPackageService, TrustedIdentity
 
+from ..identity.service import IdentityService
 from ..networking.api_client import ApiClient, ApiClientError
 from .membership_codec import decode_commit, decode_state, decode_welcome, encode_commit, encode_state, encode_welcome
 from ..models.groups.local_group import LocalGroup
@@ -25,43 +22,33 @@ from ..storage.state_store import ClientStateStore
 
 
 class MembershipService:
-    def __init__(self, store: ClientStateStore, api: ApiClient, groups: GroupService, packages: KeyPackageService) -> None:
+    def __init__(self, store: ClientStateStore, api: ApiClient) -> None:
         self._store: ClientStateStore = store
         self._api: ApiClient = api
-        self._groups: GroupService = groups
-        self._packages: KeyPackageService = packages
         self.before_advance: Callable[[LocalIdentity, str, str], ManagedGroupState] | None = None
 
     def rotate(self, identity: LocalIdentity, token: str, state: ManagedGroupState, roster: LeafRoster) -> None:
         if self._store.load_staged_membership(state.group_id) is not None:
             raise ValueError("A membership publication is already staged. Sync before rotating.")
-        result = self._groups.rotate_epoch(self._user(identity), state)
+        result = IdentityService.client_security(identity).rotate_epoch(state)
         payload = encode_commit(result.commit)
         peers = [peer for peer in roster[1:] if peer is not None] or [identity.profile.id]
         deliveries = tuple(MembershipArtifact(uuid4(), peer, "rotation", payload) for peer in peers)
         publication = MembershipPublication(state.group_id, result.state.epoch, roster, None, deliveries)
         self._stage_and_publish(identity, token, publication, result.state)
 
-    @staticmethod
-    def _user(identity: LocalIdentity) -> User:
-        try:
-            key = Ed25519PrivateKey.from_private_bytes(identity.signing_private_key)
-        except ValueError:
-            raise ValueError("The saved account signing key is invalid.") from None
-        return User(identity.profile.id, identity.profile.display_name, key)
-
     def load(self, identity: LocalIdentity, group_id: str) -> tuple[LocalGroup, ManagedGroupState, LeafRoster]:
         group = self._store.load_group(group_id)
         if group is None or group.status != "confirmed":
             raise ValueError("The group has no applied local state.")
-        user = self._user(identity)
-        signing_key = user.signing_key.public_key().public_bytes_raw()
+        user_id = identity.profile.id
+        signing_key = IdentityService.client_security(identity).signing_public_key
         applied = self._store.load_membership(group_id)
         if applied is None:
-            if group.summary.founder_id != user.user_id:
+            if group.summary.founder_id != user_id:
                 raise ValueError("The group has no applied local state.")
             state = decode_epoch_zero(group.snapshot, signing_key)
-            roster: LeafRoster = (user.user_id,)
+            roster: LeafRoster = (user_id,)
         else:
             if not applied.active:
                 raise ValueError("You are no longer a member of this group.")
@@ -70,7 +57,7 @@ class MembershipService:
                 raise ValueError("The saved group epoch or roster does not match.")
         if (
             state.group_id != group_id or state.title != group.summary.name or roster[0] != group.summary.founder_id
-            or roster[state.own_leaf_index] != user.user_id
+            or roster[state.own_leaf_index] != user_id
             or state.require_active_signing_key(state.own_leaf_index) != signing_key
         ):
             raise ValueError("The saved membership does not match this account or group.")
@@ -95,9 +82,9 @@ class MembershipService:
             raise ValueError("The invitee is already a member.")
         public = self._api.claim_invitation(token, invitation_id)
         invitee = self._trusted_identity(invitation.invitee_user_id, self._directory(token))
-        if not self._packages.verify_package(public, invitee):
+        if not ClientSecurity.verify_key_package(public, invitee):
             raise ValueError("The approved package does not match the invitee's directory identity.")
-        result = self._groups.add_member(self._user(identity), state, public, invitee)
+        result = IdentityService.client_security(identity).add_member(state, public, invitee)
         commit = encode_commit(result.commit)
         deliveries = [MembershipArtifact(uuid4(), invitation.invitee_user_id, "welcome", encode_welcome(result.welcome))]
         deliveries.extend(
@@ -121,7 +108,7 @@ class MembershipService:
             return
         if user_id not in roster:
             raise ValueError("The selected user is not an active member.")
-        result = self._groups.remove_member(self._user(identity), state, roster.index(user_id))
+        result = IdentityService.client_security(identity).remove_member(state, roster.index(user_id))
         next_roster = tuple(None if peer == user_id else peer for peer in roster)
         commit = encode_commit(result.commit)
         deliveries = [MembershipArtifact(uuid4(), user_id, "removed", b"")]
@@ -147,7 +134,7 @@ class MembershipService:
             group.summary.founder_id != identity.profile.id or state.own_leaf_index != 0
             or state.group_id != group.summary.id or state.title != group.summary.name
             or state.epoch != publication.epoch or roster != publication.roster
-            or state.require_active_signing_key(0) != self._user(identity).signing_key.public_key().public_bytes_raw()
+            or state.require_active_signing_key(0) != IdentityService.client_security(identity).signing_public_key
         ):
             raise ValueError("The staged membership does not match the local group.")
         self._api.publish_membership(token, publication)
@@ -216,7 +203,7 @@ class MembershipService:
             else:
                 if self.before_advance is not None:
                     state = self.before_advance(identity, token, item.group.id)
-                updated = self._apply_commit(item, state, roster, directory)
+                updated = self._apply_commit(identity, item, state, roster, directory)
                 snapshot = encode_state(updated, item.roster)
         previous_epoch = current.epoch if current is not None else None
         _ = self._store.apply_membership(
@@ -244,8 +231,8 @@ class MembershipService:
         if package is None or package.public_package.package_id != welcome.package_id:
             raise ValueError("No matching private package is saved for this Welcome.")
         founder = self._trusted_identity(item.group.founder_id, directory)
-        state = WelcomeService().open_welcome(
-            self._user(identity), package.private_package, welcome, founder,
+        state = IdentityService.client_security(identity).join_group(
+            welcome, package.private_package, founder,
         )
         if (
             (state.group_id, state.title, state.epoch) != (item.group.id, item.group.name, item.epoch)
@@ -257,7 +244,8 @@ class MembershipService:
         return state
 
     def _apply_commit(
-        self, item: MembershipDelivery, state: ManagedGroupState, roster: LeafRoster, directory: dict[str, bytes],
+        self, identity: LocalIdentity, item: MembershipDelivery, state: ManagedGroupState, roster: LeafRoster,
+        directory: dict[str, bytes],
     ) -> ManagedGroupState:
         commit = decode_commit(item.artifact.payload)
         if commit.sender_leaf_index != 0:
@@ -274,7 +262,7 @@ class MembershipService:
             peer, package = item.roster[-1], proposal.invitee
             if peer is None or peer in roster or package is None:
                 raise ValueError("Invalid Add invitee.")
-            if not self._packages.verify_package(package, self._trusted_identity(peer, directory)):
+            if not ClientSecurity.verify_key_package(package, self._trusted_identity(peer, directory)):
                 raise ValueError("Add package does not match the directory identity.")
         else:
             target = proposal.target_leaf_index
@@ -282,7 +270,9 @@ class MembershipService:
                 raise ValueError("Invalid Remove leaf.")
             if item.invitation_id is not None or item.roster != (*roster[:target], None, *roster[target + 1:]):
                 raise ValueError("Invalid Remove leaf roster.")
-        updated = self._groups.apply_commit(state, commit)
+        security = IdentityService.client_security(identity)
+        staged = security.process_commit(state, commit)
+        updated = security.merge_commit(state, staged)
         if updated.epoch != item.epoch:
             raise ValueError("Commit did not produce the requested epoch.")
         self._check_roster(updated, item.roster, directory)

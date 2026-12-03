@@ -4,12 +4,11 @@ from dataclasses import replace
 from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from Security.client import MissingSenderGeneration
 from Security.models.group_models.managed_group_state import ManagedGroupState
-from Security.models.user import User
-from Security.services.message_services.message_service import MessageService, MissingSenderGeneration
 
+from ..identity.service import IdentityService
 from ..networking.api_client import ApiClient, ApiHttpError, ApiMalformedResponseError
 from ..models.messaging.chat import ArchiveEntry, ChatEntry, ChatSync
 from ..membership.membership_codec import decode_state, encode_state
@@ -24,7 +23,6 @@ class ChatService:
         self._store: ClientStateStore = store
         self._api: ApiClient = api
         self._membership: MembershipService = membership
-        self._messages: MessageService = MessageService()
 
     def _load(
         self, identity: LocalIdentity, group_id: str
@@ -54,11 +52,9 @@ class ChatService:
             raise ValueError("A newer epoch is published. Sync before sending.")
         if status.full or state.rotation_due:
             raise ValueError("Epoch rotation is required. Sync to publish or wait for the founder.")
-        signer = User(identity.profile.id, identity.profile.display_name,
-                      Ed25519PrivateKey.from_private_bytes(identity.signing_private_key))
-        packet = self._messages.encrypt(signer, state, body)
-        entry = ChatEntry(uuid4(), packet, identity.profile.id, body, None, replaces)
-        self._store.save_chat(entry, before, encode_state(state, roster))
+        encrypted = IdentityService.client_security(identity).encrypt_message(state, body)
+        entry = ChatEntry(uuid4(), encrypted.envelope, identity.profile.id, body, None, replaces)
+        self._store.save_chat(entry, before, encode_state(encrypted.state, roster))
         return self._upload(token, entry)
 
     def retry(self, identity: LocalIdentity, token: str, group_id: str, message_id: UUID) -> ChatEntry:
@@ -152,6 +148,7 @@ class ChatService:
                 other_epoch.append(ref.id)
 
         received = 0
+        security = IdentityService.client_security(identity)
         while pending:
             deferred: list[ArchiveEntry] = []
             for ref in pending:
@@ -177,19 +174,19 @@ class ChatService:
                     other_epoch.append(ref.id)
                     continue
                 try:
-                    leaf, body = self._messages.decrypt_with_sender(state, packet)
+                    decrypted = security.decrypt_message(state, packet)
                 except MissingSenderGeneration:
                     deferred.append(ref)
                     continue
                 except (ValueError, InvalidSignature, InvalidTag):
                     invalid.append(ref.id)
                     continue
-                sender = roster[leaf]
+                sender = roster[decrypted.sender_leaf_index]
                 if sender is None:
                     invalid.append(ref.id)
                     continue
-                entry = ChatEntry(ref.id, packet, sender, body, ref.index)
-                self._store.save_chat(entry, before, encode_state(state, roster))
+                entry = ChatEntry(ref.id, packet, sender, decrypted.plaintext, ref.index)
+                self._store.save_chat(entry, before, encode_state(decrypted.state, roster))
                 received += 1
             stalled = len(deferred) == len(pending)
             pending = deferred

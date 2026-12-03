@@ -14,10 +14,6 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-from Security.models.user import User
-from Security.services.message_services.message_service import MessageService
 
 from Client.networking.api_client import ApiClient, ApiTransportError
 from Client.backend.client_backend import ClientBackend
@@ -227,7 +223,7 @@ def test_reconnect_retry_and_duplicate_welcome(tmp_path: Path) -> None:
 
 def test_defer_gap_and_exclude_removed_member(tmp_path: Path) -> None:
     relay = Relay(tmp_path)
-    with relay.open("alice") as (alice, alice_store), relay.open("bob") as (bob, _):
+    with relay.open("alice") as (alice, alice_store), relay.open("bob") as (bob, bob_store):
         group = alice.create_group("Study")
         alice.complete_join(_accept(relay, group.id, "bob"))
         assert bob.sync_membership().applied == 1
@@ -247,15 +243,14 @@ def test_defer_gap_and_exclude_removed_member(tmp_path: Path) -> None:
         assert new_state.epoch == old_state.epoch + 1
         assert old_state.epoch_secrets is not None and new_state.epoch_secrets is not None
         assert old_state.epoch_secrets.encryption_secret != new_state.epoch_secrets.encryption_secret
-        identity = alice_store.load_identity()
-        assert identity is not None
-        key = Ed25519PrivateKey.from_private_bytes(identity.signing_private_key)
-        messages = MessageService()
-        encrypted = messages.encrypt(User("alice", "Alice", key), new_state, "Founder only")
+        alice_identity, bob_identity = alice_store.load_identity(), bob_store.load_identity()
+        assert alice_identity is not None and bob_identity is not None
+        encrypted = IdentityService.client_security(alice_identity).encrypt_message(new_state, "Founder only").envelope
+        bob_security = IdentityService.client_security(bob_identity)
         with pytest.raises(ValueError, match="epoch mismatch"):
-            _ = messages.decrypt(old_state, encrypted)
+            _ = bob_security.decrypt_message(old_state, encrypted)
         with pytest.raises(InvalidTag):
-            _ = messages.decrypt(old_state, replace(encrypted, epoch=old_state.epoch))
+            _ = bob_security.decrypt_message(old_state, replace(encrypted, epoch=old_state.epoch))
         assert bob.sync_membership().applied == 1
         assert bob.list_groups() == []
         assert relay.inbox[-1]["kind"] == "removed" and relay.inbox[-1]["payload"] == ""

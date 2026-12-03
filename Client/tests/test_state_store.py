@@ -6,14 +6,13 @@ from uuid import UUID
 
 import pytest
 
+from Client.identity.service import IdentityService
 from Client.models.groups.group_summary import GroupSummary
 from Client.models.groups.local_group import LocalGroup
 from Client.models.accounts.local_identity import LocalIdentity
 from Client.models.invitations.local_invitation_package import LocalInvitationPackage
 from Client.models.accounts.user_profile import UserProfile
 from Client.storage.state_store import ClientStateStore
-from Security.models.user import User
-from Security.services.group_services.key_services.key_package_service import KeyPackageService
 
 
 @pytest.fixture
@@ -197,25 +196,25 @@ def test_v2_migration_preserves_groups_and_packages_survive_reopen(
         _ = connection.execute("DROP TABLE applied_membership_delivery")
         _ = connection.execute("PRAGMA user_version = 2")
 
-    user = User(identity.profile.id, identity.profile.display_name)
-    service = KeyPackageService()
-    public, replacement = service.generate_packages(user, user.user_id.encode(), 2)
-    private = user.private_packages[public.package_id]
+    device = IdentityService.create_pending_identity(identity.profile)
+    first, replacement = IdentityService.client_security(device).generate_key_packages(2)
+    public, private = first.public_package, first.private_package
+    user_id = identity.profile.id
     invitation_id = UUID(int=1)
-    record = LocalInvitationPackage(user.user_id, invitation_id, public, private)
+    record = LocalInvitationPackage(user_id, invitation_id, public, private)
 
     with closing(ClientStateStore(tmp_path)) as store:
         assert store.load_identity() == replace(identity, api_token="saved-token")
         assert store.load_group(group.summary.id) == replace(group, status="confirmed")
         assert store.save_invitation_package(record).public_package == public
-        alternate = replace(record, public_package=replacement, private_package=user.private_packages[replacement.package_id])
+        alternate = replace(record, public_package=replacement.public_package, private_package=replacement.private_package)
         assert store.save_invitation_package(alternate).public_package == public
 
     with closing(ClientStateStore(tmp_path)) as store:
-        restored = store.load_invitation_package(user.user_id, invitation_id)
+        restored = store.load_invitation_package(user_id, invitation_id)
         assert restored is not None
         assert restored.public_package == public
-        restored_private = store.load_private_key_package(user.user_id, public.package_id)
+        restored_private = store.load_private_key_package(user_id, public.package_id)
         assert restored_private is not None
         assert restored_private.package_id == public.package_id
         assert restored_private.init_private_key.private_bytes_raw() == private.init_private_key.private_bytes_raw()

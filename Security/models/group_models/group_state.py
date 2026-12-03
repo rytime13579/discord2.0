@@ -1,5 +1,6 @@
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Self
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from .ratchet_tree import RatchetTree
 
@@ -67,6 +68,10 @@ class GroupState:
 
     def set_sender_ratchet(self, leaf_index: int, ratchet: SenderRatchet) -> None:
         self._sender_ratchets[leaf_index] = ratchet
+
+    def copy_for_message(self) -> Self:
+        """Copy the ratchet map so a message can stage an independent state."""
+        return replace(self, _sender_ratchets={leaf: replace(ratchet) for leaf, ratchet in self._sender_ratchets.items()})
 
 
 @dataclass(frozen=True, eq=False, repr=False)

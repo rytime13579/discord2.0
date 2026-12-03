@@ -2,15 +2,10 @@
 
 from uuid import UUID, uuid4
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
+from Security.client import ClientSecurity, TrustedIdentity
 from Security.models.group_models.managed_group_state import ManagedGroupState
 from Security.models.key_models.key_package import PrivateKeyPackage
-from Security.models.user import User
-from Security.services.group_services.group_service import GroupService
 from Security.services.group_services.group_service_helpers.group_state_codec import decode_epoch_zero, encode_epoch_zero
-from Security.services.group_services.key_services.key_package_service import KeyPackageService, TrustedIdentity
-from Security.services.group_services.key_services.tree_key_service import TreeKeyService
 
 from ..networking.api_client import ApiClient, ApiHttpError, ApiMalformedResponseError
 from ..models.messaging.chat import ChatEntry, ChatSync
@@ -46,11 +41,7 @@ class ClientBackend:
         self._identity_service: IdentityService = identity_service
         self._api_client: ApiClient = api_client
         self._websocket_url: str = websocket_url
-        self._key_packages: KeyPackageService = KeyPackageService()
-        self._groups: GroupService = GroupService(self._key_packages, TreeKeyService())
-        self._membership: MembershipService = MembershipService(
-            self._state_store, self._api_client, self._groups, self._key_packages,
-        )
+        self._membership: MembershipService = MembershipService(self._state_store, self._api_client)
 
         self._chat: ChatService = ChatService(state_store, api_client, self._membership)
         self._membership.before_advance = self._chat.drain_closed_epoch
@@ -85,12 +76,11 @@ class ClientBackend:
             raise ValueError("Group name must be nonblank and contain no NUL.")
         identity, token = self._registered_identity()
         try:
-            signing_key = Ed25519PrivateKey.from_private_bytes(identity.signing_private_key)
+            security = self._identity_service.client_security(identity)
         except ValueError:
             raise GroupStateMismatch("The saved account signing key is invalid.") from None
-        founder = User(identity.profile.id, identity.profile.display_name, signing_key)
-        state = self._groups.create_group(founder, title)
-        pending = LocalGroup(GroupSummary(state.group_id, state.title, founder.user_id), encode_epoch_zero(state))
+        state = security.create_group(uuid4().hex, title)
+        pending = LocalGroup(GroupSummary(state.group_id, state.title, identity.profile.id), encode_epoch_zero(state))
         self._state_store.save_pending_group(pending)
         return self._register_group(pending, token)
 
@@ -235,7 +225,7 @@ class ClientBackend:
                     raise ValueError("This invitation was accepted without a package saved on this device.")
                 saved = self._save_acceptance_package(identity, invitation_id)
             expected = TrustedIdentity(user_id.encode("utf-8"), self._identity_service.public_key_bytes(identity))
-            if not self._key_packages.verify_package(saved.public_package, expected):
+            if not ClientSecurity.verify_key_package(saved.public_package, expected):
                 raise ValueError("The saved invitation package does not match this account.")
             result = self._api_client.respond_to_invitation(token, invitation_id, decision, saved.public_package)
 
@@ -248,14 +238,9 @@ class ClientBackend:
         return self._state_store.load_private_key_package(identity.profile.id, package_id)
 
     def _save_acceptance_package(self, identity: LocalIdentity, invitation_id: UUID) -> LocalInvitationPackage:
-        try:
-            signing_key = Ed25519PrivateKey.from_private_bytes(identity.signing_private_key)
-        except ValueError:
-            raise ValueError("The saved account signing key is invalid.") from None
-        user = User(identity.profile.id, identity.profile.display_name, signing_key)
-        public, = self._key_packages.generate_packages(user, user.user_id.encode("utf-8"), 1)
+        generated, = self._identity_service.client_security(identity).generate_key_packages()
         return self._state_store.save_invitation_package(
-            LocalInvitationPackage(user.user_id, invitation_id, public, user.private_packages[public.package_id])
+            LocalInvitationPackage(identity.profile.id, invitation_id, generated.public_package, generated.private_package)
         )
 
     def startup_display_name(self, configured_name: str) -> str:

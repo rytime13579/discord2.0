@@ -21,9 +21,9 @@ from Client.models.invitations.server_invitation import ServerInvitationStatus
 from Client.models.accounts.user_profile import UserProfile
 from Client.ui.signup_frontend import SignupController, SignupResult, SignupState, SignupWorker
 from Client.storage.state_store import ClientStateStore
+from Security.client import ClientSecurity, TrustedIdentity
 from Security.models.key_models.key_package import PublicKeyPackage
 from Security.services.group_services.group_service_helpers.group_state_codec import encode_epoch_zero
-from Security.services.group_services.key_services.key_package_service import KeyPackageService, TrustedIdentity
 
 _ORIGIN = "http://server:8000"
 _URL = "wss://EXAMPLE.test:443/chat?room=study%20group"
@@ -550,7 +550,7 @@ def test_acceptance_saves_package_and_recovers_after_lost_response(
         )
         assert public == saved.public_package
         expected = TrustedIdentity(b"founder", IdentityService.public_key_bytes(identity))
-        assert KeyPackageService().verify_package(public, expected)
+        assert ClientSecurity.verify_key_package(public, expected)
         submitted.append(wire)
         if len(submitted) == 1:
             if accepted_on_server:

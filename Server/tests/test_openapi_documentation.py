@@ -1,0 +1,88 @@
+from typing import TypedDict, cast
+
+from fastapi.testclient import TestClient
+
+from Server.main import app
+
+
+class Parameter(TypedDict):
+    name: str
+    schema: dict[str, object]
+
+
+class Operation(TypedDict):
+    tags: list[str]
+    security: list[dict[str, list[str]]]
+    responses: dict[str, object]
+    parameters: list[Parameter]
+
+
+def test_swagger_and_openapi_contract() -> None:
+    users = "/api/users"
+    group = "/api/groups/{group_id}"
+    archive = group + "/messages/{message_ref}"
+    expected: dict[tuple[str, str], tuple[str, set[int]]] = {
+        (users + "/{user_id}", "put"): ("Users", {403, 404, 422}),
+        (users, "get"): ("Users", set()),
+        (users + "/{user_id}/key-packages/{package_id}", "put"): ("Users", {403, 404, 409, 422}),
+        ("/api/groups/", "get"): ("Groups", set()),
+        (group, "put"): ("Groups", {403, 409, 422}),
+        (group + "/epochs/{epoch}", "put"): ("Groups", {403, 404, 409, 422}),
+        (group + "/messages/status", "get"): ("Messages", {403, 404}),
+        (group + "/messages", "get"): ("Messages", {403, 404}),
+        (archive, "put"): ("Messages", {403, 404, 409, 422}),
+        (archive, "get"): ("Messages", {403, 404, 422}),
+    }
+    invitations = {
+        (group + "/invitations", "post"): ("201", {200, 403, 404, 409, 422, 429}),
+        ("/api/invitations", "get"): ("200", {422}),
+        ("/api/invitations/{invitation_id}", "get"): ("200", {404, 422}),
+        ("/api/invitations/{invitation_id}/decision", "put"): ("200", {404, 409, 422}),
+        ("/api/invitations/{invitation_id}/claim", "post"): ("200", {404, 409, 422}),
+    }
+    membership = {
+        ("/api/membership-inbox", "get"): ("Membership", "200", set[int]()),
+        ("/api/membership-inbox/{delivery_id}/ack", "put"): ("Membership", "204", {404, 422}),
+    }
+    public = {
+        "/api/registration-challenges": {"201", "404", "422", "429"},
+        "/api/registrations": {"201", "404", "409", "422", "429"},
+    }
+    with TestClient(app) as client:
+        docs = client.get("/docs")
+        assert docs.status_code == 200 and "/openapi.json" in docs.text
+        schema = client.get("/openapi.json")
+        assert schema.status_code == 200
+
+    paths = cast(dict[str, dict[str, Operation]], schema.json()["paths"])
+    assert {(path, method) for path, item in paths.items() for method in item} == (
+        set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public}
+    )
+    for path, statuses in public.items():
+        op = paths[path]["post"]
+        assert op["tags"] == ["Registration"]
+        assert "security" not in op
+        assert statuses <= op["responses"].keys()
+    protected = {route: (tag, "200", errors) for route, (tag, errors) in expected.items()}
+    protected.update({route: ("Invitations", code, errors) for route, (code, errors) in invitations.items()})
+    protected.update(membership)
+    for (path, method), (tag, code, errors) in protected.items():
+        op = paths[path][method]
+        assert op["tags"] == [tag]
+        schemes = {name for option in op["security"] for name in option}
+        if path == "/api/groups/":
+            assert schemes == {"APIKeyHeader"}
+        elif path == group + "/messages":
+            assert schemes == {"APIKeyHeader", "HTTPBearer"}
+        else:
+            assert schemes == {"HTTPBearer"}
+        assert ({code, "401"} | {str(error) for error in errors}) <= op["responses"].keys()
+
+    for method, model in (("put", "ArchiveReceipt"), ("get", "ArchivedMessageResponse")):
+        param = next(p["schema"] for p in paths[archive][method]["parameters"] if p["name"] == "message_ref")
+        if method == "put":
+            assert param["type"] == "string" and param["format"] == "uuid"
+        else:
+            assert param["type"] == "integer" and param["exclusiveMinimum"] == 0
+        assert schema.json()["paths"][archive][method]["responses"]["200"]["content"][
+            "application/json"]["schema"]["$ref"] == "#/components/schemas/" + model

@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Run the repository's Python and Inspector frontend checks."""
+
+import os
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from secrets import token_hex
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+
+ROOT = Path(__file__).resolve().parent
+FRONTEND = ROOT / "Inspector" / "frontend"
+PYTEST = (sys.executable, "-m", "pytest", "-q", "-ra")
+LOCAL_SUITES = ("tests", "Client/tests", "Security/tests")
+DATABASE_SUITES = ("Server/tests", "Inspector/backend/tests")
+
+
+def check(label: str, command: Sequence[str], env: Mapping[str, str], *, cwd: Path = ROOT) -> bool:
+    print(f"Running {label}", flush=True)
+    try:
+        status = subprocess.run(command, cwd=cwd, env=env, check=False).returncode
+    except OSError as error:
+        print(f"{label} could not run: {error}", file=sys.stderr, flush=True)
+        return False
+    if status:
+        print(f"{label} exited with status {status}.", file=sys.stderr, flush=True)
+    return status == 0
+
+
+def compose(
+    command: Sequence[str], env: Mapping[str, str], *, capture: bool = False, timeout: int = 30,
+) -> str:
+    result = subprocess.run(
+        command, cwd=ROOT, env=env, check=True, text=True, stdout=subprocess.PIPE if capture else None,
+        timeout=timeout,
+    )
+    return result.stdout.strip() if capture else ""
+
+
+def run_database_suites(env: Mapping[str, str]) -> bool:
+    project = f"6200-tests-{uuid4().hex}"
+    # An explicit env file and Compose project keep the demo's configuration out of this run.
+    docker_env = dict(env, POSTGRES_PASSWORD=token_hex(24), CHAT_APP_PASSWORD=token_hex(24),
+                      COMPOSE_PROJECT_NAME=project, ENABLE_DEMO="false", DEMO_KEY="", SERVER_DEMO_IDENTITIES="[]")
+    with TemporaryDirectory(prefix="6200-tests-") as directory:
+        env_file = Path(directory) / "test.env"
+        _ = env_file.write_text("", encoding="utf-8")
+        override = Path(directory) / "ports.yaml"
+        _ = override.write_text('services:\n  db:\n    ports: !override ["127.0.0.1::5432"]\n', encoding="utf-8")
+        command = [
+            "docker", "compose", "--project-directory", str(ROOT), "--env-file", str(env_file),
+            "--project-name", project, "-f", str(ROOT / "compose.yaml"), "-f", str(override),
+        ]
+
+        started = False
+        cleaned = True
+        passed = False
+        blocked = False
+        try:
+            _ = compose(["docker", "compose", "version"], docker_env)
+            print(f"Starting PostgreSQL for integration suites in {project}", flush=True)
+            started = True
+            _ = compose([*command, "up", "-d", "--wait", "--wait-timeout", "90", "db"], docker_env, timeout=180)
+            address = compose([*command, "port", "db", "5432"], docker_env, capture=True)
+            host, _, port = address.rpartition(":")
+            if host != "127.0.0.1" or not port.isdecimal():
+                raise ValueError("Docker did not publish a loopback port for the test database.")
+            _ = compose([
+                *command, "exec", "-T", "--user", "postgres", "db", "psql", "-U", "postgres", "-d", "postgres",
+                "-v", "ON_ERROR_STOP=1", "-c",
+                "CREATE DATABASE chat_demo_migration_test OWNER chat_demo_app TEMPLATE template0",
+            ], docker_env)
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as error:
+            blocked = True
+            print(
+                "BLOCKED: Server and Inspector PostgreSQL tests require Docker Compose and a ready database. "
+                + f"Check `docker compose version` and `docker info`, then rerun `python run_all_tests.py`. {error}",
+                file=sys.stderr, flush=True,
+            )
+        else:
+            app_url = f"postgresql+psycopg://chat_demo_app:{docker_env['CHAT_APP_PASSWORD']}@{address}"
+            live_env = dict(env, RUN_POSTGRES_TESTS="1", SERVER_DATABASE_URL=f"{app_url}/chat_demo",
+                            SERVER_MIGRATION_TEST_URL=f"{app_url}/chat_demo_migration_test")
+            passed = check("Server and Inspector tests with PostgreSQL", [*PYTEST, *DATABASE_SUITES], live_env)
+        finally:
+            if started:
+                try:
+                    _ = compose([*command, "down", "--volumes"], docker_env, timeout=60)
+                except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                    print(f"Cleanup failed for the test project {project}: {error}", file=sys.stderr, flush=True)
+                    cleaned = False
+        if blocked:
+            _ = check("Server and Inspector tests without PostgreSQL", [*PYTEST, *DATABASE_SUITES], env)
+        return passed and cleaned
+
+
+def main() -> int:
+    env = dict(os.environ, RUN_POSTGRES_TESTS="0")
+    for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_DEMO_IDENTITIES",
+                "SERVER_PUBLIC_SIGNUP_ENABLED", "ENABLE_DEMO", "DEMO_KEY"):
+        _ = env.pop(key, None)
+    results = [
+        check("runner, Client and Security Python tests", [*PYTEST, *LOCAL_SUITES], env),
+        run_database_suites(env),
+        check("Inspector frontend tests", ["npm", "test"], env, cwd=FRONTEND),
+        check("Inspector production build and TypeScript", ["npm", "run", "build"], env, cwd=FRONTEND),
+        check("repository-wide BasedPyright", [sys.executable, "-m", "basedpyright", "."], env),
+    ]
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None

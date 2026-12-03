@@ -1,0 +1,7 @@
+*
+!*.json
+!*.html
+!*.ts
+!*.tsx
+!*.css
+!nginx.conf

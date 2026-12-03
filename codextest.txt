@@ -1,0 +1,1 @@
+This file verifies that Codex can create a commit and push it to GitHub.

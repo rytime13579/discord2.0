@@ -320,25 +320,3 @@ def test_v5_migration_keeps_pending_envelope_and_sender_state(tmp_path: Path) ->
         assert store.chat_snapshot(gid, 1) == snapshot
         assert alice.retry_chat(gid, pending.id).index == 1
         assert relay.uploads[0] == relay.uploads[1]
-
-
-def test_demo_capture_two_clients(tmp_path: Path) -> None:
-    from Inspector.backend.capture import DemoCapture
-
-    relay = ChatRelay(tmp_path)
-    gid = joined(relay, "bob")
-    with relay.open("alice", True) as (alice, _):
-        _ = alice.send_chat(gid, "one")
-    for member in ("alice", "bob"):
-        with relay.open(member, True) as (backend, store):
-            _ = backend.sync_chat(gid)
-            saved = store.chat_snapshot(gid, backend.chat_epoch(gid))
-            capture = DemoCapture.model_validate_json(backend.capture_chat(gid)[0])
-            assert capture.metadata.user_id == member and capture.metadata.last_transcript_index == 1
-            assert store.chat_snapshot(gid, backend.chat_epoch(gid)) == saved
-    with relay.open("alice", True) as (alice, _), relay.open("bob", True) as (bob, _):
-        for number in range(6):
-            _ = alice.send_chat(gid, str(number))
-        _ = alice.sync_chat(gid)
-        with pytest.raises(ValueError, match="Sync"):
-            _ = bob.capture_chat(gid)

@@ -15,13 +15,12 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from Server.core import dependencies
-from Server.core.config import DemoIdentity, get_settings
+from Server.core.config import get_settings
 from Server.main import app
 from Server.models import ApiCredential, RegistrationChallenge, User
 from Server.routes import registrations
 from Server.schemas.registration_challenge_response import RegistrationChallengeResponse
 from Server.services import registration
-from Server.tools.backfill_api_credentials import BackfillCounts, backfill
 
 from .test_user_directory_and_key_packages import engine as engine, seed_account
 
@@ -32,7 +31,6 @@ SIGNUP = "/api/registrations"
 @pytest.fixture
 def client(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("SERVER_DATABASE_URL", "postgresql+psycopg://unused/test")
-    monkeypatch.delenv("SERVER_DEMO_IDENTITIES", raising=False)
     monkeypatch.setenv("SERVER_PUBLIC_SIGNUP_ENABLED", "true")
     monkeypatch.setattr(dependencies, "get_session_factory", lambda: sessionmaker(engine))
     monkeypatch.setattr(registrations, "challenge_limit", registrations.PeerRateLimit(20))
@@ -198,20 +196,17 @@ def test_credential_collision_rolls_back(
 
 
 @pytest.mark.parametrize("engine", ["postgres"], indirect=True)
-def test_backfilled_identity_can_update_own_profile(client: TestClient, engine: Engine) -> None:
+def test_registered_identity_can_update_own_profile(client: TestClient, engine: Engine) -> None:
     key = Ed25519PrivateKey.generate()
     raw_key = key.public_key().public_bytes_raw()
+    created = client.post(SIGNUP, json=signed_request(client, key))
+    assert created.status_code == 201
+    token = cast(str, created.json()["api_token"])
+    headers = {"Authorization": f"Bearer {token}"}
     with Session(engine) as db, db.begin():
-        db.add(User(user_id="alice", display_name="Alice", websocket_url="ws://old.example",
-                    signing_public_key=raw_key))
         seed_account(db, "bob", bytes(32), "bob-token")
-    legacy = DemoIdentity.model_validate({
-        "user_id": "alice", "api_token": "existing-token", "signing_public_key_b64": key_b64(key),
-    })
-    with Session(engine) as db:
-        assert backfill(db, [legacy]) == BackfillCounts(1, 0)
 
-    assert client.get("/api/users", headers={"Authorization": "Bearer existing-token"}).status_code == 200
+    assert client.get("/api/users", headers=headers).status_code == 200
     rejected = client.get("/api/users", headers={"Authorization": "Bearer unknown"})
     assert rejected.status_code == 401 and rejected.headers["WWW-Authenticate"] == "Bearer"
     updates = {"display_name": "New name", "websocket_url": "wss://new.example",
@@ -219,7 +214,7 @@ def test_backfilled_identity_can_update_own_profile(client: TestClient, engine: 
     assert client.put("/api/users/alice", json=updates,
                       headers={"Authorization": "Bearer bob-token"}).status_code == 403
     response = client.put("/api/users/alice", json=updates,
-                          headers={"Authorization": "Bearer existing-token"})
+                          headers=headers)
     assert response.status_code == 200 and response.json()["display_name"] == "New name"
     with Session(engine) as db:
         alice = db.get_one(User, "alice")

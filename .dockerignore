@@ -2,11 +2,6 @@
 !Server/
 !Server/*.py
 !requirements.txt
-!demo_config.py
-!Client/
-!Client/**/
-!Client/**/*.py
-!Client/requirements.txt
 !Server/core/
 !Server/core/*.py
 !Server/alembic.ini
@@ -30,8 +25,3 @@
 **/tests/
 Server/run_tests.py
 Server/verify*.py
-
-!Inspector/
-!Inspector/backend/
-!Inspector/backend/*.py
-!Inspector/backend/requirements.txt

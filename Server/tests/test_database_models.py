@@ -233,8 +233,7 @@ def test_client_supplies_uuid_values() -> None:
 
 def test_models_import_and_compile_without_configuration() -> None:
     env = os.environ.copy()
-    for key in ("SERVER_DATABASE_URL", "SERVER_DEMO_IDENTITIES"):
-        _ = env.pop(key, None)
+    _ = env.pop("SERVER_DATABASE_URL", None)
 
     code = """
 from unittest.mock import patch

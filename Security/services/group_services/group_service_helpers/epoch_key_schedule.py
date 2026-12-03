@@ -1,18 +1,9 @@
-from dataclasses import dataclass
 from hashlib import sha256
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF, HKDFExpand
 
 from ....models.group_models.group_state import EpochSecrets
-
-
-@dataclass(frozen=True, slots=True, repr=False)
-class CapturedEpoch:
-    """Inputs observed during epoch setup for the in-memory demo trace."""
-
-    seed: bytes
-    root_path_secret: bytes | None = None
 
 
 """Derive the secrets shared by members in a group epoch. A membership transition

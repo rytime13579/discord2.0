@@ -22,7 +22,6 @@ from Client.backend.client_backend import ClientBackend
 from Client.identity.service import IdentityService
 from Client.models.accounts.local_identity import LocalIdentity
 from Client.models.accounts.user_profile import UserProfile
-from Client.inspection.protocol_events import ProtocolFeed
 from Client.storage.state_store import ClientStateStore
 
 
@@ -75,7 +74,7 @@ class Relay:
 
     @contextmanager
     def open(
-        self, user_id: str, demo_capture: bool = False, *, protocol_feed: ProtocolFeed | None = None,
+        self, user_id: str,
     ) -> Generator[tuple[ClientBackend, ClientStateStore], None, None]:
         identity_service = IdentityService()
         store = ClientStateStore(self.directory / user_id)
@@ -86,7 +85,7 @@ class Relay:
                 store.save_pending_identity(identity)
                 store.save_registered_identity(user_id, user_id)
                 self.identities[user_id] = identity
-            yield ClientBackend(store, identity_service, api, "ws://example.test", demo_capture, protocol_feed), store
+            yield ClientBackend(store, identity_service, api, "ws://example.test"), store
         finally:
             api.close()
             store.close()

@@ -1,1 +1,1 @@
-APP_TITLE = "6200 Foward-Secure Group Messaging"
+APP_TITLE = "Forward-Secure Group Chat"

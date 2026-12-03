@@ -6,11 +6,10 @@ from uuid import UUID
 
 from ..models.messaging.chat import ChatEntry, ChatSync
 
-ChatAction = Literal["history", "sync", "live", "send", "retry", "recover", "capture"]
+ChatAction = Literal["history", "sync", "live", "send", "retry", "recover"]
 
 
 class ChatBackend(Protocol):
-    def capture_chat(self, group_id: str) -> tuple[str, str]: ...
     def chat_history(self, group_id: str) -> tuple[ChatEntry, ...]: ...
     def send_chat(self, group_id: str, body: str) -> ChatEntry: ...
     def retry_chat(self, group_id: str, message_id: UUID) -> ChatEntry: ...
@@ -35,7 +34,6 @@ class ChatResult:
     status: str
     saved_draft: bool = False
     closed_id: UUID | None = None
-    capture_json: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)

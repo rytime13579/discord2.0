@@ -22,16 +22,13 @@ from Client.models.groups.membership import MembershipSyncResult
 from Client.models.invitations.server_invitation import ServerInvitation
 from Client.models.invitations.types import InvitationDecision
 from Client.models.accounts.user_profile import UserProfile
-from Client.inspection.protocol_snapshot import ProtocolSnapshot
-from Client.backend.prototype_backend import PrototypeBackend
-from Client.ui.client_frontend import ClientFrontend
 from Client.ui.signup_frontend import GroupLists, SignupController, SignupFrontend, SignupState, SignupWorker
 
 _PROFILE = UserProfile("user-1", "Ryan Martin")
 _FIRST_PEER = UserProfile("user-2", "Ryan Martin")
 _NEXT_PEER = UserProfile("user-3", "Alice Chen")
 _DIRECTORY_PROMPT = "Click Refresh to load available users."
-_APP_TITLE = "6200 Foward-Secure Group Messaging"
+_APP_TITLE = "Forward-Secure Group Chat"
 
 
 class FakeBackend:
@@ -170,13 +167,7 @@ class FakeBackend:
         _ = group_id
         return ()
 
-    def capture_chat(self, group_id: str) -> tuple[str, str]:
-        return "{}", f"Copied {group_id}."
-
     def chat_epoch(self, group_id: str) -> int:
-        raise AssertionError(group_id)
-
-    def protocol_snapshot(self, group_id: str) -> ProtocolSnapshot | None:
         raise AssertionError(group_id)
 
 
@@ -217,17 +208,6 @@ def _tk_window() -> tk.Tk:
 def _has_branding(frame: tk.Misc) -> bool:
     return any(isinstance(child, ttk.Label) and cast(str, child.cget("text")) == _APP_TITLE
                for child in frame.winfo_children())
-
-
-def test_prototype_window_uses_app_title_in_signup_and_chat() -> None:
-    root = _tk_window()
-    try:
-        frontend = ClientFrontend(root, PrototypeBackend(root.after))
-        assert root.title() == _APP_TITLE
-        assert _has_branding(frontend.signup)
-        assert _has_branding(frontend.chat.winfo_children()[0])
-    finally:
-        root.destroy()
 
 
 def test_real_window_keeps_exact_app_title_after_sign_in() -> None:

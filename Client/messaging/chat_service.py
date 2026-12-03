@@ -1,8 +1,6 @@
 """Use the ciphertext archive with the currently applied local epoch."""
 
-from collections import OrderedDict
 from dataclasses import replace
-from sqlite3 import Error as SqliteError
 from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
@@ -10,7 +8,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from Security.models.group_models.managed_group_state import ManagedGroupState
 from Security.models.user import User
-from Security.services.message_services.message_service import CapturedRatchetStep, MessageService, MissingSenderGeneration
+from Security.services.message_services.message_service import MessageService, MissingSenderGeneration
 
 from ..networking.api_client import ApiClient, ApiHttpError, ApiMalformedResponseError
 from ..models.messaging.chat import ArchiveEntry, ChatEntry, ChatSync
@@ -18,21 +16,15 @@ from ..membership.membership_codec import decode_state, encode_state
 from ..membership.membership_service import MembershipService
 from ..models.accounts.local_identity import LocalIdentity
 from ..models.groups.membership import LeafRoster
-from ..inspection.protocol_events import ProtocolFeed, message_event
 from ..storage.state_store import ClientStateStore
 
 
 class ChatService:
-    def __init__(self, store: ClientStateStore, api: ApiClient, membership: MembershipService,
-                 protocol_feed: ProtocolFeed | None = None) -> None:
+    def __init__(self, store: ClientStateStore, api: ApiClient, membership: MembershipService) -> None:
         self._store: ClientStateStore = store
         self._api: ApiClient = api
         self._membership: MembershipService = membership
         self._messages: MessageService = MessageService()
-        self._protocol_feed: ProtocolFeed | None = protocol_feed
-        self._pending_steps: OrderedDict[UUID, CapturedRatchetStep] | None = (
-            OrderedDict() if protocol_feed is not None and protocol_feed.capture_ratchet_steps else None
-        )
 
     def _load(
         self, identity: LocalIdentity, group_id: str
@@ -47,15 +39,6 @@ class ChatService:
         ):
             raise ValueError("Stored ratchets do not match the applied group state.")
         return restored, roster, saved
-
-    def applied_state(self, identity: LocalIdentity, group_id: str) -> ManagedGroupState:
-        return self._load(identity, group_id)[0]
-
-    def applied_state_and_roster(
-        self, identity: LocalIdentity, group_id: str,
-    ) -> tuple[ManagedGroupState, LeafRoster]:
-        state, roster, _ = self._load(identity, group_id)
-        return state, roster
 
     def send(self, identity: LocalIdentity, token: str, group_id: str, body: str) -> ChatEntry:
         if not body.strip():
@@ -73,18 +56,10 @@ class ChatService:
             raise ValueError("Epoch rotation is required. Sync to publish or wait for the founder.")
         signer = User(identity.profile.id, identity.profile.display_name,
                       Ed25519PrivateKey.from_private_bytes(identity.signing_private_key))
-        captured: list[CapturedRatchetStep] = []
-        packet = self._messages.encrypt(signer, state, body,
-                                        capture_step=captured.append if self._pending_steps is not None else None)
+        packet = self._messages.encrypt(signer, state, body)
         entry = ChatEntry(uuid4(), packet, identity.profile.id, body, None, replaces)
         self._store.save_chat(entry, before, encode_state(state, roster))
-        if self._pending_steps is not None:
-            if replaces is not None:
-                _ = self._pending_steps.pop(replaces, None)
-            self._pending_steps[entry.id] = captured[0]
-            if len(self._pending_steps) > 64:
-                _ = self._pending_steps.popitem(last=False)
-        return self._upload(token, entry, state)
+        return self._upload(token, entry)
 
     def retry(self, identity: LocalIdentity, token: str, group_id: str, message_id: UUID) -> ChatEntry:
         _ = self._membership.load(identity, group_id)
@@ -114,40 +89,10 @@ class ChatService:
                 return self._send(identity, token, group_id, entry.body, entry.id)
         raise ValueError("The pending send was already replaced.")
 
-    def _upload(self, token: str, entry: ChatEntry, state: ManagedGroupState | None = None) -> ChatEntry:
+    def _upload(self, token: str, entry: ChatEntry) -> ChatEntry:
         receipt = self._api.upload_message(token, entry.id, entry.packet)
-        self._confirm(entry, receipt.index, state)
+        _ = self._store.confirm_chat(entry, receipt.index)
         return replace(entry, index=receipt.index)
-
-    def _confirm(self, entry: ChatEntry, index: int, state: ManagedGroupState | None) -> None:
-        if state is None and self._protocol_feed is not None:
-            # The pending outbox prevents a later local send in the same epoch.
-            # Read before confirming so another window cannot advance it on
-            # the strength of this receipt before the trace reads it.
-            try:
-                saved = self._store.chat_snapshot(entry.packet.group_id, entry.packet.epoch)
-                if saved is not None:
-                    state, _ = decode_state(saved)
-            except (SqliteError, ValueError):
-                pass  # Record the receipt even if trace data is unavailable.
-        confirmed = self._store.confirm_chat(entry, index)
-        captured = self._pending_steps.pop(entry.id, None) if self._pending_steps is not None else None
-        if not confirmed or self._protocol_feed is None:
-            return
-        leaf, generation = None, None
-        if state is not None and (state.group_id, state.epoch) == (entry.packet.group_id, entry.packet.epoch):
-            leaf = state.own_leaf_index
-            generation = self._used_generation(state, leaf)
-        self._protocol_feed.publish(message_event(
-            "message_sent", entry.packet.group_id, entry.id, entry.packet.epoch, leaf, generation, index, captured,
-            client_id=entry.sender,
-        ))
-
-    @staticmethod
-    def _used_generation(state: ManagedGroupState, leaf: int) -> int | None:
-        # Normal encrypt and authenticated decrypt already advanced this sender once.
-        ratchet = state.get_sender_ratchet(leaf)
-        return ratchet.next_generation - 1 if ratchet is not None and ratchet.next_generation > 0 else None
 
     def history(self, identity: LocalIdentity, group_id: str) -> tuple[ChatEntry, ...]:
         _ = self._membership.load(identity, group_id)
@@ -223,7 +168,7 @@ class ChatService:
                 saved = known.get(ref.id)
                 if saved is not None:
                     if saved.packet == packet:
-                        self._confirm(saved, ref.index, state)
+                        _ = self._store.confirm_chat(saved, ref.index)
                     else:
                         invalid.append(ref.id)
                     continue
@@ -231,11 +176,8 @@ class ChatService:
                 if ref.epoch != state.epoch:
                     other_epoch.append(ref.id)
                     continue
-                captured: list[CapturedRatchetStep] = []
                 try:
-                    leaf, body = self._messages.decrypt_with_sender(
-                        state, packet, capture_step=captured.append if self._pending_steps is not None else None,
-                    )
+                    leaf, body = self._messages.decrypt_with_sender(state, packet)
                 except MissingSenderGeneration:
                     deferred.append(ref)
                     continue
@@ -248,12 +190,6 @@ class ChatService:
                     continue
                 entry = ChatEntry(ref.id, packet, sender, body, ref.index)
                 self._store.save_chat(entry, before, encode_state(state, roster))
-                if self._protocol_feed is not None:
-                    self._protocol_feed.publish(message_event(
-                        "message_received", group_id, entry.id, packet.epoch, leaf,
-                        self._used_generation(state, leaf), ref.index, captured[0] if captured else None,
-                        client_id=identity.profile.id,
-                    ))
                 received += 1
             stalled = len(deferred) == len(pending)
             pending = deferred

@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from hashlib import sha256
 from json import dumps
 from secrets import token_bytes
@@ -34,35 +34,6 @@ class RatchetStep:
     nonce: bytes
     next_ratchet: SenderRatchet
 
-    def capture(
-        self, ratchet: SenderRatchet, effective_nonce: bytes, initial_chain_context: bytes | None = None,
-    ) -> "CapturedRatchetStep":
-        return CapturedRatchetStep(
-            ratchet.chain_secret, ratchet.next_generation, MessageKey(self.message_key, effective_nonce),
-            self.next_ratchet.chain_secret, self.next_ratchet.next_generation,
-            initial_chain_context,
-        )
-
-
-@dataclass(frozen=True, repr=False)
-class MessageKey:
-    """The AES-GCM key and effective nonce used by one application message."""
-
-    key: bytes
-    nonce: bytes
-
-
-@dataclass(frozen=True, repr=False)
-class CapturedRatchetStep:
-    """An in-memory record of the exact ratchet inputs and outputs of a message."""
-
-    input_chain_secret: bytes
-    generation: int
-    message_key: MessageKey
-    next_chain_secret: bytes
-    next_generation: int
-    initial_chain_context: bytes | None = None
-
 
 """Protect application messages within a group epoch. Sending signs the text and
 encrypts both the signed payload and its sender metadata. Receiving checks the
@@ -92,23 +63,8 @@ class MessageService:
             ),
         )
 
-    def current_receive_chains(self, state: ManagedGroupState) -> tuple[SenderRatchet | None, ...]:
-        """Snapshot each occupied leaf at its current generation under the ratchet lock."""
-        state, secrets = self._require_state(state)
-        context = self._context(state)
-        with _RATCHET_LOCK:
-            chains: list[SenderRatchet | None] = []
-            for leaf, key in enumerate(state.member_signing_keys):
-                if key is None:
-                    chains.append(None)
-                    continue
-                current = self._ratchet(state, secrets, context, leaf)
-                chains.append(SenderRatchet(current.chain_secret, current.next_generation))
-            return tuple(chains)
-
     def encrypt(
-        self, sender: User, state: GroupState, plaintext: str, *,
-        capture_step: Callable[[CapturedRatchetStep], None] | None = None,
+        self, sender: User, state: GroupState, plaintext: str,
     ) -> ApplicationMessage:
         """Sign and encrypt the sender’s plaintext using its group state, advance its local ratchet, and return an application message."""
         state, secrets = self._require_state(state)
@@ -123,7 +79,6 @@ class MessageService:
         with _RATCHET_LOCK:
             if state.rotation_due:
                 raise ValueError("Epoch rotation required before sending another message.")
-            initializing = capture_step is not None and state.get_sender_ratchet(leaf_index) is None
             ratchet = self._ratchet(state, secrets, context, leaf_index)
             step = self.advance_ratchet(ratchet)
 
@@ -146,16 +101,13 @@ class MessageService:
                 ciphertext=ciphertext,
             )
             state.set_sender_ratchet(leaf_index, step.next_ratchet)
-            if capture_step is not None:
-                capture_step(step.capture(ratchet, nonce, context if initializing else None))
             return message
 
     def decrypt(self, state: GroupState, message: ApplicationMessage) -> str:
         return self.decrypt_with_sender(state, message)[1]
 
     def decrypt_with_sender(
-        self, state: GroupState, message: ApplicationMessage, *,
-        capture_step: Callable[[CapturedRatchetStep], None] | None = None,
+        self, state: GroupState, message: ApplicationMessage,
     ) -> tuple[int, str]:
         """Use the recipient’s group state to decrypt and verify the application message, advance the sender’s receive ratchet, and return decoded text."""
         state, secrets = self._require_state(state)
@@ -169,22 +121,15 @@ class MessageService:
             return self._member_key(state, leaf), self._ratchet(state, secrets, context, leaf)
 
         with _RATCHET_LOCK:
-            captured: list[CapturedRatchetStep] | None = [] if capture_step is not None else None
             leaf, plaintext, next_chain = self.open_envelope(
                 message, state.transcript_hash, secrets.sender_data_secret, sender,
-                capture_step=captured.append if captured is not None else None,
             )
-            initializing = captured is not None and state.get_sender_ratchet(leaf) is None
-            if capture_step is not None and captured is not None:
-                trace = captured[0]
-                capture_step(replace(trace, initial_chain_context=context) if initializing else trace)
             state.set_sender_ratchet(leaf, next_chain)
             return leaf, plaintext
 
     def open_envelope(
         self, message: ApplicationMessage, transcript_hash: bytes, sender_data_secret: bytes,
-        sender: Callable[[int], tuple[bytes, SenderRatchet]], *,
-        capture_step: Callable[[CapturedRatchetStep], None] | None = None,
+        sender: Callable[[int], tuple[bytes, SenderRatchet]],
     ) -> tuple[int, str, SenderRatchet]:
         """Authenticate one envelope, returning the next chain only after verification."""
         leaf, generation, guard, aad = self._open_sender_data(message, transcript_hash, sender_data_secret)
@@ -197,17 +142,7 @@ class MessageService:
         step = self.advance_ratchet(ratchet)
         nonce = self._nonce(step.nonce, guard)
         plaintext = self._open_payload(message, aad, public_key, step.message_key, nonce)
-        if capture_step is not None:
-            capture_step(step.capture(ratchet, nonce))
         return leaf, plaintext, step.next_ratchet
-
-    def open_with_message_key(
-        self, message: ApplicationMessage, transcript_hash: bytes, sender_data_secret: bytes,
-        signing_key: Callable[[int], bytes], material: MessageKey,
-    ) -> str:
-        """Authenticate an archived envelope using supplied material and epoch context."""
-        leaf, _, _, aad = self._open_sender_data(message, transcript_hash, sender_data_secret)
-        return self._open_payload(message, aad, signing_key(leaf), material.key, material.nonce)
 
     def _open_sender_data(
         self, message: ApplicationMessage, transcript_hash: bytes, sender_data_secret: bytes,

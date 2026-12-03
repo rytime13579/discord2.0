@@ -25,7 +25,6 @@ def test_swagger_and_openapi_contract() -> None:
         (users + "/{user_id}", "put"): ("Users", {403, 404, 422}),
         (users, "get"): ("Users", set()),
         (users + "/{user_id}/key-packages/{package_id}", "put"): ("Users", {403, 404, 409, 422}),
-        ("/api/groups/", "get"): ("Groups", set()),
         (group, "put"): ("Groups", {403, 409, 422}),
         (group + "/epochs/{epoch}", "put"): ("Groups", {403, 404, 409, 422}),
         (group + "/messages/status", "get"): ("Messages", {403, 404}),
@@ -70,12 +69,7 @@ def test_swagger_and_openapi_contract() -> None:
         op = paths[path][method]
         assert op["tags"] == [tag]
         schemes = {name for option in op["security"] for name in option}
-        if path == "/api/groups/":
-            assert schemes == {"APIKeyHeader"}
-        elif path == group + "/messages":
-            assert schemes == {"APIKeyHeader", "HTTPBearer"}
-        else:
-            assert schemes == {"HTTPBearer"}
+        assert schemes == {"HTTPBearer"}
         assert ({code, "401"} | {str(error) for error in errors}) <= op["responses"].keys()
 
     for method, model in (("put", "ArchiveReceipt"), ("get", "ArchivedMessageResponse")):

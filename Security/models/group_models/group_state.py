@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from .ratchet_tree import RatchetTree
 
-# Project interval: ((sum of three student-ID suffixes) % 10) + 2.
+# Keep the client and archive aligned on when an epoch must rotate.
 EPOCH_MESSAGE_LIMIT = 7
 
 @dataclass(eq=False)

@@ -1,5 +1,4 @@
 import base64
-import json
 import os
 import subprocess
 import sys
@@ -49,7 +48,6 @@ def identities(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, str]]
         "SERVER_DATABASE_URL",
         "postgresql+psycopg://demo:test-password@127.0.0.1:1/chat_demo",
     )
-    monkeypatch.setenv("SERVER_DEMO_IDENTITIES", json.dumps(rows))
 
     try:
         yield rows
@@ -59,8 +57,7 @@ def identities(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, str]]
 
 def test_base_imports_without_server_configuration() -> None:
     env = os.environ.copy()
-    for name in ("SERVER_DATABASE_URL", "SERVER_DEMO_IDENTITIES"):
-        _ = env.pop(name, None)
+    _ = env.pop("SERVER_DATABASE_URL", None)
 
     _ = subprocess.run(
         [sys.executable, "-c", "from Server.core.database import Base"],
@@ -70,48 +67,20 @@ def test_base_imports_without_server_configuration() -> None:
     )
 
 
-def test_settings_load_pinned_keys_and_mask_secrets(
-    identities: list[dict[str, str]],
-) -> None:
+@pytest.mark.usefixtures("identities")
+def test_settings_mask_database_password() -> None:
     settings = get_settings()
     assert settings is get_settings()
-    assert [(i.user_id, i.signing_public_key) for i in settings.demo_identities] == [
-        (row["user_id"], base64.b64decode(row["signing_public_key_b64"]))
-        for row in identities
-    ]
-
-    for secret in ("test-password", *(row["api_token"] for row in identities)):
-        assert secret not in repr(settings)
+    assert settings.database_url.get_secret_value().endswith("/chat_demo")
+    assert "test-password" not in repr(settings)
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        pytest.param("signing_public_key_b64", "!", id="invalid-base64"),
-        pytest.param("signing_public_key_b64", "YQ==", id="short-key"),
-        pytest.param("user_id", "Alice", id="duplicate-user"),
-        pytest.param("api_token", "test-token-Alice", id="duplicate-token"),
-        pytest.param("user_id", " ", id="blank-user"),
-        pytest.param("api_token", "", id="empty-token"),
-    ],
-)
-def test_invalid_identity_rejected_without_secret_leak(
-    identities: list[dict[str, str]],
-    monkeypatch: pytest.MonkeyPatch,
-    field: str,
-    value: str,
-) -> None:
-    monkeypatch.setenv(
-        "SERVER_DEMO_IDENTITIES",
-        json.dumps([identities[0], identities[1] | {field: value}]),
-    )
-
-    with pytest.raises(ValueError) as error:
+@pytest.mark.usefixtures("identities")
+def test_invalid_database_url_does_not_leak_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SERVER_DATABASE_URL", "postgresql://chat:test-password@example.test/chat")
+    with pytest.raises(ValueError, match="Invalid SERVER_DATABASE_URL") as error:
         _ = get_settings()
-
-    message = "".join(traceback.format_exception(error.value))
-    for secret in ("test-password", *(row["api_token"] for row in identities)):
-        assert secret not in message
+    assert "test-password" not in "".join(traceback.format_exception(error.value))
 
 
 @pytest.mark.usefixtures("identities")

@@ -1,8 +1,6 @@
 """SQLite persistence for client accounts, groups, and invitation packages."""
 
 import sqlite3
-from collections.abc import Generator
-from contextlib import contextmanager
 from json import dumps, loads
 from pathlib import Path
 from typing import cast
@@ -127,13 +125,6 @@ class ClientStateStore:
         ):
             raise RuntimeError("Invalid local identity stored in the client database.")
         return LocalIdentity(UserProfile(user_id, display_name), signing_private_key, api_token)
-
-    @contextmanager
-    def read_transaction(self) -> Generator[None, None, None]:
-        """Keep related reads on the same SQLite snapshot."""
-        with self._connection:
-            _ = self._connection.execute("BEGIN")
-            yield
 
     def save_pending_identity(self, identity: LocalIdentity) -> None:
         if identity.api_token is not None:

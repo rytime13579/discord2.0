@@ -1,64 +1,11 @@
-x-demo-env: &demo-env
-  ENABLE_DEMO: ${ENABLE_DEMO-false}
-  DEMO_KEY: ${DEMO_KEY:-}
-
 x-server: &server
   build:
     context: .
     dockerfile: Server/Dockerfile
-  image: ${COMPOSE_PROJECT_NAME:-chat6200}-server:local
+  image: ${COMPOSE_PROJECT_NAME:-group-chat}-server:local
   environment:
-    <<: *demo-env
     SERVER_DATABASE_URL: postgresql+psycopg://chat_demo_app:${CHAT_APP_PASSWORD:?Set a URL-safe application password}@db:5432/chat_demo
-    SERVER_DEMO_IDENTITIES: ${SERVER_DEMO_IDENTITIES:-[]}
     SERVER_PUBLIC_SIGNUP_ENABLED: ${SERVER_PUBLIC_SIGNUP_ENABLED:-false}
-
-x-client-env: &client-env
-  <<: *demo-env
-  DEMO_PROTOCOL_WS_BIND_HOST: 0.0.0.0
-  DEMO_PROTOCOL_WS_BIND_PORT: "8767"
-  DEMO_PROTOCOL_REGISTRATION_URL: http://inspector-backend:8766/internal/protocol/register
-  DISPLAY: ${DISPLAY:-}
-  XAUTHORITY: /run/demo.Xauthority
-
-x-client: &client
-  build:
-    context: .
-    dockerfile: Client/Dockerfile
-    args:
-      CLIENT_UID: ${DEMO_CLIENT_UID:-1000}
-      CLIENT_GID: ${DEMO_CLIENT_GID:-1000}
-  image: ${COMPOSE_PROJECT_NAME:-chat6200}-client:local
-  init: true
-  depends_on:
-    api:
-      condition: service_healthy
-  command:
-    - /bin/sh
-    - -ec
-    - >-
-      exec python -m Client.client_runner --mode real
-      --server-url http://api:8000
-      --display-name "$$CLIENT_DISPLAY_NAME"
-      --websocket-url "ws://$$CLIENT_PEER_HOST:8765"
-      --websocket-bind-host 0.0.0.0 --websocket-bind-port 8765
-      --data-dir /data
-
-x-x11: &x11
-  type: bind
-  source: /tmp/.X11-unix
-  target: /tmp/.X11-unix
-  read_only: true
-  bind:
-    create_host_path: false
-
-x-xauth: &xauth
-  type: bind
-  source: ${DEMO_XAUTHORITY:-/tmp/6200-demo.Xauthority}
-  target: /run/demo.Xauthority
-  read_only: true
-  bind:
-    create_host_path: false
 
 services:
   db:
@@ -70,7 +17,7 @@ services:
       CHAT_APP_PASSWORD: ${CHAT_APP_PASSWORD:?Set the application password}
     volumes:
       - chat-data:/var/lib/postgresql/data
-      - ./Server/init-demo.sql:/docker-entrypoint-initdb.d/10-demo.sql:ro
+      - ./Server/init-db.sql:/docker-entrypoint-initdb.d/10-chat.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
       interval: 2s
@@ -98,105 +45,5 @@ services:
       timeout: 3s
       retries: 30
 
-  alice:
-    <<: *client
-    environment:
-      <<: *client-env
-      CLIENT_DISPLAY_NAME: Alice
-      DEMO_PROTOCOL_CLIENT_ALIAS: alice
-      CLIENT_PEER_HOST: alice
-    volumes:
-      - *x11
-      - *xauth
-      - alice-data:/data
-
-  bob:
-    <<: *client
-    environment:
-      <<: *client-env
-      CLIENT_DISPLAY_NAME: Bob
-      DEMO_PROTOCOL_CLIENT_ALIAS: bob
-      CLIENT_PEER_HOST: bob
-    volumes:
-      - *x11
-      - *xauth
-      - bob-data:/data
-
-  inspector-backend:
-    build:
-      context: .
-      dockerfile: Inspector/backend/Dockerfile
-    image: ${COMPOSE_PROJECT_NAME:-chat6200}-inspector-backend:local
-    environment:
-      <<: *demo-env
-      INSPECTOR_SERVER_URL: http://api:8000
-      INSPECTOR_PROTOCOL_UPSTREAMS: >-
-        {"alice":"ws://alice:8767/","bob":"ws://bob:8767/","edith":"ws://edith:8767/","fred":"ws://fred:8767/","greg":"ws://greg:8767/"}
-    depends_on:
-      api:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:8766/health', timeout=2).close()"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
-
-  inspector:
-    build:
-      context: ./Inspector/frontend
-      dockerfile: Dockerfile
-    image: ${COMPOSE_PROJECT_NAME:-chat6200}-inspector:local
-    ports:
-      - "127.0.0.1:8766:8767"
-    depends_on:
-      inspector-backend:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8767/"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
-
-  edith:
-    <<: *client
-    environment:
-      <<: *client-env
-      CLIENT_DISPLAY_NAME: Edith
-      DEMO_PROTOCOL_CLIENT_ALIAS: edith
-      CLIENT_PEER_HOST: edith
-    volumes:
-      - *x11
-      - *xauth
-      - edith-data:/data
-
-  fred:
-    <<: *client
-    environment:
-      <<: *client-env
-      CLIENT_DISPLAY_NAME: Fred
-      DEMO_PROTOCOL_CLIENT_ALIAS: fred
-      CLIENT_PEER_HOST: fred
-    volumes:
-      - *x11
-      - *xauth
-      - fred-data:/data
-
-  greg:
-    <<: *client
-    environment:
-      <<: *client-env
-      CLIENT_DISPLAY_NAME: Greg
-      DEMO_PROTOCOL_CLIENT_ALIAS: greg
-      CLIENT_PEER_HOST: greg
-    volumes:
-      - *x11
-      - *xauth
-      - greg-data:/data
-
 volumes:
   chat-data:
-  alice-data:
-  bob-data:
-  edith-data:
-  fred-data:
-  greg-data:

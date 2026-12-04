@@ -39,3 +39,4 @@ class Message(Base):
     transcript_index: Mapped[int] = mapped_column(BigInteger)
     encrypted_sender_data: Mapped[bytes] = mapped_column(LargeBinary)
     ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    payload_digest: Mapped[bytes | None] = mapped_column(LargeBinary)

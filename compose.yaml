@@ -6,12 +6,12 @@ x-server: &server
   environment:
     SERVER_DATABASE_URL: postgresql+psycopg://chat_demo_app:${CHAT_APP_PASSWORD:?Set a URL-safe application password}@db:5432/chat_demo
     SERVER_PUBLIC_SIGNUP_ENABLED: ${SERVER_PUBLIC_SIGNUP_ENABLED:-false}
+    SERVER_BROWSER_ORIGIN: ${SERVER_BROWSER_ORIGIN:-https://localhost:8443}
+    SERVER_BROWSER_SESSION_SECONDS: ${SERVER_BROWSER_SESSION_SECONDS:-604800}
 
 services:
   db:
     image: postgres:16
-    ports:
-      - "127.0.0.1:15432:5432"
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set the bootstrap password}
       CHAT_APP_PASSWORD: ${CHAT_APP_PASSWORD:?Set the application password}
@@ -33,8 +33,6 @@ services:
 
   api:
     <<: *server
-    ports:
-      - "127.0.0.1:8000:8000"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -45,5 +43,26 @@ services:
       timeout: 3s
       retries: 30
 
+  web:
+    build:
+      context: .
+      dockerfile: BrowserClient/Dockerfile
+    image: ${COMPOSE_PROJECT_NAME:-group-chat}-web:local
+    environment:
+      BROWSER_SITE: ${BROWSER_SITE:-localhost}
+    ports:
+      - "${BROWSER_BIND_ADDRESS:-127.0.0.1}:${BROWSER_HTTPS_PORT:-8443}:443"
+    volumes:
+      - web-data:/data
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
 volumes:
   chat-data:
+  web-data:

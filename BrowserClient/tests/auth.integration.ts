@@ -1,0 +1,931 @@
+import { expect, test } from "@playwright/test";
+import type { BrowserContext, Page } from "@playwright/test";
+
+const cookieName = "__Host-chat-session";
+const password = "test-only long passphrase";
+
+async function authenticate(page: Page, username: string, register = false) {
+  await page.goto("/");
+  if (register) await page.getByRole("button", { name: "Create account" }).click();
+  await page.getByLabel("Username").fill(username);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: register ? "Register" : "Sign in", exact: true }).click();
+  await expect(page.getByRole("heading", { name: username })).toBeVisible();
+  const device = page.locator("p code");
+  await expect(device).toHaveText(/^browser-[a-f0-9]{32}$/);
+  return device.innerText();
+}
+
+test("profiles share an account and keep separate identities across reload, renewal and revocation", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser authentication test URL.");
+  const firstContext = await browser.newContext({ baseURL });
+  const secondContext = await browser.newContext({ baseURL });
+  try {
+    const first = await firstContext.newPage();
+    const second = await secondContext.newPage();
+    const one = await authenticate(first, "shared-account", true);
+    const two = await authenticate(second, "shared-account");
+    expect(two).not.toBe(one);
+
+    const original = (await firstContext.cookies()).find((cookie) => cookie.name === cookieName);
+    expect(original).toMatchObject({ httpOnly: true, secure: true, sameSite: "Strict", path: "/" });
+    expect(original!.expires).toBeGreaterThan(Date.now() / 1000);
+    expect(await first.evaluate(() => document.cookie)).not.toContain(cookieName);
+    await first.reload();
+    await expect(first.locator("p code")).toHaveText(one);
+
+    const renewedResponse = first.waitForResponse((response) => response.url().endsWith("/api/browser/session/renew"));
+    await first.getByRole("button", { name: "Renew session" }).click();
+    expect((await renewedResponse).status()).toBe(200);
+    expect((await firstContext.cookies()).find((cookie) => cookie.name === cookieName)?.value).not.toBe(original!.value);
+    await expect(first.locator("p code")).toHaveText(one);
+    await expect(first.getByRole("button", { name: "Sign out" })).toBeEnabled();
+    await first.reload();
+    const secondRow = first.getByRole("listitem").filter({ hasText: two });
+    await secondRow.getByRole("button", { name: "Revoke" }).click();
+    await expect(secondRow).toContainText("Revoked");
+    await second.reload();
+    await expect(second.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+    expect((await second.request.get("/api/users")).status()).toBe(401);
+
+    await first.getByRole("button", { name: "Sign out" }).click();
+    await expect(first.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+    expect((await firstContext.cookies()).find((cookie) => cookie.name === cookieName)).toBeUndefined();
+    expect(await authenticate(first, "shared-account")).toBe(one);
+  } finally {
+    await firstContext.close();
+    await secondContext.close();
+  }
+});
+
+test("expired browser sessions require password sign-in and preserve local enrollment", async ({ page }) => {
+  test.setTimeout(50_000);
+  const deviceId = await authenticate(page, "expiring-account", true);
+  await expect.poll(async () => (await page.request.get("/api/browser/session")).status(), { timeout: 40_000 }).toBe(401);
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+  expect(await authenticate(page, "expiring-account")).toBe(deviceId);
+});
+
+async function sync(page: Page) {
+  await page.getByRole("button", { name: "Sync chat" }).click();
+  await expect(page.getByRole("button", { name: "Sync chat" })).toBeEnabled();
+}
+
+async function send(page: Page, text: string) {
+  await page.getByLabel("Message", { exact: true }).fill(text);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+}
+
+function observeWrites(context: BrowserContext): string[] {
+  const bodies: string[] = [];
+  context.on("request", (request) => {
+    const body = request.postData();
+    if (body !== null) bodies.push(body);
+  });
+  return bodies;
+}
+
+async function storedRecord(page: Page, database: string, store: string, id: string): Promise<unknown> {
+  return page.evaluate(async ({ database, store, id }) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open(database, 1);
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      return await new Promise<unknown>((resolve, reject) => {
+        const read = db.transaction(store).objectStore(store).get(id);
+        read.onsuccess = () => {
+          const result = read.result as unknown;
+          if (result && typeof result === "object" && "offers" in result && result.offers instanceof Map) {
+            resolve({ ...result, offers: Object.fromEntries(result.offers as Map<string, unknown>) });
+          } else {
+            resolve(result);
+          }
+        };
+        read.onerror = () => reject(read.error);
+      });
+    } finally {
+      db.close();
+    }
+  }, { database, store, id });
+}
+
+function expectLocalSecrets(bodies: string[], secrets: Uint8Array[]) {
+  expect(secrets).toHaveLength(4);
+  for (const secret of secrets) {
+    expect(secret).toHaveLength(32);
+    const bytes = Buffer.from(secret);
+    for (const body of bodies) {
+      expect(body).not.toContain(bytes.toString("base64"));
+      expect(body).not.toContain(bytes.toString("hex"));
+      expect(body).not.toContain(JSON.stringify([...secret]));
+    }
+  }
+}
+
+async function savedGroup(page: Page, device: string, groupId: string) {
+  return page.evaluate(async ({ device, groupId }) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open("group-chat-messages", 1);
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      return await new Promise<{
+        generation: number | undefined; epoch: number | undefined;
+        outbox: { id: string; packet: unknown } | null | undefined; pendingAcks: string[];
+      }>((resolve, reject) => {
+        const read = db.transaction("chat").objectStore("chat").get(device);
+        read.onerror = () => reject(read.error);
+        read.onsuccess = () => {
+          const data = read.result as {
+            groups: {
+              id: string;
+              state: { epoch: number; ownLeafIndex: number; ratchets: [number, Uint8Array, number][] } | null;
+              outbox: { id: string; packet: unknown } | null;
+            }[];
+            pendingAcks?: Set<string>;
+          } | undefined;
+          const group = data?.groups.find((item) => item.id === groupId);
+          const state = group?.state;
+          resolve({
+            generation: state?.ratchets.find(([leaf]) => leaf === state.ownLeafIndex)?.[2],
+            epoch: state?.epoch, outbox: group?.outbox, pendingAcks: [...(data?.pendingAcks ?? [])],
+          });
+        };
+      });
+    } finally {
+      db.close();
+    }
+  }, { device, groupId });
+}
+
+async function joinPair(founder: Page, member: Page, device: string, name: string) {
+  await founder.getByLabel("Group name").fill(name);
+  await founder.getByRole("button", { name: "Create group" }).click();
+  await founder.getByLabel("Device ID", { exact: true }).fill(device);
+  await founder.getByRole("button", { name: "Invite device" }).click();
+  await expect(founder.getByLabel("Device ID", { exact: true })).toHaveValue("");
+  await sync(member);
+  await member.getByRole("button", { name: "Accept invitation" }).click();
+  await expect(member.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
+  await sync(founder);
+  await founder.getByRole("button", { name: "Enroll device" }).click();
+  await expect(founder.getByText("Epoch 1", { exact: true })).toBeVisible();
+  await sync(member);
+  await expect(member.getByText("Epoch 1", { exact: true })).toBeVisible();
+}
+
+test("browser group chat persists ratchets, reuses the encrypted outbox and excludes removed devices", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  const first = await browser.newContext({ baseURL });
+  const second = await browser.newContext({ baseURL });
+  try {
+    const founderWrites = observeWrites(first);
+    const memberWrites = observeWrites(second);
+    // Isolate the explicit reload and sync from reconnect-triggered retries in either founder tab.
+    await first.routeWebSocket("**/api/browser/live", () => {});
+    const founder = await first.newPage();
+    const member = await second.newPage();
+    // This test controls exactly when the member reads duplicate archive records and a removal.
+    await member.routeWebSocket("**/api/browser/live", () => {});
+    const founderDevice = await authenticate(founder, "chat-pair", true);
+    const device = await authenticate(member, "chat-peer", true);
+    expect(founderDevice).not.toBe(device);
+    const founderCookie = (await first.cookies()).find(({ name }) => name === cookieName);
+    const memberCookie = (await second.cookies()).find(({ name }) => name === cookieName);
+    expect(founderCookie?.value).toBeDefined();
+    expect(memberCookie?.value).toBeDefined();
+    expect(founderCookie?.value).not.toBe(memberCookie?.value);
+    for (const peer of [founder, member]) {
+      const directory = await peer.request.get("/api/users");
+      expect(directory.status()).toBe(200);
+      expect(await directory.json()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ user_id: founderDevice }), expect.objectContaining({ user_id: device }),
+      ]));
+    }
+    const founderIdentity = await storedRecord(founder, "group-chat-browser", "devices", "chat-pair") as { seed: Uint8Array };
+    const memberIdentity = await storedRecord(member, "group-chat-browser", "devices", "chat-peer") as { seed: Uint8Array };
+    expect(founderIdentity.seed).not.toEqual(memberIdentity.seed);
+    const invitationKeys: Uint8Array[] = [];
+    await second.route("**/api/invitations/*/decision", async (route) => {
+      const invitation = new URL(route.request().url()).pathname.split("/").at(-2)!;
+      const data = await storedRecord(member, "group-chat-messages", "chat", device) as {
+        offers: Record<string, { init: Uint8Array; leaf: Uint8Array }>;
+      };
+      const offer = data.offers[invitation];
+      expect(offer).toBeDefined();
+      invitationKeys.push(offer!.init, offer!.leaf);
+      await route.continue();
+    });
+    await joinPair(founder, member, device, "Encrypted test room");
+    const groupId = await founder.getByLabel("Group", { exact: true }).inputValue();
+    const uploads: { url: string; body: string | null }[] = [];
+    await first.route("**/messages/*", async (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      uploads.push({ url: route.request().url(), body: route.request().postData() });
+      if (uploads.length !== 1) return route.continue();
+      const persisted = await savedGroup(founder, founderDevice, groupId);
+      expect(persisted.generation).toBe(1);
+      expect(persisted.outbox).toEqual({
+        id: new URL(route.request().url()).pathname.split("/").at(-1),
+        packet: route.request().postDataJSON() as unknown,
+      });
+      const accepted = await route.fetch();
+      expect(accepted.ok()).toBe(true);
+      await route.abort();
+    });
+    await send(founder, "first encrypted message");
+    await expect(founder.getByRole("alert")).toBeVisible();
+    await founder.reload();
+    await expect(founder.getByText("first encrypted message", { exact: true })).toBeVisible();
+    expect(uploads).toHaveLength(2);
+    expect(uploads[1]).toEqual(uploads[0]);
+    expect(uploads[0]?.body).not.toContain("first encrypted message");
+    expect(JSON.parse(uploads[0]!.body!)).toEqual({
+      epoch: 1, encrypted_sender_data: expect.any(String), ciphertext: expect.any(String),
+    });
+    const transcriptPath = "/api/groups/" + groupId + "/messages";
+    const firstArchived = await member.request.get(transcriptPath + "/1");
+    expect(firstArchived.status()).toBe(200);
+    expect(await firstArchived.json()).toEqual({
+      ...JSON.parse(uploads[0]!.body!),
+      group_id: groupId, transcript_index: 1, message_id: uploads[0]!.url.split("/").at(-1),
+    });
+
+    const follower = await first.newPage();
+    await follower.goto("/");
+    await expect(follower.getByText("first encrypted message", { exact: true })).toBeVisible();
+    await Promise.all([send(founder, "first tab"), send(follower, "second tab")]);
+    await expect(founder.getByLabel("Message", { exact: true })).toHaveValue("");
+    await expect(follower.getByLabel("Message", { exact: true })).toHaveValue("");
+    const transcript = "**/api/groups/" + groupId + "/epochs/1/messages";
+    await member.route(transcript, async (route) => {
+      const response = await route.fetch();
+      const batch = await response.json() as { messages: unknown[] };
+      await route.fulfill({ response, json: { ...batch, messages: [...batch.messages, ...batch.messages].reverse() } });
+    });
+    await member.reload();
+    for (const value of ["first encrypted message", "first tab", "second tab"]) {
+      await expect(member.getByText(value, { exact: true })).toHaveCount(1);
+    }
+    const replySent = member.waitForRequest((request) => request.method() === "PUT" && request.url().includes(transcriptPath + "/"));
+    await send(member, "encrypted answer");
+    await expect(member.getByText("encrypted answer", { exact: true })).toBeVisible();
+    await sync(founder);
+    await expect(founder.getByText("encrypted answer", { exact: true })).toBeVisible();
+    const reply = await replySent;
+    expect(reply.postData()).not.toContain("encrypted answer");
+    expect(reply.postDataJSON()).toEqual({ epoch: 1, encrypted_sender_data: expect.any(String), ciphertext: expect.any(String) });
+    const replyArchived = await founder.request.get(transcriptPath + "/4");
+    expect(replyArchived.status()).toBe(200);
+    expect(await replyArchived.json()).toEqual({
+      ...reply.postDataJSON(), group_id: groupId, transcript_index: 4, message_id: reply.url().split("/").at(-1),
+    });
+    expectLocalSecrets([...founderWrites, ...memberWrites], [founderIdentity.seed, memberIdentity.seed, ...invitationKeys]);
+
+    // Lose the response after the membership transition is committed in PostgreSQL.
+    const publications: (string | null)[] = [];
+    await first.route("**/api/groups/" + groupId + "/epochs/2", async (route) => {
+      publications.push(route.request().postData());
+      if (publications.length !== 1) return route.continue();
+      const accepted = await route.fetch();
+      expect(accepted.status()).toBe(200);
+      await route.abort();
+    });
+    await founder.getByRole("button", { name: "Remove device" }).click();
+    await expect(founder.getByRole("alert")).toBeVisible();
+    await founder.reload();
+    await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+    expect(publications).toEqual([publications[0], publications[0]]);
+    const removal = await member.request.get("/api/membership-inbox");
+    expect(await removal.json()).toMatchObject([{ kind: "removed", epoch: 2, payload: "" }]);
+    await send(founder, "after removal");
+    await sync(member);
+    await expect(member.getByText("Membership ended")).toBeVisible();
+    await expect(member.getByText("encrypted answer", { exact: true })).toBeVisible();
+    await expect(member.getByText("after removal", { exact: true })).toHaveCount(0);
+    expect((await member.request.get("/api/groups/" + groupId + "/messages")).status()).toBe(403);
+    expect((await member.request.get(transcriptPath + "/1")).status()).toBe(403);
+    expect((await member.request.get("/api/groups/" + groupId + "/epochs/2/messages")).status()).toBe(403);
+  } finally {
+    await first.close();
+    await second.close();
+  }
+});
+
+test("an offline browser catches up through two rotations and resumes a saved acknowledgment", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(90_000);
+  const first = await browser.newContext({ baseURL });
+  const second = await browser.newContext({ baseURL });
+  try {
+    const founder = await first.newPage();
+    const member = await second.newPage();
+    await authenticate(founder, "offline-rotation", true);
+    const device = await authenticate(member, "offline-rotation");
+    await joinPair(founder, member, device, "Offline test room");
+    const group = "/api/groups/" + await founder.getByLabel("Group", { exact: true }).inputValue();
+    await member.getByRole("button", { name: "Sign out" }).click();
+    await expect(member.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+    await member.close();
+
+    for (let index = 1; index <= 14; index++) {
+      if (index === 8) {
+        const renewed = founder.waitForResponse((response) => response.url().endsWith("/api/browser/session/renew"));
+        await founder.getByRole("button", { name: "Renew session" }).click();
+        expect((await renewed).ok()).toBe(true);
+      }
+      const text = "offline message " + index;
+      await send(founder, text);
+      await expect(founder.getByText(text, { exact: true })).toBeVisible();
+    }
+    await expect(founder.getByText("Epoch 3", { exact: true })).toBeVisible();
+    await send(founder, "live epoch");
+    await expect(founder.getByText("live epoch", { exact: true })).toBeVisible();
+    await founder.close();
+    for (const epoch of [1, 2]) {
+      const response = await first.request.get(group + "/epochs/" + epoch + "/messages");
+      expect(response.status()).toBe(200);
+      expect(await response.json()).toMatchObject({ accepted: 7, active_epoch: 3 });
+    }
+
+    const returning = await second.newPage();
+    let firstAck: string | undefined;
+    let forwardedAck: string | undefined;
+    let retryStatus: number | undefined;
+    let lostResponse = false;
+    let held = true;
+    await second.route("**/api/membership-inbox", async (route) => {
+      const response = await route.fetch();
+      const items = await response.json() as unknown[];
+      await route.fulfill({ response, json: [...items, ...items].reverse() });
+    });
+    await second.route("**/api/membership-inbox/*/ack", async (route) => {
+      const url = route.request().url();
+      firstAck ??= url;
+      if (held) {
+        const persisted = await savedGroup(route.request().frame().page(), device, group.split("/").at(-1)!);
+        expect(persisted.epoch).toBe(2);
+        expect(persisted.pendingAcks).toContain(new URL(url).pathname.split("/").at(-2));
+        return route.abort();
+      }
+      if (url === firstAck && !lostResponse) {
+        const response = await route.fetch();
+        if (response.status() === 204) forwardedAck = url;
+        lostResponse = true;
+        return route.abort();
+      }
+      if (url === firstAck) {
+        const response = await route.fetch();
+        retryStatus = response.status();
+        return route.fulfill({ response });
+      }
+      return route.continue();
+    });
+    expect(await authenticate(returning, "offline-rotation")).toBe(device);
+    await expect(returning.getByRole("alert")).toBeVisible();
+    expect(firstAck).toBeDefined();
+    expect((await first.request.get(group + "/epochs/1/messages")).status()).toBe(200);
+    await returning.close();
+
+    held = false;
+    const resumed = await second.newPage();
+    // Observe the lost acknowledgment response before a live hint can trigger another retry.
+    await resumed.routeWebSocket("**/api/browser/live", () => {});
+    await resumed.goto("/");
+    await expect(resumed.getByRole("alert")).toBeVisible();
+    expect(forwardedAck).toBe(firstAck);
+    expect((await first.request.get(group + "/epochs/1/messages")).status()).toBe(410);
+    expect((await first.request.get(group + "/epochs/2/messages")).status()).toBe(200);
+
+    await sync(resumed);
+    expect(retryStatus).toBe(204);
+    await expect(resumed.getByText("Epoch 3", { exact: true })).toBeVisible();
+    const history = resumed.getByRole("list", { name: "Messages" }).getByRole("listitem");
+    await expect(history).toHaveCount(15);
+    for (let index = 1; index <= 14; index++) {
+      await expect(history.nth(index - 1).getByText("offline message " + index, { exact: true })).toBeVisible();
+    }
+    await expect(history.nth(14)).toContainText("live epoch");
+    expect((await first.request.get(group + "/epochs/2/messages")).status()).toBe(410);
+
+    await send(resumed, "returned device reply");
+    await expect(resumed.getByText("returned device reply", { exact: true })).toBeVisible();
+    const reopened = await first.newPage();
+    await reopened.goto("/");
+    await expect(reopened.getByText("returned device reply", { exact: true })).toBeVisible();
+  } finally {
+    await first.close();
+    await second.close();
+  }
+});
+
+test("revoking an offline device releases retention and the founder removes it on sync", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(60_000);
+  const first = await browser.newContext({ baseURL });
+  const second = await browser.newContext({ baseURL });
+  try {
+    const founder = await first.newPage();
+    const member = await second.newPage();
+    await authenticate(founder, "offline-revocation", true);
+    const device = await authenticate(member, "offline-revocation");
+    await joinPair(founder, member, device, "Revocation test room");
+    const group = "/api/groups/" + await founder.getByLabel("Group", { exact: true }).inputValue();
+    await member.close();
+    for (let index = 1; index <= 7; index++) {
+      const text = "before revocation " + index;
+      await send(founder, text);
+      await expect(founder.getByText(text, { exact: true })).toBeVisible();
+    }
+    await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+    expect((await first.request.get(group + "/epochs/1/messages")).status()).toBe(200);
+
+    await founder.reload();
+    const deviceRow = founder.getByRole("region", { name: "Account" })
+      .getByRole("listitem").filter({ hasText: device });
+    await deviceRow.getByRole("button", { name: "Revoke", exact: true }).click();
+    await expect(deviceRow.filter({ hasText: "Revoked" })).toBeVisible();
+    expect((await first.request.get(group + "/epochs/1/messages")).status()).toBe(410);
+    await sync(founder);
+    await expect(founder.getByText("Epoch 3", { exact: true })).toBeVisible();
+    await expect(founder.getByRole("button", { name: "Remove device" })).toHaveCount(0);
+    await send(founder, "after revocation");
+    await expect(founder.getByText("after revocation", { exact: true })).toBeVisible();
+    expect((await second.request.get("/api/membership-inbox")).status()).toBe(401);
+  } finally {
+    await first.close();
+    await second.close();
+  }
+});
+
+test("personal history retries encrypted uploads and restores both key versions after group pruning", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(90_000);
+  const first = await browser.newContext({ baseURL });
+  const second = await browser.newContext({ baseURL });
+  const fresh = await browser.newContext({ baseURL });
+  const passphrase = "separate test history passphrase";
+  const account = "history-restore";
+  const api = "/api/browser/history/" + account;
+  const entries = async (page: Page) => {
+    const response = await page.request.get(api + "/entries");
+    expect(response.status()).toBe(200);
+    return await response.json() as { key_version: number; ciphertext: string; message_id: string }[];
+  };
+  const saved = (page: Page) => page.getByRole("list", { name: "Saved messages" });
+  async function unlock(page: Page) {
+    await page.getByLabel("History passphrase").fill(passphrase);
+    await page.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(saved(page)).toBeAttached();
+  }
+  try {
+    let founder = await first.newPage();
+    const member = await second.newPage();
+    await authenticate(founder, account, true);
+    const device = await authenticate(member, account);
+    await joinPair(founder, member, device, "History test room");
+    const group = "/api/groups/" + await founder.getByLabel("Group", { exact: true }).inputValue();
+    await send(founder, "message saved while locked");
+    await expect(founder.getByText("message saved while locked", { exact: true })).toBeVisible();
+    expect(await entries(founder)).toEqual([]);
+    await unlock(founder);
+    await unlock(member);
+    await expect(saved(founder).getByText("message saved while locked", { exact: true })).toBeVisible();
+    await expect(member.getByText("History key version 1")).toBeVisible();
+
+    const duplicates: string[] = [];
+    await second.route("**" + api + "/entries/*", async (route) => {
+      if (route.request().method() === "PUT") duplicates.push(route.request().url());
+      await route.continue();
+    });
+    const uploads: { url: string; body: string | null }[] = [];
+    let interrupt = true;
+    await first.route("**" + api + "/entries/*", async (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      uploads.push({ url: route.request().url(), body: route.request().postData() });
+      if (uploads.length === 1) {
+        const accepted = await route.fetch();
+        expect(accepted.status()).toBe(204);
+      }
+      if (interrupt) return route.abort();
+      return route.continue();
+    });
+    await send(founder, "first private history message");
+    await expect(founder.getByRole("region", { name: "Personal history" }).getByRole("alert")).toBeVisible();
+    expect(uploads[0]?.body).not.toContain("first private history message");
+    expect(uploads[0]?.body).not.toContain(passphrase);
+    expect(await entries(founder)).toMatchObject([{ key_version: 1 }, { key_version: 1 }]);
+
+    await founder.close();
+    interrupt = false;
+    founder = await first.newPage();
+    await founder.goto("/");
+    await unlock(founder);
+    await expect(saved(founder).getByText("first private history message", { exact: true })).toBeVisible();
+    expect(uploads.at(-1)).toEqual(uploads[0]);
+
+    // The peer also receives and saves the message using the same account-scoped ID.
+    await sync(member);
+    await expect(saved(member).getByText("first private history message", { exact: true })).toHaveCount(1);
+    expect(duplicates).toContain(uploads[0]?.url);
+    expect(await entries(member)).toHaveLength(2);
+    for (const page of [founder, member]) {
+      const renewed = page.waitForResponse((response) => response.url().endsWith("/api/browser/session/renew"));
+      await page.getByRole("button", { name: "Renew session" }).click();
+      expect((await renewed).ok()).toBe(true);
+    }
+
+    // The unlocked member cannot see the replacement backup until the founder is closed.
+    await member.route("**" + api + "/backup", (route) => route.abort());
+    const memberArchive = "**" + group + "/epochs/1/messages";
+    await member.route(memberArchive, (route) => route.fulfill({
+      status: 503, json: { detail: "Group archive temporarily unavailable" },
+    }));
+    await founder.getByRole("button", { name: "Rotate history key" }).click();
+    await expect(founder.getByText("History key version 2")).toBeVisible();
+    await send(founder, "second private history message");
+    await expect(saved(founder).getByText("second private history message", { exact: true })).toBeVisible();
+    await founder.getByRole("button", { name: "Remove device" }).click();
+    await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+    await founder.close();
+    await expect(member.getByText("History key version 1")).toBeVisible();
+    await member.unroute("**" + api + "/backup");
+
+    await sync(member);
+    await expect(member.getByRole("alert")).toHaveText("Group archive temporarily unavailable");
+    await expect(member.getByText("History key version 2")).toBeVisible();
+    await expect(saved(member).getByText("second private history message", { exact: true })).toBeVisible();
+    await member.unroute(memberArchive);
+    await sync(member);
+    await expect(member.getByRole("alert")).toHaveCount(0);
+    await expect(member.getByText("Membership ended")).toBeVisible();
+    expect((await member.request.get(group + "/epochs/1/messages")).status()).toBe(410);
+    const ciphertexts = await entries(member);
+    expect(ciphertexts.map((entry) => entry.key_version)).toEqual([1, 1, 2]);
+    expect(JSON.stringify(ciphertexts)).not.toContain("private history message");
+
+    const restored = await fresh.newPage();
+    await authenticate(restored, account);
+    await restored.getByLabel("History passphrase").fill("incorrect history passphrase");
+    await restored.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(restored.getByText("Could not unlock the history backup with this passphrase.")).toBeVisible();
+    await unlock(restored);
+    await expect(saved(restored).getByRole("listitem")).toHaveCount(3);
+    await expect(saved(restored).getByText("message saved while locked", { exact: true })).toBeVisible();
+    await expect(saved(restored).getByText("first private history message", { exact: true })).toBeVisible();
+    await expect(saved(restored).getByText("second private history message", { exact: true })).toBeVisible();
+    await expect(restored.getByRole("list", { name: "Messages", exact: true })).toHaveCount(0);
+  } finally {
+    await first.close();
+    await second.close();
+    await fresh.close();
+  }
+});
+
+test("authenticated WebSocket hints deliver without polling and reconcile after disconnect", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(75_000);
+  const first = await browser.newContext({ baseURL });
+  const second = await browser.newContext({ baseURL });
+  const outside = await browser.newContext({ baseURL });
+  try {
+    const founder = await first.newPage();
+    const member = await second.newPage();
+    const outsider = await outside.newPage();
+    await member.addInitScript(() => {
+      // Disable the old five-second HTTP reconciliation path.
+      window.setInterval = () => { throw new Error("Periodic polling is disabled in this test."); };
+    });
+
+    let paused = false;
+    let duplicate = false;
+    let connected = 0;
+    let memberHints = 0;
+    let outsideHints = 0;
+    let blockedReconnects = 0;
+    let drop: (() => Promise<void>) | undefined;
+    let memberCloseCode: number | undefined;
+    outsider.on("websocket", (socket) => {
+      if (socket.url().endsWith("/api/browser/live")) {
+        socket.on("framereceived", ({ payload }) => { if (payload === "sync") outsideHints++; });
+      }
+    });
+    await member.routeWebSocket("**/api/browser/live", (socket) => {
+      expect(socket.url()).toBe("wss://" + new URL(baseURL).host + "/api/browser/live");
+      if (paused) {
+        blockedReconnects++;
+        void socket.close({ code: 1013 });
+        return;
+      }
+      const upstream = socket.connectToServer();
+      connected++;
+      drop = () => socket.close({ code: 1012 });
+      upstream.onClose((code) => {
+        memberCloseCode = code;
+        void socket.close({ code: code ?? 1000 });
+      });
+      upstream.onMessage((message) => {
+        socket.send(message);
+        if (message === "sync") {
+          memberHints++;
+          if (duplicate) socket.send(message);
+        }
+      });
+    });
+
+    const anonymous = await outside.newPage();
+    await anonymous.goto("/");
+    expect(await anonymous.evaluate(() => new Promise<boolean>((resolve) => {
+      const socket = new WebSocket(location.origin.replace(/^http/, "ws") + "/api/browser/live");
+      socket.onopen = () => { socket.close(); resolve(true); };
+      socket.onclose = () => resolve(false);
+    }))).toBe(false);
+    await anonymous.close();
+
+    await authenticate(founder, "live-chat-pair", true);
+    const device = await authenticate(member, "live-chat-pair");
+    await authenticate(outsider, "live-outsider", true);
+    await expect.poll(() => outsideHints).toBeGreaterThan(0);
+    const initialOutsideHints = outsideHints;
+    await joinPair(founder, member, device, "Live test room");
+    const group = "/api/groups/" + await founder.getByLabel("Group", { exact: true }).inputValue();
+    const beforeSend = memberHints;
+    duplicate = true;
+    await send(founder, "live without polling");
+    const inbox = member.getByRole("list", { name: "Messages", exact: true });
+    await expect(inbox.getByText("live without polling", { exact: true })).toHaveCount(1);
+    expect(memberHints).toBeGreaterThan(beforeSend);
+    expect(outsideHints).toBe(initialOutsideHints);
+    expect((await outsider.request.get(group + "/messages")).status()).toBe(403);
+    const signoutClosed = outsider.evaluate(() => new Promise<number>((resolve) => {
+      const socket = new WebSocket(location.origin.replace(/^http/, "ws") + "/api/browser/live");
+      socket.onclose = (event) => resolve(event.code);
+    }));
+    await expect.poll(() => outsideHints).toBeGreaterThan(initialOutsideHints);
+    await outsider.getByRole("button", { name: "Sign out" }).click();
+    expect(await signoutClosed).toBe(1008);
+
+    paused = true;
+    expect(drop).toBeDefined();
+    await drop?.();
+    await expect.poll(() => blockedReconnects).toBeGreaterThan(0);
+    await send(founder, "missed while disconnected");
+    await expect(founder.getByText("missed while disconnected", { exact: true })).toBeVisible();
+    await expect(inbox.getByText("missed while disconnected", { exact: true })).toHaveCount(0);
+    const priorConnections = connected;
+    paused = false;
+    await expect.poll(() => connected).toBeGreaterThan(priorConnections);
+    await expect(inbox.getByText("missed while disconnected", { exact: true })).toHaveCount(1);
+    await expect(inbox.getByText("live without polling", { exact: true })).toHaveCount(1);
+
+    await send(member, "reply after reconnect");
+    await expect(founder.getByText("reply after reconnect", { exact: true })).toBeVisible();
+    memberCloseCode = undefined;
+    await founder.reload();
+    const row = founder.getByRole("region", { name: "Account" }).getByRole("listitem").filter({ hasText: device });
+    await row.getByRole("button", { name: "Revoke", exact: true }).click();
+    await expect.poll(() => memberCloseCode).toBe(1008);
+    await expect(member.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+    await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+  } finally {
+    await first.close();
+    await second.close();
+    await outside.close();
+  }
+});
+
+test("restores both history key versions through trusted pairing and a saved recovery secret", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(75_000);
+  const trustedContext = await browser.newContext({ baseURL });
+  const pairingContext = await browser.newContext({ baseURL });
+  const recoveryContext = await browser.newContext({ baseURL });
+  const passphrase = "only the trusted browser enters this passphrase";
+  const account = "pairing-history";
+  const saved = (page: Page) => page.getByRole("list", { name: "Saved messages" });
+  try {
+    const trusted = await trustedContext.newPage();
+    await authenticate(trusted, account, true);
+    await trusted.getByLabel("History passphrase").fill(passphrase);
+    await trusted.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(trusted.getByText("History key version 1")).toBeVisible();
+    await trusted.getByRole("button", { name: "Show recovery secret" }).click();
+    const secret = await trusted.getByLabel("Saved recovery secret").inputValue();
+    expect(secret).toMatch(/^ghr1\.[A-Za-z0-9_-]{43}$/);
+    await trusted.getByLabel("Group name").fill("Pairing history room");
+    await trusted.getByRole("button", { name: "Create group" }).click();
+    await send(trusted, "history under original key");
+    await expect(saved(trusted).getByText("history under original key", { exact: true })).toBeVisible();
+    await trusted.getByRole("button", { name: "Rotate history key" }).click();
+    await expect(trusted.getByText("History key version 2")).toBeVisible();
+    await send(trusted, "history under rotated key");
+    await expect(saved(trusted).getByText("history under rotated key", { exact: true })).toBeVisible();
+
+    const paired = await pairingContext.newPage();
+    await authenticate(paired, account);
+    await paired.getByRole("button", { name: "Request history pairing" }).click();
+    const code = await paired.getByLabel("New browser pairing code").inputValue();
+    expect(code).toMatch(/^[a-f0-9-]{36}\.[a-f0-9]{32}$/);
+    const entered = trusted.getByLabel("Pairing code from new browser");
+    const verify = trusted.getByRole("button", { name: "Verify pairing code" });
+    const approve = trusted.getByRole("button", { name: "Approve history pairing" });
+    await entered.fill(code.slice(0, -1) + (code.endsWith("a") ? "b" : "a"));
+    await verify.click();
+    await expect(trusted.getByText("History pairing code does not match.")).toBeVisible();
+    await expect(approve).toHaveCount(0);
+
+    const frames: string[] = [];
+    trusted.on("websocket", (socket) => {
+      if (socket.url().includes("/history-pairing/")) {
+        const id = code.split(".")[0];
+        expect(socket.url()).toBe("wss://" + new URL(baseURL).host + "/api/browser/history-pairing/" + id + "/relay");
+        socket.on("framesent", ({ payload }) => { if (typeof payload === "string") frames.push(payload); });
+      }
+    });
+    await entered.fill(code);
+    await verify.click();
+    await expect(approve).toBeEnabled();
+    await expect(saved(paired)).toHaveCount(0);
+    await approve.click();
+    await expect(paired.getByText("History key version 2")).toBeVisible();
+    await expect(saved(paired).getByText("history under original key", { exact: true })).toBeVisible();
+    await expect(saved(paired).getByText("history under rotated key", { exact: true })).toBeVisible();
+    await expect(paired.getByRole("list", { name: "Messages", exact: true })).toHaveCount(0);
+    expect(frames).toHaveLength(1);
+    expect(JSON.parse(frames[0]!)).toEqual({ public_key: expect.any(String), ciphertext: expect.any(String) });
+    expect(frames[0]).not.toContain(secret);
+    expect(frames[0]).not.toContain(passphrase);
+
+    await trusted.close();
+    await paired.close();
+    const recovered = await recoveryContext.newPage();
+    await authenticate(recovered, account);
+    const recovery = recovered.getByLabel("Recovery secret", { exact: true });
+    await recovery.fill("ghr1." + "A".repeat(43));
+    await recovered.getByRole("button", { name: "Restore with recovery secret" }).click();
+    await expect(recovered.getByText("Could not unlock the history backup with this recovery secret.")).toBeVisible();
+    await recovery.fill(secret);
+    await recovered.getByRole("button", { name: "Restore with recovery secret" }).click();
+    await expect(recovered.getByText("History key version 2")).toBeVisible();
+    await expect(saved(recovered).getByText("history under original key", { exact: true })).toBeVisible();
+    await expect(saved(recovered).getByText("history under rotated key", { exact: true })).toBeVisible();
+    await expect(recovered.getByRole("list", { name: "Messages", exact: true })).toHaveCount(0);
+  } finally {
+    await trustedContext.close();
+    await pairingContext.close();
+    await recoveryContext.close();
+  }
+});
+
+test("group creation and invitation acceptance recover their saved state after lost responses", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  const founderContext = await browser.newContext({ baseURL });
+  const memberContext = await browser.newContext({ baseURL });
+  try {
+    await founderContext.routeWebSocket("**/api/browser/live", () => {});
+    await memberContext.routeWebSocket("**/api/browser/live", () => {});
+    const founder = await founderContext.newPage();
+    const member = await memberContext.newPage();
+    const founderId = await authenticate(founder, "startup-recovery", true);
+    const memberId = await authenticate(member, "startup-recovery");
+    const registrations: { url: string; body: string | null }[] = [];
+    await founder.route(/\/api\/groups\/[0-9a-f-]+$/, async (route) => {
+      const request = route.request();
+      if (request.method() !== "PUT") return route.continue();
+      registrations.push({ url: request.url(), body: request.postData() });
+      const id = request.url().split("/").at(-1)!;
+      const persisted = await storedRecord(founder, "group-chat-messages", "chat", founderId) as {
+        groups: { id: string; registered: boolean; roster: string[]; state: { epoch: number } }[];
+      };
+      expect(persisted.groups).toHaveLength(1);
+      expect(persisted.groups[0]).toMatchObject({ id, registered: false, roster: [founderId], state: { epoch: 0 } });
+      if (registrations.length === 1) {
+        expect((await route.fetch()).ok()).toBe(true);
+        return route.abort();
+      }
+      return route.continue();
+    });
+
+    await founder.getByLabel("Group name").fill("Persistent setup");
+    await founder.getByRole("button", { name: "Create group" }).click();
+    await expect(founder.getByRole("alert")).toBeVisible();
+    await founder.reload();
+    await expect(founder.getByText("Epoch 0", { exact: true })).toBeVisible();
+    expect(registrations).toEqual([registrations[0], registrations[0]]);
+
+    await founder.getByLabel("Device ID", { exact: true }).fill(memberId);
+    await founder.getByRole("button", { name: "Invite device" }).click();
+    await expect(founder.getByLabel("Device ID", { exact: true })).toHaveValue("");
+    await sync(member);
+    const offers: { id: string; body: string | null; init: Uint8Array; leaf: Uint8Array }[] = [];
+    await member.route("**/api/invitations/*/decision", async (route) => {
+      const request = route.request();
+      const id = request.url().split("/").at(-2)!;
+      const persisted = await storedRecord(member, "group-chat-messages", "chat", memberId) as {
+        groups: unknown[];
+        offers: Record<string, { init: Uint8Array; leaf: Uint8Array }>;
+      };
+      expect(persisted.groups).toHaveLength(0);
+      const offer = persisted.offers[id];
+      expect(offer).toBeDefined();
+      offers.push({ id, body: request.postData(), init: offer!.init, leaf: offer!.leaf });
+      if (offers.length === 2) expect((await route.fetch()).ok()).toBe(true);
+      await route.abort();
+    });
+    await member.getByRole("button", { name: "Accept invitation" }).click();
+    await expect(member.getByRole("alert")).toBeVisible();
+    await member.reload();
+    await member.getByRole("button", { name: "Accept invitation" }).click();
+    await expect(member.getByRole("alert")).toBeVisible();
+    expect(offers).toEqual([offers[0], offers[0]]);
+    await expect(member.getByLabel("Group", { exact: true })).toHaveCount(0);
+    await sync(founder);
+    await founder.getByRole("button", { name: "Enroll device" }).click();
+    await expect(founder.getByText("Epoch 1", { exact: true })).toBeVisible();
+    await member.reload();
+    await expect(member.getByText("Epoch 1", { exact: true })).toBeVisible();
+    expect(await member.getByLabel("Group", { exact: true }).inputValue()).toBe(
+      await founder.getByLabel("Group", { exact: true }).inputValue(),
+    );
+  } finally {
+    await founderContext.close();
+    await memberContext.close();
+  }
+});
+
+test("recovers a send rejected at the rotation boundary exactly once", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(60_000);
+  const founderContext = await browser.newContext({ baseURL });
+  const memberContext = await browser.newContext({ baseURL });
+  try {
+    await memberContext.routeWebSocket("**/api/browser/live", () => {});
+    const founder = await founderContext.newPage();
+    const member = await memberContext.newPage();
+    await authenticate(founder, "boundary-recovery", true);
+    const memberId = await authenticate(member, "boundary-recovery");
+    await joinPair(founder, member, memberId, "Boundary recovery");
+    const groupId = await founder.getByLabel("Group", { exact: true }).inputValue();
+    const path = "/api/groups/" + groupId + "/messages";
+    for (let index = 1; index <= 6; index++) {
+      await send(founder, "before boundary " + index);
+      await expect(founder.getByText("before boundary " + index, { exact: true })).toBeVisible();
+    }
+
+    const uploads: { id: string; packet: unknown }[] = [];
+    await memberContext.route("**" + path + "/*", async (route) => {
+      const request = route.request();
+      if (request.method() !== "PUT") return route.continue();
+      uploads.push({ id: request.url().split("/").at(-1)!, packet: request.postDataJSON() as unknown });
+      if (uploads.length === 1) {
+        await send(founder, "last slot");
+        await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+        const response = await route.fetch();
+        expect(response.status()).toBe(409);
+        expect(response.headers()["x-archive-rejection"]).toBe("epoch-closed");
+        return route.fulfill({ response });
+      }
+      if (uploads.length === 2) {
+        const response = await route.fetch();
+        expect(response.ok()).toBe(true);
+        const receipt = await response.json() as object;
+        return route.fulfill({ response, json: { ...receipt, message_id: uploads[0]!.id } });
+      }
+      return route.continue();
+    });
+
+    await send(member, "recover this message");
+    await expect(member.getByRole("alert")).toContainText("The epoch stopped accepting messages");
+    await expect(member.getByRole("button", { name: "Recover send" })).toHaveCount(0);
+    await member.reload();
+    await expect(member.getByText("Epoch 2", { exact: true })).toBeVisible();
+    const secondTab = await memberContext.newPage();
+    await secondTab.goto("/");
+    const recover = (page: Page) => page.getByRole("button", { name: "Recover send" });
+    await expect(recover(secondTab)).toBeEnabled();
+    await recover(member).click();
+    await expect(member.getByRole("alert")).toContainText("The message receipt did not match the saved send.");
+    expect((await savedGroup(member, memberId, groupId)).outbox).toEqual(uploads[1]);
+    expect(uploads[1]!.id).not.toBe(uploads[0]!.id);
+    expect(uploads[0]!.packet).toMatchObject({ epoch: 1 });
+    expect(uploads[1]!.packet).toMatchObject({ epoch: 2 });
+
+    await recover(secondTab).click();
+    await expect.poll(() => uploads.length).toBe(3);
+    expect(uploads[2]).toEqual(uploads[1]);
+    await expect(recover(secondTab)).toHaveCount(0);
+    await expect(secondTab.getByText("recover this message", { exact: true })).toHaveCount(1);
+    await expect(founder.getByText("recover this message", { exact: true })).toHaveCount(1);
+    const transcript = await founder.request.get(path + "/8");
+    expect(transcript.status()).toBe(200);
+    expect(await transcript.json()).toMatchObject({ message_id: uploads[1]!.id, transcript_index: 8, epoch: 2 });
+  } finally {
+    await founderContext.close();
+    await memberContext.close();
+  }
+});

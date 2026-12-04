@@ -10,6 +10,7 @@ class EpochRosterUpdate(BaseModel):
     member_user_ids: Annotated[list[str], Field(min_length=1)]
     invitation_id: UUID | None = None
     membership: MembershipPublication | None = None
+    previous_message_count: Annotated[int, Field(ge=0)] | None = None
 
     @field_validator("member_user_ids")
     @classmethod

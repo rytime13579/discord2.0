@@ -1,19 +1,16 @@
 # Chat server
 
-Start the PostgreSQL database, Alembic migration service, and FastAPI server
-with `docker compose up --build -d --wait` from the repository root. Follow
-the [root setup instructions](../README.md#start-the-server) to set the database
-passwords. The API and PostgreSQL ports are published on loopback by default.
-The migration service applies all revisions through Alembic head.
+Start the [HTTPS Compose stack](../README.md#start-the-https-stack) from the repository root. Caddy serves BrowserClient and sends API requests and WebSocket upgrades to FastAPI. PostgreSQL and FastAPI use only the Compose network. The migration service applies all Alembic revisions before FastAPI starts.
 
-To allow new accounts, set `SERVER_PUBLIC_SIGNUP_ENABLED=true` in `.env`.
-Set it to `false` to close signup and apply the change with
-`docker compose up -d api`. Existing accounts use their stored credentials.
-Use HTTPS for signup and bearer-token requests over a network.
+Set `SERVER_PUBLIC_SIGNUP_ENABLED=true` in `.env` to allow new accounts. Set it to `false` and run `docker compose up -d --wait` to close signup. Existing browser accounts use their stored credentials.
 
-Swagger UI lives at `http://127.0.0.1:8000/docs`. Use **Authorize** with an
-issued bearer token. `PUT /api/users/{user_id}` updates the caller's profile.
-`GET /api/users` includes peer addresses and registered signing keys.
+Swagger UI lives at `https://localhost:8443/docs` on the default stack. `PUT /api/users/{user_id}` updates the caller's profile. `GET /api/users` includes registered signing keys.
+
+## Browser accounts
+
+Set `SERVER_BROWSER_ORIGIN` to the browser app's exact origin to enable browser sessions. The browser and API should share an HTTPS origin outside loopback. Under `/api/browser`, password signup and sign-in issue an opaque, HttpOnly, Secure, SameSite=Strict cookie. The server verifies the configured Origin and a custom request header for browser writes, including cookie-authenticated group and membership calls. Session renewal rotates the cookie and retains its device binding. Sign-out invalidates the session, and device revocation blocks sessions bound to that device.
+
+A password account can own multiple browser devices. Enrollment requires an Ed25519 signature over a session-specific challenge. Each device gets a separate protocol user ID, signing key, key package, and group leaf when admitted. The Alembic migration adds accounts, devices, and sessions while preserving existing desktop users, bearer credentials, roster IDs, and delivery acknowledgements. Revocation blocks API access right away. A group's founder still needs to remove the revoked leaf to replace the group's epoch secrets.
 
 ## Invite a member
 

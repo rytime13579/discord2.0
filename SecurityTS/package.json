@@ -1,0 +1,27 @@
+{
+  "name": "discord2-security-ts",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "test": "node --test \"tests/*.test.ts\"",
+    "test:interop": "node --test tests/apiInterop.ts",
+    "typecheck": "tsc --noEmit --pretty false",
+    "typecheck:browser": "tsc -p tsconfig.browser.json --pretty false"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.18.0",
+    "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@hpke/core": "1.7.5",
+    "@hpke/dhkem-x25519": "1.6.4",
+    "@noble/ciphers": "2.0.1",
+    "@noble/curves": "2.0.1",
+    "@noble/hashes": "2.0.1"
+  }
+}

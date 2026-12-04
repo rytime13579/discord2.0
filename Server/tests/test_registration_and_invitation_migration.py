@@ -20,8 +20,13 @@ from Server.models import ApiCredential, ChatGroup, GroupEpoch, GroupInvitation,
 
 INITIAL = "0001_initial_schema"
 SIGNUP = "0002_registration_invites"
-HEAD = "0003_membership_deliveries"
-NEW_TABLES = {"registration_challenges", "api_credentials", "group_invitations", "membership_deliveries"}
+DELIVERY = "0003_membership_deliveries"
+BROWSER = "0004_browser_identity"
+RETENTION = "0005_browser_delivery_retention"
+HISTORY = "0006_personal_history"
+HEAD = "0007_history_pairing"
+NEW_TABLES = {"registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
+              "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries", "history_pairings"}
 
 
 def config(connection: Connection | None = None) -> Config:
@@ -74,14 +79,25 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
-    assert revision is not None and revision.down_revision == SIGNUP
+    assert revision is not None and revision.down_revision == HISTORY
+    history = scripts.get_revision(HISTORY)
+    assert history is not None and history.down_revision == RETENTION
+    retention = scripts.get_revision(RETENTION)
+    assert retention is not None and retention.down_revision == BROWSER
+    browser = scripts.get_revision(BROWSER)
+    assert browser is not None and browser.down_revision == DELIVERY
+    delivery = scripts.get_revision(DELIVERY)
+    assert delivery is not None and delivery.down_revision == SIGNUP
     signup = scripts.get_revision(SIGNUP)
     assert signup is not None and signup.down_revision == INITIAL
-    assert len(Base.metadata.tables) == 11
+    assert len(Base.metadata.tables) == 17
     assert NEW_TABLES <= Base.metadata.tables.keys()
 
 
-@pytest.mark.parametrize("previous", [None, INITIAL, SIGNUP], ids=["fresh", "initial", "signup"])
+@pytest.mark.parametrize(
+    "previous", [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY],
+    ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history"],
+)
 def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
     with migration_engine.begin() as conn:
         cfg = config(conn)
@@ -204,6 +220,8 @@ def test_upgrade_delivery_schema_preserves_data_and_ordered_json(migration_engin
         assert (invitation.inviter_user_id, invitation.invitee_user_id, invitation.status) == ("alice", "bob", "pending")
         assert invitation.expires_at == now + timedelta(hours=1)
         message = db.get_one(Message, ("preserved", message_id))
+        assert not db.get_one(GroupEpoch, ("preserved", 0)).delivery_pruned
+        assert message.payload_digest is None
         assert (message.epoch, message.transcript_index, message.encrypted_sender_data, message.ciphertext) == (
             0, 1, b"metadata", b"ciphertext",
         )

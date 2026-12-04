@@ -2,14 +2,10 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from Security.models.key_models.key_package import PublicKeyPackage
-from Security.services.group_services.key_services.key_package_service import (
-    KeyPackageService,
-    TrustedIdentity,
-)
+from SecurityPY import PublicKeyPackage, ServerSecurity
 
 from Server.core.dependencies import CurrentIdentity
-from ..models import KeyPackage, User
+from ..models import BrowserDevice, KeyPackage, User
 from ..schemas.public_key_package import PublicKeyPackagePayload
 from ..schemas.user_registration import UserRegistration
 from ..schemas.user_response import UserResponse
@@ -42,7 +38,8 @@ def update_profile(
 
 
 def discover(db: Session) -> list[UserResponse]:
-    rows = db.scalars(select(User).order_by(User.user_id))
+    revoked = select(BrowserDevice.device_id).where(BrowserDevice.revoked_at.is_not(None))
+    rows = db.scalars(select(User).where(User.user_id.not_in(revoked)).order_by(User.user_id))
     return [UserResponse.model_validate(row, from_attributes=True) for row in rows]
 
 
@@ -55,9 +52,9 @@ def verify_package(user_id: str, signing_key: bytes, payload: PublicKeyPackagePa
         payload.signing_public_key,
         payload.signature,
     )
-    expected = TrustedIdentity(user_id.encode("utf-8"), signing_key)
-
-    if not KeyPackageService().verify_package(package, expected):
+    if not ServerSecurity.verify_key_package(
+        package, expected_user_id=user_id, expected_signing_key=signing_key,
+    ):
         raise InvalidPackage("Package failed identity or signature verification")
 
 

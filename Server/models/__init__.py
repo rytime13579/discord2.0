@@ -1,22 +1,31 @@
 from .api_credential import ApiCredential
+from .browser_identity import BrowserAccount, BrowserDevice, BrowserSession
 from .chat_group import ChatGroup
 from .epoch_member import EpochMember
 from .group_epoch import GroupEpoch
 from .group_invitation import GroupInvitation
+from .history_pairing import HistoryPairing
 from .key_package import KeyPackage
 from .membership_delivery import MembershipDelivery
 from .message import Message
 from .package_claim import PackageClaim
+from .personal_history import HistoryBackup, HistoryEntry
 from .registration_challenge import RegistrationChallenge
 from .user import User
 
 __all__ = [
     "ApiCredential",
+    "BrowserAccount",
+    "BrowserDevice",
+    "BrowserSession",
     "GroupInvitation",
     "RegistrationChallenge",
     "ChatGroup",
     "EpochMember",
     "GroupEpoch",
+    "HistoryBackup",
+    "HistoryEntry",
+    "HistoryPairing",
     "KeyPackage",
     "MembershipDelivery",
     "Message",

@@ -13,12 +13,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 from sqlalchemy.orm import sessionmaker
 
-from Security.models.user import User
 from Server.core import dependencies
 from Server.core.config import get_settings
 from Server.core.database import get_engine, get_session_factory
 from Server.core.dependencies import CurrentIdentity, get_current_identity, get_db
 
+from .client_account import ClientAccount
 from .test_user_directory_and_key_packages import auth, engine as engine, register_test_account
 
 
@@ -31,8 +31,8 @@ def clear_caches() -> None:
 
 
 @pytest.fixture
-def identities() -> tuple[User, User]:
-    return User("Alice", "Alice"), User("Bob", "Bob")
+def identities() -> tuple[ClientAccount, ClientAccount]:
+    return ClientAccount("Alice", "Alice"), ClientAccount("Bob", "Bob")
 
 
 @pytest.fixture
@@ -129,7 +129,7 @@ def test_failed_request_rolls_back_closes_and_propagates(session_events: list[st
 
 @pytest.fixture
 def client(
-    engine: Engine, identities: tuple[User, User], monkeypatch: pytest.MonkeyPatch,
+    engine: Engine, identities: tuple[ClientAccount, ClientAccount], monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[TestClient]:
     factory = sessionmaker(engine)
     with factory() as db:
@@ -151,7 +151,7 @@ def client(
 @pytest.mark.parametrize("index", [0, 1], ids=["alice", "bob"])
 def test_bearer_token_returns_pinned_identity(
     client: TestClient,
-    identities: tuple[User, User],
+    identities: tuple[ClientAccount, ClientAccount],
     index: int,
 ) -> None:
     account = identities[index]

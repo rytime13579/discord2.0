@@ -27,6 +27,12 @@ def group_errors() -> Generator[None, None, None]:
         raise HTTPException(404, str(exc)) from exc
     except groups.Conflict as exc:
         raise HTTPException(409, str(exc)) from exc
+    except groups.ArchiveChanged as exc:
+        raise HTTPException(409, str(exc), headers={"X-Archive-Rejection": "epoch-changed"}) from exc
+    except groups.RemovalRequired as exc:
+        raise HTTPException(409, str(exc), headers={"X-Archive-Rejection": "removal-required"}) from exc
+    except groups.PublicationUpgrade as exc:
+        raise HTTPException(409, str(exc), headers={"X-Archive-Rejection": "publication-upgrade"}) from exc
     except groups.InvalidRoster as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -65,4 +71,5 @@ def publish(
     with group_errors():
         return groups.publish(
             db, group_id, epoch, caller.user_id, data.member_user_ids, data.invitation_id, data.membership,
+            data.previous_message_count,
         )

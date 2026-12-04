@@ -6,13 +6,14 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
-from ..models import ChatGroup, EpochMember, GroupInvitation, KeyPackage, User
+from ..models import BrowserDevice, ChatGroup, EpochMember, GroupInvitation, KeyPackage, User
 from ..schemas.invitation_claim_response import InvitationClaimResponse
 from ..schemas.invitation_decision_request import InvitationDecisionRequest
 from ..schemas.invitation_response import InvitationDirection, InvitationResponse, InvitationStatus
 from ..schemas.public_key_package import PublicKeyPackagePayload
 from .directory import verify_package
 from .groups import Conflict, Forbidden, current_epoch
+from .live_updates import notify_devices
 
 INVITATION_LIFETIME = timedelta(hours=24)
 CREATE_LIMIT = 20
@@ -60,7 +61,8 @@ def create(
             raise Unavailable("Group or invitee unavailable")
         if group.founder_user_id != caller:
             raise Forbidden("Only the founder can create an invitation")
-        if db.get(User, invitee) is None:
+        device = db.get(BrowserDevice, invitee)
+        if db.get(User, invitee) is None or (device is not None and device.revoked_at is not None):
             raise Unavailable("Group or invitee unavailable")
         if db.get(EpochMember, (group_id, current_epoch(db, group_id), invitee)) is not None:
             raise Conflict("Invitee already belongs to the group")
@@ -88,6 +90,7 @@ def create(
             )
             db.add(row)
             db.flush()
+            notify_devices(db, invitee, caller)
             return record(row, group.group_name), True
 
     # Commit any expiration before returning the rate-limit error.
@@ -171,12 +174,15 @@ def decide(
     with db.begin():
         row = find_for_update(db, invitation_id, visible_to(caller, "incoming"))
         if not expire_locked(row, datetime.now(UTC)):
+            previous = row.status
             if data.key_package is not None:
                 accept(db, row, data.key_package)
             elif row.status in ("pending", "declined"):
                 row.status = "declined"
             else:
                 raise Conflict("Invitation already has a different decision")
+            if row.status != previous:
+                notify_devices(db, row.inviter_user_id, row.invitee_user_id)
             return record(row, db.get_one(ChatGroup, row.group_id).group_name)
 
     raise Conflict("Invitation expired")

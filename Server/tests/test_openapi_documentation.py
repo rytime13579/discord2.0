@@ -21,12 +21,14 @@ def test_swagger_and_openapi_contract() -> None:
     users = "/api/users"
     group = "/api/groups/{group_id}"
     archive = group + "/messages/{message_ref}"
+    batch = group + "/epochs/{epoch}/messages"
     expected: dict[tuple[str, str], tuple[str, set[int]]] = {
         (users + "/{user_id}", "put"): ("Users", {403, 404, 422}),
         (users, "get"): ("Users", set()),
         (users + "/{user_id}/key-packages/{package_id}", "put"): ("Users", {403, 404, 409, 422}),
         (group, "put"): ("Groups", {403, 409, 422}),
         (group + "/epochs/{epoch}", "put"): ("Groups", {403, 404, 409, 422}),
+        (batch, "get"): ("Messages", {403, 404, 410, 422}),
         (group + "/messages/status", "get"): ("Messages", {403, 404}),
         (group + "/messages", "get"): ("Messages", {403, 404}),
         (archive, "put"): ("Messages", {403, 404, 409, 422}),
@@ -40,12 +42,29 @@ def test_swagger_and_openapi_contract() -> None:
         ("/api/invitations/{invitation_id}/claim", "post"): ("200", {404, 409, 422}),
     }
     membership = {
-        ("/api/membership-inbox", "get"): ("Membership", "200", set[int]()),
-        ("/api/membership-inbox/{delivery_id}/ack", "put"): ("Membership", "204", {404, 422}),
+        ("/api/membership-inbox", "get"): ("Membership", "200", {403}),
+        ("/api/membership-inbox/{delivery_id}/ack", "put"): ("Membership", "204", {404, 409, 422}),
     }
     public = {
         "/api/registration-challenges": {"201", "404", "422", "429"},
         "/api/registrations": {"201", "404", "409", "422", "429"},
+    }
+    browser = {
+        ("/api/browser/signup", "post"), ("/api/browser/signin", "post"),
+        ("/api/browser/session", "get"), ("/api/browser/session/renew", "post"),
+        ("/api/browser/device", "post"), ("/api/browser/devices", "get"),
+        ("/api/browser/devices/{device_id}", "delete"), ("/api/browser/signout", "post"),
+    }
+    history_path = "/api/browser/history/{username}"
+    history = {
+        (history_path + "/backup", "get"): {"200", "401", "403", "404", "422"},
+        (history_path + "/backup", "put"): {"200", "401", "403", "409", "422"},
+        (history_path + "/entries", "get"): {"200", "401", "403", "422"},
+        (history_path + "/entries/{message_id}", "put"): {"204", "401", "403", "409", "422"},
+    }
+    pairing = {
+        ("/api/browser/history-pairing", "post"): {"201", "401", "403", "422"},
+        ("/api/browser/history-pairing/{pairing_id}", "get"): {"200", "401", "404", "422"},
     }
     with TestClient(app) as client:
         docs = client.get("/docs")
@@ -56,6 +75,7 @@ def test_swagger_and_openapi_contract() -> None:
     paths = cast(dict[str, dict[str, Operation]], schema.json()["paths"])
     assert {(path, method) for path, item in paths.items() for method in item} == (
         set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public}
+        | browser | set(history) | set(pairing)
     )
     for path, statuses in public.items():
         op = paths[path]["post"]
@@ -69,8 +89,26 @@ def test_swagger_and_openapi_contract() -> None:
         op = paths[path][method]
         assert op["tags"] == [tag]
         schemes = {name for option in op["security"] for name in option}
-        assert schemes == {"HTTPBearer"}
+        assert schemes == {"HTTPBearer", "APIKeyCookie"}
         assert ({code, "401"} | {str(error) for error in errors}) <= op["responses"].keys()
+
+    for path, method in browser:
+        op = paths[path][method]
+        assert op["tags"] == ["Browser"]
+        if path.endswith(("/signup", "/signin")):
+            assert "security" not in op
+        else:
+            assert op["security"] == [{"APIKeyCookie": []}]
+    for (path, method), statuses in history.items():
+        op = paths[path][method]
+        assert op["tags"] == ["Personal history"]
+        assert op["security"] == [{"APIKeyCookie": []}]
+        assert statuses <= op["responses"].keys()
+    for (path, method), statuses in pairing.items():
+        op = paths[path][method]
+        assert op["tags"] == ["History pairing"]
+        assert op["security"] == [{"APIKeyCookie": []}]
+        assert statuses <= op["responses"].keys()
 
     for method, model in (("put", "ArchiveReceipt"), ("get", "ArchivedMessageResponse")):
         param = next(p["schema"] for p in paths[archive][method]["parameters"] if p["name"] == "message_ref")
@@ -80,3 +118,8 @@ def test_swagger_and_openapi_contract() -> None:
             assert param["type"] == "integer" and param["exclusiveMinimum"] == 0
         assert schema.json()["paths"][archive][method]["responses"]["200"]["content"][
             "application/json"]["schema"]["$ref"] == "#/components/schemas/" + model
+
+    epoch = next(p["schema"] for p in paths[batch]["get"]["parameters"] if p["name"] == "epoch")
+    assert epoch["type"] == "integer" and epoch["minimum"] == 0
+    assert schema.json()["paths"][batch]["get"]["responses"]["200"]["content"][
+        "application/json"]["schema"]["$ref"] == "#/components/schemas/ArchiveBatch"

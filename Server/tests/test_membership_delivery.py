@@ -6,11 +6,11 @@ from pydantic import TypeAdapter
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
-from Security.models.user import User
 from Server.models import EpochMember, GroupEpoch, GroupInvitation, MembershipDelivery
 
 from Server.schemas.membership_delivery import MembershipInboxItem
 
+from .client_account import ClientAccount
 from .test_group_invitations import claimed_invitation, new_group
 from .test_message_archive import packet
 from .test_user_directory_and_key_packages import (
@@ -20,7 +20,7 @@ from .test_user_directory_and_key_packages import (
 pytestmark = pytest.mark.parametrize("engine", ["postgres"], indirect=True)
 
 
-def test_inbox_is_atomic_recipient_scoped_and_replayable(client: TestClient, bob: User, engine: Engine) -> None:
+def test_inbox_is_atomic_recipient_scoped_and_replayable(client: TestClient, bob: ClientAccount, engine: Engine) -> None:
     inbox = "/api/membership-inbox"
     new_group(client)
     invitation = claimed_invitation(client, "demo", bob)
@@ -86,10 +86,34 @@ def test_inbox_is_atomic_recipient_scoped_and_replayable(client: TestClient, bob
     }]
 
 
-def test_continuing_members_get_commits_and_rotation_preserves_vacancy(
-    client: TestClient, bob: User, engine: Engine,
+def test_publication_requires_the_founder_to_have_drained_the_archive(
+    client: TestClient, bob: ClientAccount, engine: Engine,
 ) -> None:
-    charlie = User("charlie", "Charlie")
+    new_group(client)
+    invitation = claimed_invitation(client, "demo", bob)
+    assert client.put(f"/api/groups/demo/messages/{uuid4()}", headers=auth("alice"), json=packet(0)).status_code == 200
+    body = {
+        "member_user_ids": ["alice", "bob"], "invitation_id": str(invitation), "previous_message_count": 0,
+        "membership": {"leaf_user_ids": ["alice", "bob"], "deliveries": [{
+            "delivery_id": str(uuid4()), "recipient_user_id": "bob", "kind": "welcome", "payload": "YWJj",
+        }]},
+    }
+    path = "/api/groups/demo/epochs/1"
+    response = client.put(path, headers=auth("alice"), json=body)
+    assert response.status_code == 409
+    assert response.headers["X-Archive-Rejection"] == "epoch-changed"
+    with Session(engine) as db:
+        assert db.get(GroupEpoch, ("demo", 1)) is None
+        assert db.get_one(GroupInvitation, invitation).status == "claimed"
+    body["previous_message_count"] = 1
+    assert client.put(path, headers=auth("alice"), json=body).status_code == 200
+    assert client.put(path, headers=auth("alice"), json=body).status_code == 200
+
+
+def test_continuing_members_get_commits_and_rotation_preserves_vacancy(
+    client: TestClient, bob: ClientAccount, engine: Engine,
+) -> None:
+    charlie = ClientAccount("charlie", "Charlie")
     with Session(engine) as db:
         register_test_account(db, charlie)
     inbox = "/api/membership-inbox"

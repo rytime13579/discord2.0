@@ -15,6 +15,17 @@ from Server.core.database import Base
 
 
 COLUMNS = {
+    "history_pairings": {"pairing_id": "UUID", "account_id": "UUID", "requester_id": "TEXT",
+                         "requester_session": "UUID", "expires_at": "TIMESTAMP WITH TIME ZONE", "public_key": "BYTEA",
+                         "approver_session": "UUID", "response_key": "BYTEA", "ciphertext": "BYTEA"},
+    "history_backups": {"account_id": "UUID", "version": "BIGINT", "salt": "BYTEA", "ciphertext": "BYTEA"},
+    "history_entries": {"account_id": "UUID", "message_id": "TEXT", "sequence": "BIGINT",
+                        "key_version": "BIGINT", "ciphertext": "BYTEA"},
+    "browser_accounts": {"account_id": "UUID", "username": "TEXT", "password_salt": "BYTEA", "password_hash": "BYTEA"},
+    "browser_devices": {"device_id": "TEXT", "account_id": "UUID", "signing_public_key": "BYTEA",
+                        "revoked_at": "TIMESTAMP WITH TIME ZONE"},
+    "browser_sessions": {"session_id": "UUID", "token_digest": "BYTEA", "account_id": "UUID",
+                         "device_id": "TEXT", "expires_at": "TIMESTAMP WITH TIME ZONE"},
     "users": {
         "user_id": "TEXT",
         "display_name": "TEXT",
@@ -44,6 +55,7 @@ COLUMNS = {
     "group_epochs": {
         "group_id": "TEXT",
         "epoch": "BIGINT",
+        "delivery_pruned": "BOOLEAN",
     },
     "epoch_members": {
         "group_id": "TEXT",
@@ -57,6 +69,7 @@ COLUMNS = {
         "transcript_index": "BIGINT",
         "encrypted_sender_data": "BYTEA",
         "ciphertext": "BYTEA",
+        "payload_digest": "BYTEA",
     },
     "registration_challenges": {
         "challenge_id": "UUID", "user_id": "TEXT", "signing_public_key": "BYTEA",
@@ -69,7 +82,7 @@ COLUMNS = {
     "membership_deliveries": {
         "delivery_id": "UUID", "group_id": "TEXT", "epoch": "BIGINT", "recipient_user_id": "TEXT",
         "kind": "TEXT", "payload": "BYTEA", "leaf_user_ids": "JSON", "invitation_id": "UUID",
-        "acknowledged": "BOOLEAN",
+        "acknowledged": "BOOLEAN", "payload_digest": "BYTEA",
     },
     "group_invitations": {
         "invitation_id": "UUID", "group_id": "TEXT", "inviter_user_id": "TEXT",
@@ -80,12 +93,22 @@ COLUMNS = {
 }
 
 NULLABLE = {
-    "membership_deliveries": {"invitation_id"},
+    "history_pairings": {"approver_session", "response_key", "ciphertext"},
+    "browser_devices": {"revoked_at"},
+    "browser_sessions": {"device_id"},
+    "messages": {"payload_digest"},
+    "membership_deliveries": {"invitation_id", "payload_digest"},
     "registration_challenges": {"consumed_at"},
     "group_invitations": {"package_id", "claimed_at", "joined_epoch"},
 }
 
 PRIMARY_KEYS = {
+    "history_pairings": ("pairing_id",),
+    "history_backups": ("account_id",),
+    "history_entries": ("account_id", "message_id"),
+    "browser_accounts": ("account_id",),
+    "browser_devices": ("device_id",),
+    "browser_sessions": ("session_id",),
     "users": ("user_id",),
     "key_packages": ("package_id",),
     "package_claims": ("package_id",),
@@ -105,6 +128,17 @@ EPOCH_REFERENCE = (
 )
 
 FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
+    "history_pairings": {(("account_id", "browser_accounts.account_id"),), (("requester_id", "browser_devices.device_id"),)},
+    "history_backups": {(("account_id", "browser_accounts.account_id"),)},
+    "history_entries": {(("account_id", "history_backups.account_id"),)},
+    "browser_accounts": set(),
+    "browser_devices": {
+        (("device_id", "users.user_id"),), (("account_id", "browser_accounts.account_id"),),
+    },
+    "browser_sessions": {
+        (("account_id", "browser_accounts.account_id"),),
+        (("account_id", "browser_devices.account_id"), ("device_id", "browser_devices.device_id")),
+    },
     "users": set(),
     "key_packages": {
         (("owner_user_id", "users.user_id"),),
@@ -145,6 +179,12 @@ def test_all_models_use_shared_metadata() -> None:
     assert set(Base.metadata.tables) == set(COLUMNS)
 
     classes = (
+        models.BrowserAccount,
+        models.BrowserDevice,
+        models.BrowserSession,
+        models.HistoryBackup,
+        models.HistoryEntry,
+        models.HistoryPairing,
         models.User,
         models.KeyPackage,
         models.PackageClaim,
@@ -244,7 +284,7 @@ with patch("psycopg.connect", side_effect=AssertionError("Unexpected DB connecti
     import Server.models
     from Server.core.database import Base
 
-    assert len(Base.metadata.tables) == 11
+    assert len(Base.metadata.tables) == 17
     for table in Base.metadata.sorted_tables:
         assert "CREATE TABLE" in str(CreateTable(table).compile(dialect=dialect()))
 """

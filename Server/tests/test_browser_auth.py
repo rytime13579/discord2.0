@@ -1,0 +1,239 @@
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
+from sqlalchemy import Engine, select, update
+from sqlalchemy.orm import Session, sessionmaker
+
+from SecurityPY import ClientSecurity, TrustedIdentity
+from SecurityPY.tests.membership_wire import encode_commit, encode_welcome
+from Server.core import dependencies
+from Server.core.config import get_settings
+from Server.main import app
+from Server.models import BrowserAccount, BrowserDevice, BrowserSession, EpochMember
+from Server.models.api_credential import digest_api_token
+from Server.routes import browser_auth as routes
+from Server.routes.registrations import PeerRateLimit
+from Server.schemas.browser_identity import BrowserSessionView
+from Server.schemas.invitation_response import InvitationResponse
+from Server.schemas.membership_delivery import MembershipInboxItem
+from Server.schemas.public_key_package import PublicKeyPackagePayload, decode_binary, encode_binary
+from Server.services.browser_auth import COOKIE
+
+from .test_user_directory_and_key_packages import engine as engine
+
+ORIGIN = "https://chat.test"
+HEADERS = {"Origin": ORIGIN, "X-Chat-CSRF": "1"}
+ACCOUNT = {"username": "same-account", "password": "a test-only strong passphrase"}
+
+
+@pytest.fixture(autouse=True)
+def browser_settings(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("SERVER_DATABASE_URL", "postgresql+psycopg://unused/test")
+    monkeypatch.setenv("SERVER_PUBLIC_SIGNUP_ENABLED", "true")
+    monkeypatch.setenv("SERVER_BROWSER_ORIGIN", ORIGIN)
+    factory = sessionmaker(engine)
+    monkeypatch.setattr(dependencies, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(routes, "signup_limit", PeerRateLimit(attempts=8))
+    monkeypatch.setattr(routes, "login_limit", PeerRateLimit(attempts=12))
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        get_settings.cache_clear()
+
+
+def auth(c: TestClient, operation: str) -> BrowserSessionView:
+    response = c.post("/api/browser/" + operation, headers=HEADERS, json=ACCOUNT)
+    assert response.status_code == (201 if operation == "signup" else 200), response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.cookies.get(COOKIE)
+    return BrowserSessionView.model_validate_json(response.content)
+
+
+def proof(key: Ed25519PrivateKey, session: BrowserSessionView) -> dict[str, str]:
+    return {
+        "signing_public_key_b64": encode_binary(key.public_key().public_bytes_raw()),
+        "proof_b64": encode_binary(key.sign(b"6200 browser device v1\x00" + decode_binary(session.device_challenge))),
+    }
+
+
+def bind(c: TestClient, key: Ed25519PrivateKey, session: BrowserSessionView) -> str:
+    response = c.post("/api/browser/device", headers=HEADERS, json=proof(key, session))
+    assert response.status_code == 200, response.text
+    device_id = BrowserSessionView.model_validate_json(response.content).device_id
+    assert device_id is not None
+    return device_id
+
+
+def test_csrf_and_credentials_are_not_exposed(engine: Engine) -> None:
+    with TestClient(app, base_url=ORIGIN) as c:
+        for headers in ({}, {"Origin": ORIGIN}, HEADERS | {"Origin": "https://other.test"}):
+            assert c.post("/api/browser/signup", headers=headers, json=ACCOUNT).status_code == 403
+        invalid = c.post("/api/browser/signup", headers=HEADERS, json=ACCOUNT | {"password": "short"})
+        assert invalid.status_code == 422
+        assert "short" not in invalid.text
+        signup = c.post("/api/browser/signup", headers=HEADERS, json=ACCOUNT)
+        assert signup.status_code == 201
+        cookie = signup.headers["Set-Cookie"].lower()
+        assert all(part in cookie for part in ("httponly", "secure", "samesite=strict", "path=/", "max-age="))
+        assert "domain=" not in cookie
+        assert c.post("/api/browser/signup", headers=HEADERS, json=ACCOUNT).status_code == 409
+        assert c.post("/api/browser/signin", headers=HEADERS, json=ACCOUNT | {"password": "wrong password"}).status_code == 401
+        assert c.get("/api/users").status_code == 401
+        assert c.post("/api/browser/session/renew", headers=HEADERS).status_code == 403
+        token = c.cookies.get(COOKIE)
+        assert token is not None
+        with Session(engine) as db:
+            account = db.scalars(select(BrowserAccount)).one()
+            saved = db.scalars(select(BrowserSession)).one()
+            assert account.password_hash != ACCOUNT["password"].encode()
+            assert len(account.password_salt) == 16
+            assert saved.token_digest == digest_api_token(token)
+            assert saved.device_id is None
+
+
+def test_device_proof_and_session_lifecycle(engine: Engine) -> None:
+    key = Ed25519PrivateKey.generate()
+    another = Ed25519PrivateKey.generate()
+    with TestClient(app, base_url=ORIGIN) as first, TestClient(app, base_url=ORIGIN) as second:
+        pending = auth(first, "signup")
+        initial_token = first.cookies.get(COOKIE)
+        device_id = bind(first, key, pending)
+        assert first.cookies.get(COOKIE) != initial_token
+        assert BrowserSessionView.model_validate_json(first.get("/api/browser/session").content).device_id == device_id
+        candidate = auth(second, "signin")
+        assert second.post("/api/browser/device", headers=HEADERS,
+                           json=proof(another, candidate) | {"device_id": device_id}).status_code == 422
+        assert second.post("/api/browser/device", headers=HEADERS, json=proof(key, pending)).status_code == 403
+        false_proof = proof(another, candidate) | {"signing_public_key_b64": proof(key, candidate)["signing_public_key_b64"]}
+        assert second.post("/api/browser/device", headers=HEADERS, json=false_proof).status_code == 403
+        assert second.get("/api/users").status_code == 401
+        other_id = bind(second, another, candidate)
+        assert other_id != device_id
+        with Session(engine) as db:
+            assert db.get_one(BrowserDevice, device_id).account_id == db.get_one(BrowserDevice, other_id).account_id
+        before = second.cookies.get(COOKIE)
+        renew = second.post("/api/browser/session/renew", headers=HEADERS)
+        assert renew.status_code == 200
+        assert BrowserSessionView.model_validate_json(renew.content).device_id == other_id
+        assert second.cookies.get(COOKIE) != before
+        with TestClient(app, base_url=ORIGIN, cookies={COOKIE: before or ""}) as stale:
+            assert stale.get("/api/users").status_code == 401
+
+        token = second.cookies.get(COOKIE)
+        assert token
+        with Session(engine) as db, db.begin():
+            _ = db.execute(update(BrowserSession).where(BrowserSession.token_digest == digest_api_token(token))
+                           .values(expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+        assert second.get("/api/browser/session").status_code == 401
+        assert second.get("/api/users").status_code == 401
+        assert bind(second, another, auth(second, "signin")) == other_id
+        assert first.delete(f"/api/browser/devices/{other_id}", headers=HEADERS).status_code == 204
+        assert second.get("/api/users").status_code == 401
+        assert other_id not in first.get("/api/users").text
+        assert second.post("/api/browser/device", headers=HEADERS, json=proof(another, auth(second, "signin"))).status_code == 403
+        current = first.cookies.get(COOKIE)
+        assert first.post("/api/browser/signout").status_code == 403
+        assert first.post("/api/browser/signout", headers=HEADERS).status_code == 204
+        assert first.cookies.get(COOKIE) is None
+        with TestClient(app, base_url=ORIGIN, cookies={COOKIE: current or ""}) as stale:
+            assert stale.get("/api/browser/session").status_code == 401
+
+
+def test_device_binding_and_revocation_are_account_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
+    with TestClient(app, base_url=ORIGIN) as owner, TestClient(app, base_url=ORIGIN) as outsider:
+        owner_key = Ed25519PrivateKey.generate()
+        device_id = bind(owner, owner_key, auth(owner, "signup"))
+        other = ACCOUNT | {"username": "other-account"}
+        created = outsider.post("/api/browser/signup", headers=HEADERS, json=other)
+        pending = BrowserSessionView.model_validate_json(created.content)
+        assert outsider.post("/api/browser/device", headers=HEADERS, json=proof(owner_key, pending)).status_code == 403
+        other_id = bind(outsider, Ed25519PrivateKey.generate(), pending)
+        assert other_id != device_id
+        assert outsider.delete(f"/api/browser/devices/{device_id}", headers=HEADERS).status_code == 404
+        assert owner.get("/api/users").status_code == 200
+        monkeypatch.setenv("SERVER_PUBLIC_SIGNUP_ENABLED", "false")
+        get_settings.cache_clear()
+        assert outsider.post("/api/browser/signup", headers=HEADERS, json=other).status_code == 404
+        assert outsider.post("/api/browser/signin", headers=HEADERS, json=other).status_code == 200
+
+
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
+def test_same_account_devices_have_distinct_packages_leaves_and_delivery(engine: Engine) -> None:
+    with TestClient(app, base_url=ORIGIN) as first, TestClient(app, base_url=ORIGIN) as second:
+        keys = [Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()]
+        alice = bind(first, keys[0], auth(first, "signup"))
+        bob = bind(second, keys[1], auth(second, "signin"))
+        founder = ClientSecurity(alice, "First device", keys[0].private_bytes_raw())
+        peer = ClientSecurity(bob, "Second device", keys[1].private_bytes_raw())
+        alice_package, = founder.generate_key_packages()
+        bob_package, = peer.generate_key_packages()
+
+        def publish(client: TestClient, owner: str, package: PublicKeyPackagePayload) -> int:
+            return client.put(f"/api/users/{owner}/key-packages/{package.package_id}",
+                              headers=HEADERS, json=package.model_dump(mode="json")).status_code
+
+        alice_public = PublicKeyPackagePayload.model_validate(alice_package.public_package, from_attributes=True)
+        bob_public = PublicKeyPackagePayload.model_validate(bob_package.public_package, from_attributes=True)
+        assert publish(first, alice, alice_public) == 200
+        assert publish(second, bob, bob_public) == 200
+        assert publish(second, alice, alice_public) == 403
+        assert publish(second, bob, alice_public) == 422
+        group = "/api/groups/browser-group"
+        assert first.put(group, json={"group_name": "Browser group"}).status_code == 403
+        assert first.put(group, headers=HEADERS, json={"group_name": "Browser group"}).status_code == 200
+        invitation = first.post(group + "/invitations", headers=HEADERS, json={"invitee_user_id": bob})
+        assert invitation.status_code == 201
+        invitation_id = str(InvitationResponse.model_validate_json(invitation.content).invitation_id)
+        path = f"/api/invitations/{invitation_id}"
+        assert second.put(path + "/decision", headers=HEADERS,
+                          json={"decision": "accept", "key_package": bob_public.model_dump(mode="json")}).status_code == 409
+        invitation_package, = peer.generate_key_packages()
+        invitation_public = PublicKeyPackagePayload.model_validate(invitation_package.public_package, from_attributes=True)
+        assert second.put(path + "/decision", headers=HEADERS,
+                          json={"decision": "accept", "key_package": invitation_public.model_dump(mode="json")}).status_code == 200
+        assert first.post(path + "/claim", headers=HEADERS).status_code == 200
+
+        state = founder.create_group("browser-group", "Browser group")
+        add = founder.add_member(state, invitation_package.public_package, TrustedIdentity(bob.encode(), peer.signing_public_key))
+        joined = peer.join_group(add.welcome, invitation_package.private_package, TrustedIdentity(alice.encode(), founder.signing_public_key))
+        assert add.state.own_leaf_index == 0 and joined.own_leaf_index == 1
+        delivery_id = str(uuid4())
+        founder_delivery_id = str(uuid4())
+        publish_epoch = first.put(group + "/epochs/1", headers=HEADERS, json={
+            "member_user_ids": [alice, bob], "invitation_id": invitation_id, "previous_message_count": 0,
+            "membership": {"leaf_user_ids": [alice, bob], "deliveries": [{
+                "delivery_id": delivery_id, "kind": "welcome", "recipient_user_id": bob,
+                "payload": encode_binary(encode_welcome(add.welcome)),
+            }, {
+                "delivery_id": founder_delivery_id, "kind": "commit", "recipient_user_id": alice,
+                "payload": encode_binary(encode_commit(add.commit)),
+            }]},
+        })
+        assert publish_epoch.status_code == 200, publish_epoch.text
+        with Session(engine) as db:
+            assert set(db.scalars(select(EpochMember.user_id).where(EpochMember.epoch == 1))) == {alice, bob}
+        inbox = "/api/membership-inbox"
+        pending = second.get(inbox)
+        founder_pending = first.get(inbox)
+        assert pending.status_code == 200
+        assert founder_pending.status_code == 200
+        inbox_items = TypeAdapter(list[MembershipInboxItem])
+        assert [str(item.delivery_id) for item in inbox_items.validate_json(pending.content)] == [delivery_id]
+        assert [str(item.delivery_id) for item in inbox_items.validate_json(founder_pending.content)] == [founder_delivery_id]
+        assert first.put(f"{inbox}/{founder_delivery_id}/ack", headers=HEADERS).status_code == 204
+        assert first.get(inbox).json() == []
+        assert first.put(f"{inbox}/{delivery_id}/ack", headers=HEADERS).status_code == 404
+        assert second.post("/api/browser/session/renew", headers=HEADERS).status_code == 200
+        assert second.get(inbox).json() == pending.json()
+        assert second.put(f"{inbox}/{delivery_id}/ack", headers=HEADERS).status_code == 204
+        assert bind(second, keys[1], auth(second, "signin")) == bob
+        assert second.get(inbox).json() == []
+        assert first.delete(f"/api/browser/devices/{bob}", headers=HEADERS).status_code == 204
+        assert second.get(inbox).status_code == 401
+        assert first.post(group + "/invitations", headers=HEADERS, json={"invitee_user_id": bob}).status_code == 404

@@ -1,6 +1,7 @@
 # FastAPI application, HTTP server, and API schemas
 fastapi>=0.115,<1
 uvicorn>=0.32,<1
+websockets>=16,<17
 pydantic>=2.10,<3
 pydantic-settings>=2.7,<3
 

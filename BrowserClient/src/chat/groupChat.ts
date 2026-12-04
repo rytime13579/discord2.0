@@ -87,6 +87,7 @@ interface ChatData {
 export interface ChatView {
   groups: { id: string; name: string; epoch: number | null; members: string[]; founder: boolean; history: History[] }[];
   invitations: Invitation[];
+  chatError?: string;
   personalHistory?: { version: number; messages: readonly PersonalMessage[]; error: string };
 }
 
@@ -112,6 +113,7 @@ function validateRoster(state: ManagedGroupState, roster: Roster, deviceId: stri
 
 export class GroupChat {
   private personalHistory?: PersonalHistory;
+  private invitations: Invitation[] = [];
 
   private constructor(
     private readonly deviceId: string, private readonly account: string, private readonly security: ClientSecurity,
@@ -223,7 +225,14 @@ export class GroupChat {
 
   sync(): Promise<ChatView> {
     return this.run(async (data, save) => {
-      await this.syncData(data, save);
+      let chatError = "";
+      try {
+        await this.syncData(data, save);
+        this.invitations = await request<Invitation[]>(invites);
+      } catch (error) {
+        if (error instanceof BrowserAuthError && error.status === 401) throw error;
+        chatError = error instanceof Error ? error.message : "Could not sync group chat.";
+      }
       const personalHistory = this.personalHistory;
       let historyError = "";
       if (personalHistory) {
@@ -239,7 +248,8 @@ export class GroupChat {
           founder: group.roster[0] === this.deviceId && group.state !== null,
           history: [...group.history].sort((a, b) => (a.index ?? Infinity) - (b.index ?? Infinity)),
         })),
-        invitations: await request<Invitation[]>(invites),
+        invitations: this.invitations,
+        chatError,
         ...(personalHistory ? {
           personalHistory: { version: personalHistory.version, messages: personalHistory.messages, error: historyError },
         } : {}),

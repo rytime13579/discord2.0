@@ -77,6 +77,43 @@ async function send(page: Page, text: string) {
   await page.getByRole("button", { name: "Send", exact: true }).click();
 }
 
+async function savedGroup(page: Page, device: string, groupId: string) {
+  return page.evaluate(async ({ device, groupId }) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open("group-chat-messages", 1);
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      return await new Promise<{
+        generation: number | undefined; epoch: number | undefined;
+        outbox: { id: string; packet: unknown } | null | undefined; pendingAcks: string[];
+      }>((resolve, reject) => {
+        const read = db.transaction("chat").objectStore("chat").get(device);
+        read.onerror = () => reject(read.error);
+        read.onsuccess = () => {
+          const data = read.result as {
+            groups: {
+              id: string;
+              state: { epoch: number; ownLeafIndex: number; ratchets: [number, Uint8Array, number][] } | null;
+              outbox: { id: string; packet: unknown } | null;
+            }[];
+            pendingAcks?: Set<string>;
+          } | undefined;
+          const group = data?.groups.find((item) => item.id === groupId);
+          const state = group?.state;
+          resolve({
+            generation: state?.ratchets.find(([leaf]) => leaf === state.ownLeafIndex)?.[2],
+            epoch: state?.epoch, outbox: group?.outbox, pendingAcks: [...(data?.pendingAcks ?? [])],
+          });
+        };
+      });
+    } finally {
+      db.close();
+    }
+  }, { device, groupId });
+}
+
 async function joinPair(founder: Page, member: Page, device: string, name: string) {
   await founder.getByLabel("Group name").fill(name);
   await founder.getByRole("button", { name: "Create group" }).click();
@@ -100,8 +137,8 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
   try {
     const founder = await first.newPage();
     const member = await second.newPage();
-    await authenticate(founder, "chat-pair", true);
-    const device = await authenticate(member, "chat-pair");
+    const founderDevice = await authenticate(founder, "chat-pair", true);
+    const device = await authenticate(member, "chat-peer", true);
     await joinPair(founder, member, device, "Encrypted test room");
     const groupId = await founder.getByLabel("Group", { exact: true }).inputValue();
     const uploads: { url: string; body: string | null }[] = [];
@@ -109,6 +146,12 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
       if (route.request().method() !== "PUT") return route.continue();
       uploads.push({ url: route.request().url(), body: route.request().postData() });
       if (uploads.length !== 1) return route.continue();
+      const persisted = await savedGroup(founder, founderDevice, groupId);
+      expect(persisted.generation).toBe(1);
+      expect(persisted.outbox).toEqual({
+        id: new URL(route.request().url()).pathname.split("/").at(-1),
+        packet: route.request().postDataJSON() as unknown,
+      });
       const accepted = await route.fetch();
       expect(accepted.ok()).toBe(true);
       await route.abort();
@@ -145,8 +188,20 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
     await sync(founder);
     await expect(founder.getByText("encrypted answer", { exact: true })).toBeVisible();
 
+    // Lose the response after the membership transition is committed in PostgreSQL.
+    const publications: (string | null)[] = [];
+    await first.route("**/api/groups/" + groupId + "/epochs/2", async (route) => {
+      publications.push(route.request().postData());
+      if (publications.length !== 1) return route.continue();
+      const accepted = await route.fetch();
+      expect(accepted.status()).toBe(200);
+      await route.abort();
+    });
     await founder.getByRole("button", { name: "Remove device" }).click();
+    await expect(founder.getByRole("alert")).toBeVisible();
+    await founder.reload();
     await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+    expect(publications).toEqual([publications[0], publications[0]]);
     const removal = await member.request.get("/api/membership-inbox");
     expect(await removal.json()).toMatchObject([{ kind: "removed", epoch: 2, payload: "" }]);
     await send(founder, "after removal");
@@ -212,7 +267,12 @@ test("an offline browser catches up through two rotations and resumes a saved ac
     await second.route("**/api/membership-inbox/*/ack", async (route) => {
       const url = route.request().url();
       firstAck ??= url;
-      if (held) return route.abort();
+      if (held) {
+        const persisted = await savedGroup(route.request().frame().page(), device, group.split("/").at(-1)!);
+        expect(persisted.epoch).toBe(2);
+        expect(persisted.pendingAcks).toContain(new URL(url).pathname.split("/").at(-2));
+        return route.abort();
+      }
       if (url === firstAck && !lostResponse) {
         const response = await route.fetch();
         if (response.status() === 204) forwardedAck = url;
@@ -380,6 +440,10 @@ test("personal history retries encrypted uploads and restores both key versions 
 
     // The unlocked member cannot see the replacement backup until the founder is closed.
     await member.route("**" + api + "/backup", (route) => route.abort());
+    const memberArchive = "**" + group + "/epochs/1/messages";
+    await member.route(memberArchive, (route) => route.fulfill({
+      status: 503, json: { detail: "Group archive temporarily unavailable" },
+    }));
     await founder.getByRole("button", { name: "Rotate history key" }).click();
     await expect(founder.getByText("History key version 2")).toBeVisible();
     await send(founder, "second private history message");
@@ -391,7 +455,12 @@ test("personal history retries encrypted uploads and restores both key versions 
     await member.unroute("**" + api + "/backup");
 
     await sync(member);
+    await expect(member.getByRole("alert")).toHaveText("Group archive temporarily unavailable");
     await expect(member.getByText("History key version 2")).toBeVisible();
+    await expect(saved(member).getByText("second private history message", { exact: true })).toBeVisible();
+    await member.unroute(memberArchive);
+    await sync(member);
+    await expect(member.getByRole("alert")).toHaveCount(0);
     await expect(member.getByText("Membership ended")).toBeVisible();
     expect((await member.request.get(group + "/epochs/1/messages")).status()).toBe(410);
     const ciphertexts = await entries(member);

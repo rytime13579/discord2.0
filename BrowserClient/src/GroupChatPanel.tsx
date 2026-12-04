@@ -78,10 +78,11 @@ export function GroupChatPanel({ session }: { session: BrowserSession }) {
   }
 
   const group = view.groups.find((item) => item.id === selected) ?? view.groups[0];
+  const chatError = error || view.chatError;
   return (
     <section aria-label="Chat">
       <h2>Groups</h2>
-      {error && <p role="alert">{error}</p>}
+      {chatError && <p role="alert">{chatError}</p>}
       <fieldset disabled={!chat || busy}>
         <button onClick={() => void perform(async () => {})}>Sync chat</button>
         <section aria-label="Personal history">

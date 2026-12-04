@@ -19,6 +19,10 @@ DATABASE_SUITES = ("Server/tests",)
 BROWSER_INTEGRATION_SUITE = (sys.executable, "-m", "BrowserClient.tests.serve_auth")
 
 
+class TestOptions(argparse.Namespace):
+    with_browser_deps: bool = False
+
+
 def check(label: str, command: Sequence[str], env: Mapping[str, str], *, cwd: Path = ROOT) -> bool:
     print(f"Running {label}", flush=True)
     try:
@@ -147,7 +151,7 @@ def main() -> int:
         "--with-browser-deps", action="store_true",
         help="Ask Playwright to also install Chromium system libraries on supported platforms.",
     )
-    with_browser_deps = parser.parse_args().with_browser_deps is True
+    options = parser.parse_args(namespace=TestOptions())
     npm = which("npm.cmd" if os.name == "nt" else "npm")
     if npm is None:
         print("Install Node.js and npm, then rerun this command.", file=sys.stderr)
@@ -157,7 +161,7 @@ def main() -> int:
     for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_PUBLIC_SIGNUP_ENABLED",
                 "SERVER_BROWSER_ORIGIN", "SERVER_BROWSER_SESSION_SECONDS"):
         _ = env.pop(key, None)
-    if not install_test_dependencies(npm, env, with_browser_deps=with_browser_deps):
+    if not install_test_dependencies(npm, env, with_browser_deps=options.with_browser_deps):
         return 1
     results = [
         check("SecurityPY tests", [*PYTEST, "SecurityPY/tests"], env),

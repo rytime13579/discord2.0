@@ -54,6 +54,14 @@ def test_swagger_and_openapi_contract() -> None:
         ("/api/browser/session", "get"), ("/api/browser/session/renew", "post"),
         ("/api/browser/device", "post"), ("/api/browser/devices", "get"),
         ("/api/browser/devices/{device_id}", "delete"), ("/api/browser/signout", "post"),
+        ("/api/browser/devices/{device_id}", "patch"),
+    }
+    people = {
+        ("/api/browser/discover", "get"): {"200", "401", "422"},
+        ("/api/browser/friends", "get"): {"200", "401"},
+        ("/api/browser/friend-requests", "get"): {"200", "401"},
+        ("/api/browser/friend-requests", "post"): {"200", "401", "403", "404", "422"},
+        ("/api/browser/friend-requests/{request_id}/decision", "put"): {"204", "401", "403", "404", "409", "422"},
     }
     history_path = "/api/browser/history/{username}"
     history = {
@@ -75,7 +83,7 @@ def test_swagger_and_openapi_contract() -> None:
     paths = cast(dict[str, dict[str, Operation]], schema.json()["paths"])
     assert {(path, method) for path, item in paths.items() for method in item} == (
         set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public}
-        | browser | set(history) | set(pairing)
+        | browser | set(history) | set(pairing) | set(people)
     )
     for path, statuses in public.items():
         op = paths[path]["post"]
@@ -107,6 +115,11 @@ def test_swagger_and_openapi_contract() -> None:
     for (path, method), statuses in pairing.items():
         op = paths[path][method]
         assert op["tags"] == ["History pairing"]
+        assert op["security"] == [{"APIKeyCookie": []}]
+        assert statuses <= op["responses"].keys()
+    for (path, method), statuses in people.items():
+        op = paths[path][method]
+        assert op["tags"] == ["People"]
         assert op["security"] == [{"APIKeyCookie": []}]
         assert statuses <= op["responses"].keys()
 

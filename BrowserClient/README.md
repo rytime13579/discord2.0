@@ -12,6 +12,16 @@ Use a separate browser profile to enroll a second device for the same account. S
 
 Create a group and invite the other browser using its device ID. In the invited profile, use **Sync chat** and accept the invitation. In the founder profile, sync and select **Enroll device**. Sync again in the invited profile to apply the Welcome. Opening the app or choosing **Sync chat** receives new messages and retries any pending send using its saved envelope.
 
+## People
+
+Search for a username in **Discover users** and choose **Send request**. The recipient can accept or decline in **Inbox** from any browser signed in to that account. Use **Refresh people** to load requests or decisions made in another browser. An accepted request appears in both accounts' **Friends** lists.
+
+**Devices** shows the browser and operating system when available, with **Current device** beside the browser you're using. Add or edit a label to distinguish similar browsers. Clear the input and save to remove a label. Existing device IDs remain available for group invitations and device management.
+
+`Account.tsx` mounts `People.tsx` and the existing `GroupChatPanel.tsx`. The People view uses `chat/people.ts` for account discovery and friendships and `Devices.tsx` for device management. The friend request Inbox is the integration point for the account invitation UI. Account IDs are available on friend and discovery rows, while `chat/browserAuth.ts` continues to supply the enrolled device ID to chat. See the [People API contract](../Server/README.md#people-api).
+
+## Group delivery
+
 On reconnect, the browser drains each missed epoch before applying its closing Commit. It saves the updated ratchets and history before acknowledging the transition. A closed batch remains available until every eligible device has acknowledged it or been explicitly revoked. Signing out, closing the browser, and session expiration preserve that obligation. The browser keeps its personal history in IndexedDB after the server prunes the batch.
 
 While connected, the browser receives WebSocket hints after PostgreSQL commits group or personal-history changes. The hints trigger the same HTTP reconciliation used on reconnect and by **Sync chat**. Group envelopes, membership events, and acknowledgments travel through the durable HTTP endpoints.

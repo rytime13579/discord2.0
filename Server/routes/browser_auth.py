@@ -10,8 +10,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from ..core.config import get_settings
 from ..core.dependencies import browser_cookie
 from ..models import BrowserAccount, BrowserDevice
-from ..schemas.browser_identity import BrowserDeviceView, BrowserSessionView, Credentials, DeviceProof
+from ..schemas.browser_identity import BrowserDeviceView, BrowserSessionView, Credentials, DeviceLabelUpdate, DeviceProof
 from ..services import browser_auth
+from ..services.device_names import device_view
 from ..services.live_updates import notify_devices
 from .groups import Database
 from .registrations import PeerRateLimit
@@ -83,10 +84,10 @@ def session_view(db: Database, token: Cookie) -> BrowserSessionView:
 
 
 @router.post("/device")
-def bind_device(proof: DeviceProof, db: Database, token: Cookie, response: Response) -> BrowserSessionView:
+def bind_device(proof: DeviceProof, db: Database, token: Cookie, request: Request, response: Response) -> BrowserSessionView:
     with db.begin():
         session = browser_auth.require_session(db, token, lock=True)
-        result, replacement = browser_auth.enroll(db, session, proof)
+        result, replacement = browser_auth.enroll(db, session, proof, request.headers.get("User-Agent", ""))
     if replacement is not None:
         _set_cookie(response, replacement)
     return result
@@ -120,7 +121,20 @@ def devices(db: Database, token: Cookie) -> list[BrowserDeviceView]:
         session = browser_auth.require_session(db, token)
         rows = db.scalars(select(BrowserDevice).where(BrowserDevice.account_id == session.account_id)
                           .order_by(BrowserDevice.device_id))
-        return [BrowserDeviceView(device_id=device.device_id, revoked=device.revoked_at is not None) for device in rows]
+        return [device_view(device) for device in rows]
+
+
+@router.patch("/devices/{device_id}", responses={401: {}, 403: {}, 404: {}})
+def label_device(device_id: str, data: DeviceLabelUpdate, db: Database, token: Cookie) -> BrowserDeviceView:
+    with db.begin():
+        session = browser_auth.require_session(db, token, lock=True)
+        if session.device_id is None:
+            raise HTTPException(403, "Enroll the browser before naming a device")
+        device = db.get(BrowserDevice, device_id, with_for_update=True, populate_existing=True)
+        if device is None or device.account_id != session.account_id or device.revoked_at is not None:
+            raise HTTPException(404, "Device unavailable")
+        device.label = data.label or None
+        return device_view(device)
 
 
 @router.delete("/devices/{device_id}", status_code=204)

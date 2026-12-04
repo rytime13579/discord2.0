@@ -1,20 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { GroupChatPanel } from "./GroupChatPanel";
+import { People } from "./People";
 import {
-  authenticate, BrowserAuthError, enrollBrowser, getSession, listDevices, renewSession, revokeDevice, signOut,
+  authenticate, BrowserAuthError, enrollBrowser, getSession, renewSession, signOut,
 } from "./chat/browserAuth";
-import type { BrowserDevice, BrowserSession } from "./chat/browserAuth";
+import type { BrowserSession } from "./chat/browserAuth";
 
 export function Account() {
   const [session, setSession] = useState<BrowserSession | null>(null);
-  const [devices, setDevices] = useState<BrowserDevice[]>([]);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [mode, setMode] = useState<"signin" | "signup">("signin");
   const clearSession = useCallback(() => {
     setSession(null);
-    setDevices([]);
     setMode("signin");
   }, []);
 
@@ -28,7 +27,6 @@ export function Account() {
   async function enter(current: BrowserSession) {
     const bound = await enrollBrowser(current);
     setSession(bound);
-    setDevices(await listDevices());
   }
 
   useEffect(() => {
@@ -54,7 +52,7 @@ export function Account() {
     const form = event.currentTarget;
     const fields = new FormData(form);
     void perform(async () => {
-      const current = await authenticate(mode, String(fields.get("username")).trim().toLowerCase(), String(fields.get("password")));
+      const current = await authenticate(mode, String(fields.get("username")), String(fields.get("password")));
       form.reset();
       await enter(current);
     });
@@ -73,34 +71,17 @@ export function Account() {
       {session ? (
         <>
           <h2>{session.username}</h2>
-          <p>Current device <code>{session.device_id}</code></p>
+          <p>Device ID <code>{session.device_id}</code></p>
           <div className="actions">
             <button disabled={busy} onClick={() => void perform(async () => setSession(await renewSession()))}>Renew session</button>
             <button disabled={busy} onClick={() => void leave()}>Sign out</button>
           </div>
-          <h3>Devices</h3>
-          <ul>
-            {devices.map((device) => (
-              <li key={device.device_id}>
-                <code>{device.device_id}</code>{" "}
-                {device.revoked ? "Revoked" : (
-                  <button disabled={busy} onClick={() => void perform(async () => {
-                    await revokeDevice(device.device_id);
-                    if (device.device_id === session.device_id) {
-                      clearSession();
-                    } else {
-                      setDevices(await listDevices());
-                    }
-                  })}>Revoke</button>
-                )}
-              </li>
-            ))}
-          </ul>
+          <People key={"people/" + session.device_id} deviceId={session.device_id} sessionEnded={clearSession} />
           <GroupChatPanel key={session.device_id} session={session} sessionEnded={clearSession} />
         </>
       ) : (
         <form onSubmit={submit}>
-          <label>Username <input name="username" autoComplete="username" required minLength={3} maxLength={32} /></label>
+          <label>Username <input name="username" autoComplete="username" required /></label>
           <label>Password <input name="password" type="password" autoComplete={mode === "signup" ? "new-password" : "current-password"} required minLength={8} maxLength={128} /></label>
           <div className="actions">
             <button disabled={busy} type="submit">{mode === "signup" ? "Register" : "Sign in"}</button>

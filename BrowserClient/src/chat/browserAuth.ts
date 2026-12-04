@@ -12,6 +12,9 @@ export interface BrowserSession {
 export interface BrowserDevice {
   device_id: string;
   revoked: boolean;
+  browser_name: string | null;
+  os_name: string | null;
+  label: string | null;
 }
 
 export class BrowserAuthError extends Error {
@@ -52,6 +55,10 @@ export function getSession(): Promise<BrowserSession> {
 
 export function listDevices(): Promise<BrowserDevice[]> {
   return request("/api/browser/devices");
+}
+
+export function labelDevice(deviceId: string, label: string): Promise<BrowserDevice> {
+  return request("/api/browser/devices/" + encodeURIComponent(deviceId), "PATCH", { label });
 }
 
 export function authenticate(mode: "signup" | "signin", username: string, password: string): Promise<BrowserSession> {

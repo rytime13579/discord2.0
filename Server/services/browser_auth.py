@@ -17,6 +17,7 @@ from ..models.api_credential import digest_api_token
 from ..schemas.browser_identity import BrowserSessionView, Credentials, DeviceProof
 from ..schemas.public_key_package import encode_binary
 from .delivery_retention import lock_revocation, release_revoked_device
+from .device_names import record_device_names
 from .live_updates import notify_devices, notify_revocation
 
 COOKIE = "__Host-chat-session"
@@ -100,7 +101,8 @@ def view(session: BrowserSession, username: str) -> BrowserSessionView:
     return BrowserSessionView(username=username, device_id=session.device_id, device_challenge=encode_binary(_challenge(session)))
 
 
-def enroll(db: Session, session: BrowserSession, proof: DeviceProof) -> tuple[BrowserSessionView, str | None]:
+def enroll(db: Session, session: BrowserSession, proof: DeviceProof,
+           user_agent: str) -> tuple[BrowserSessionView, str | None]:
     key = proof.signing_public_key_b64
     try:
         Ed25519PublicKey.from_public_bytes(key).verify(proof.proof_b64, _DEVICE_LABEL + _challenge(session))
@@ -114,6 +116,7 @@ def enroll(db: Session, session: BrowserSession, proof: DeviceProof) -> tuple[Br
     if session.device_id is not None:
         if device is None or session.device_id != device.device_id:
             raise HTTPException(409, "Session is already bound to a different device")
+        record_device_names(device, user_agent)
         return view(session, account.username), None
     if device is None:
         device_id = "browser-" + uuid4().hex
@@ -126,6 +129,7 @@ def enroll(db: Session, session: BrowserSession, proof: DeviceProof) -> tuple[Br
         except IntegrityError:
             raise HTTPException(409, "Device enrollment conflicted. Retry with a new session.") from None
     session.device_id = device.device_id
+    record_device_names(device, user_agent)
     token = _rotate(session)
     return view(session, account.username), token
 

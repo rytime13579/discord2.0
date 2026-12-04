@@ -19,10 +19,6 @@ DATABASE_SUITES = ("Server/tests",)
 BROWSER_INTEGRATION_SUITE = (sys.executable, "-m", "BrowserClient.tests.serve_auth")
 
 
-class TestOptions(argparse.Namespace):
-    with_browser_deps: bool = False
-
-
 def check(label: str, command: Sequence[str], env: Mapping[str, str], *, cwd: Path = ROOT) -> bool:
     print(f"Running {label}", flush=True)
     try:

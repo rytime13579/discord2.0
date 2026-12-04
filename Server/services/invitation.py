@@ -1,12 +1,12 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement
 
-from ..models import BrowserAccount, BrowserDevice, ChatGroup, EpochMember, GroupInvitation, KeyPackage, User
+from ..models import BrowserAccount, BrowserDevice, ChatGroup, EpochMember, Friendship, GroupEpoch, GroupInvitation, KeyPackage, User
 from ..schemas.invitation_claim_response import InvitationClaimResponse
 from ..schemas.invitation_create_request import InvitationCreateRequest
 from ..schemas.invitation_decision_request import InvitationDecisionRequest
@@ -43,6 +43,8 @@ def record(db: Session, row: GroupInvitation, group: ChatGroup) -> InvitationRes
         "invitation_id": row.invitation_id, "group_id": row.group_id, "group_name": group.group_name,
         "inviter_user_id": row.inviter_user_id, "invitee_user_id": row.invitee_user_id,
         "inviter_account_id": row.inviter_account_id, "invitee_account_id": row.invitee_account_id,
+        "inviter_username": db.get_one(BrowserAccount, row.inviter_account_id).username if row.inviter_account_id else None,
+        "invitee_username": db.get_one(BrowserAccount, row.invitee_account_id).username if row.invitee_account_id else None,
         "policy": "equal-member" if equal_member else None,
         "inviter_signing_public_key_b64": (
             encode_binary(db.get_one(User, row.inviter_user_id).signing_public_key) if equal_member else None
@@ -81,6 +83,40 @@ def require_inviter(db: Session, group: ChatGroup, caller: str) -> None:
         raise Forbidden("Only the founder can manage invitations for this group")
 
 
+def friend_invitable_groups(db: Session, caller: str, accounts: list[UUID], now: datetime) -> dict[UUID, list[str]]:
+    latest = select(GroupEpoch.group_id, func.max(GroupEpoch.epoch).label("epoch")).group_by(GroupEpoch.group_id).subquery()
+    current_members = and_(EpochMember.group_id == latest.c.group_id, EpochMember.epoch == latest.c.epoch)
+    groups = list(db.scalars(select(ChatGroup.group_id).join(latest, latest.c.group_id == ChatGroup.group_id)
+                            .join(EpochMember, current_members)
+                            .where(ChatGroup.policy == "equal-member", EpochMember.user_id == caller)
+                            .order_by(ChatGroup.group_name, ChatGroup.group_id)))
+    if not groups or not accounts:
+        return {}
+    members = db.execute(select(BrowserDevice.account_id, EpochMember.group_id).join(EpochMember, EpochMember.user_id == BrowserDevice.device_id)
+                         .join(latest, current_members).where(BrowserDevice.account_id.in_(accounts),
+                            BrowserDevice.revoked_at.is_(None), EpochMember.group_id.in_(groups))).tuples()
+    blocked: dict[UUID, set[str]] = {account: set() for account in accounts}
+    for account, group in members:
+        blocked[account].add(group)
+
+    issuer = aliased(BrowserDevice)
+    invitee = aliased(BrowserDevice)
+    active = db.execute(
+        select(GroupInvitation.invitee_account_id, GroupInvitation.group_id)
+        .join(latest, latest.c.group_id == GroupInvitation.group_id)
+        .join(EpochMember, current_members & (EpochMember.user_id == GroupInvitation.inviter_user_id))
+        .join(issuer, issuer.device_id == GroupInvitation.inviter_user_id)
+        .outerjoin(invitee, invitee.device_id == GroupInvitation.invitee_user_id)
+        .where(GroupInvitation.invitee_account_id.in_(accounts), GroupInvitation.group_id.in_(groups),
+               GroupInvitation.status.in_(ACTIVE), or_(GroupInvitation.expires_at > now, GroupInvitation.status == "claimed"),
+               issuer.revoked_at.is_(None), invitee.revoked_at.is_(None))
+    ).tuples()
+    for account, group in active:
+        if account is not None:
+            blocked[account].add(group)
+    return {account: [group for group in groups if group not in excluded] for account, excluded in blocked.items()}
+
+
 def notify_parties(db: Session, row: GroupInvitation) -> None:
     topics = [device_topic(row.inviter_user_id)]
     if row.invitee_user_id is not None:
@@ -91,7 +127,7 @@ def notify_parties(db: Session, row: GroupInvitation) -> None:
 
 
 def create(
-    db: Session, group_id: str, caller: str, data: InvitationCreateRequest,
+    db: Session, group_id: str, caller: str, data: InvitationCreateRequest, *, friend_only: bool = False,
 ) -> tuple[InvitationResponse, bool]:
     with db.begin():
         caller_account = account_for(db, caller)
@@ -105,6 +141,13 @@ def create(
                 raise Forbidden("Account invitations require an enrolled browser in an equal-member group")
             if db.get(BrowserAccount, invitee_account) is None:
                 raise Unavailable("Group or invitee unavailable")
+            if friend_only:
+                if caller_account == invitee_account or db.get(Friendship, tuple(sorted((caller_account, invitee_account)))) is None:
+                    raise Forbidden("Only accepted friends can be invited from Friends")
+                if db.scalar(select(EpochMember.user_id).join(BrowserDevice, BrowserDevice.device_id == EpochMember.user_id)
+                             .where(EpochMember.group_id == group_id, EpochMember.epoch == current_epoch(db, group_id),
+                                    BrowserDevice.account_id == invitee_account, BrowserDevice.revoked_at.is_(None)).limit(1)):
+                    raise Conflict("A device on this account already belongs to the group")
             target = GroupInvitation.invitee_account_id == invitee_account
         else:
             if invitee is None or db.get(User, invitee) is None or device_is_revoked(db, invitee):
@@ -284,6 +327,7 @@ def claim(db: Session, invitation_id: UUID, caller: str) -> InvitationClaimRespo
             if row.status == "accepted":
                 row.status = "claimed"
                 row.claimed_at = now
+                notify_parties(db, row)
             elif row.status not in ("claimed", "completed"):
                 raise Conflict("Invitation has no approved package")
             return InvitationClaimResponse(

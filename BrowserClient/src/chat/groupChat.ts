@@ -70,13 +70,16 @@ interface Group {
   outbox: { id: string; packet: Packet } | null;
   publication: Publication | null;
 }
-interface Invitation {
+export interface Invitation {
   invitation_id: string;
   group_id: string;
   group_name: string;
   inviter_user_id: string;
+  inviter_account_id?: string;
+  inviter_username?: string;
   invitee_user_id?: string | null;
   invitee_account_id?: string | null;
+  invitee_username?: string;
   inviter_signing_public_key_b64?: string;
   policy?: GroupPolicy;
   status: "pending" | "accepted" | "claimed" | "completed" | "expired" | "declined";
@@ -221,6 +224,14 @@ export class GroupChat {
   invite(groupId: string, target: string, policy: GroupPolicy | undefined): Promise<void> {
     return request(groupPath(groupId) + "/invitations", "POST",
       policy === "equal-member" ? { invitee_account_id: target } : { invitee_user_id: target });
+  }
+
+  inviteFriend(groupId: string, accountId: string): Promise<void> {
+    return request(groupPath(groupId) + "/invitations/friends/" + encodeURIComponent(accountId), "POST");
+  }
+
+  decline(invitation: Invitation): Promise<void> {
+    return request(invites + "/" + invitation.invitation_id + "/decision", "PUT", { decision: "decline" });
   }
 
   async accept(invitation: Invitation): Promise<void> {

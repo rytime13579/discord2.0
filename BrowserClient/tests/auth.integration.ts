@@ -58,12 +58,28 @@ test("profiles share an account and keep separate identities across reload, rene
     expect(original).toMatchObject({ httpOnly: true, secure: true, sameSite: "Strict", path: "/" });
     expect(original!.expires).toBeGreaterThan(Date.now() / 1000);
     expect(await first.evaluate(() => document.cookie)).not.toContain(cookieName);
-    await first.reload();
-    await expect(first.locator("p code")).toHaveText(one);
 
-    const renewedResponse = first.waitForResponse((response) => response.url().endsWith("/api/browser/session/renew"));
-    await first.getByRole("button", { name: "Renew session" }).click();
-    expect((await renewedResponse).status()).toBe(200);
+    const readingPeople = hold();
+    const stalePeople = hold();
+    await first.route("**/api/browser/friend-requests", async (route) => {
+      readingPeople.release();
+      await stalePeople.untilReleased;
+      await route.fulfill({ status: 401, json: { detail: "Invalid browser session" } });
+    }, { times: 1 });
+    try {
+      await first.reload();
+      await expect(first.locator("p code")).toHaveText(one);
+      await readingPeople.untilReleased;
+      const renewedResponse = first.waitForResponse((response) => response.url().endsWith("/api/browser/session/renew"));
+      await first.getByRole("button", { name: "Renew session" }).click();
+      expect((await renewedResponse).status()).toBe(200);
+      const staleResponse = first.waitForResponse((response) => response.url().endsWith("/api/browser/friend-requests")
+        && response.status() === 401);
+      stalePeople.release();
+      await staleResponse;
+    } finally {
+      stalePeople.release();
+    }
     expect((await firstContext.cookies()).find((cookie) => cookie.name === cookieName)?.value).not.toBe(original!.value);
     await expect(first.locator("p code")).toHaveText(one);
     await expect(first.getByRole("button", { name: "Sign out" })).toBeEnabled();
@@ -85,8 +101,9 @@ test("profiles share an account and keep separate identities across reload, rene
   }
 });
 
-test("friend requests and mutual friends are shared across browser profiles", async ({ browser, baseURL }) => {
+test("friends share requests, invitations, and live presence across browser profiles", async ({ browser, baseURL }) => {
   if (!baseURL) throw new Error("Missing browser authentication test URL.");
+  test.setTimeout(60_000);
   const senderContext = await browser.newContext({ baseURL });
   const recipientContext = await browser.newContext({ baseURL });
   const otherContext = await browser.newContext({ baseURL });
@@ -119,9 +136,7 @@ test("friend requests and mutual friends are shared across browser profiles", as
     await expect(results).toContainText("Request pending");
     await expect(sender.getByRole("list", { name: "Sent friend requests" })).toContainText("@people-recipient");
 
-    await recipient.getByRole("button", { name: "Refresh people" }).click();
     await expect(recipient.getByRole("list", { name: "Incoming friend requests" })).toContainText("@people-sender");
-    await other.getByRole("button", { name: "Refresh people" }).click();
     const otherResults = await search(other, "PEOPLE-SENDER");
     await otherResults.getByRole("link", { name: "Respond in Inbox" }).click();
     const incoming = other.getByRole("list", { name: "Incoming friend requests" });
@@ -130,13 +145,56 @@ test("friend requests and mutual friends are shared across browser profiles", as
     await expect(otherResults).toContainText("Already friends");
     await expect(other.getByRole("list", { name: "Friends", exact: true })).toContainText("@people-sender");
 
-    await recipient.getByRole("button", { name: "Refresh people" }).click();
     await expect(recipient.getByRole("list", { name: "Incoming friend requests" })).toHaveCount(0);
     await expect(recipient.getByRole("list", { name: "Friends", exact: true })).toContainText("@people-sender");
-    await sender.getByRole("button", { name: "Refresh people" }).click();
-    await expect(sender.getByRole("list", { name: "Sent friend requests" })).toHaveCount(0);
+    await expect(sender.getByRole("list", { name: "Sent friend requests" })).toContainText("Request accepted");
     await expect(sender.getByRole("list", { name: "Friends", exact: true })).toContainText("@people-recipient");
     await expect(results).toContainText("Already friends");
+
+    await sender.getByLabel("Group name").fill("Friends group");
+    await sender.getByRole("button", { name: "Create group" }).click();
+    const friend = sender.getByRole("list", { name: "Friends", exact: true }).getByRole("listitem");
+    await friend.getByRole("button", { name: "Invite to group" }).click();
+    const picker = sender.getByRole("dialog", { name: "Invite to group" });
+    await picker.getByLabel("Group to invite to").selectOption({ label: "Friends group" });
+    await picker.getByRole("button", { name: "Send invitation" }).click();
+    await expect(picker).toHaveCount(0);
+    const sent = sender.getByRole("list", { name: "Sent group invitations" });
+    await expect(sent).toContainText("Invitation pending");
+    await expect(recipient.getByRole("list", { name: "Incoming group invitations" })).toContainText("@people-sender");
+    await expect(recipient.getByRole("button", { name: "Accept invitation" })).toBeVisible();
+    const acceptance = other.waitForRequest((request) => request.method() === "PUT" && request.url().endsWith("/decision"));
+    await other.getByRole("button", { name: "Accept invitation" }).click();
+    await expect(sent).toContainText("Accepted, awaiting enrollment");
+    await expect(recipient.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
+    const accepted = await acceptance;
+    expect((await recipient.request.put(accepted.url(), {
+      headers: { Origin: baseURL, "X-Chat-CSRF": "1" }, data: accepted.postDataJSON(),
+    })).status()).toBe(409);
+
+    await sender.getByRole("button", { name: "Enroll device" }).click();
+    await expect(sent).toContainText("Enrollment complete");
+    await expect(other.getByText("Epoch 1", { exact: true })).toBeVisible();
+    await expect(recipient.getByRole("heading", { name: "Friends group" })).toHaveCount(0);
+    expect(await (await recipient.request.get("/api/membership-inbox")).json()).toEqual([]);
+    await send(sender, "Only the accepting device joined");
+    await expect(other.getByText("Only the accepting device joined", { exact: true })).toBeVisible();
+
+    const filters = sender.getByRole("group", { name: "Filter friends" });
+    await expect(friend.getByText("Online", { exact: true })).toBeVisible();
+    await filters.getByRole("button", { name: "Online", exact: true }).click();
+    await recipient.close();
+    await expect(friend).toContainText("@people-recipient");
+    await other.close();
+    await expect(friend).toHaveCount(0);
+    await filters.getByRole("button", { name: "Offline", exact: true }).click();
+    await expect(friend.getByText("Offline", { exact: true })).toBeVisible();
+    const returning = await otherContext.newPage();
+    await returning.goto("/");
+    await expect(returning.getByRole("heading", { name: "people-recipient" })).toBeVisible();
+    await expect(friend).toHaveCount(0);
+    await filters.getByRole("button", { name: "All friends" }).click();
+    await expect(friend.getByText("Online", { exact: true })).toBeVisible();
   } finally {
     await senderContext.close();
     await recipientContext.close();
@@ -299,12 +357,12 @@ async function sendBeforeRotation(page: Page) {
   }
 }
 
-async function expectEighthMessage(page: Page, group: string) {
+async function expectEighthMessage(page: Page, group: string, epoch = 2) {
   await send(page, "message eight");
   await expect(page.getByText("message eight", { exact: true })).toBeVisible();
   const receipt = await page.request.get(group + "/messages/8");
   expect(receipt.ok()).toBe(true);
-  expect(await receipt.json()).toMatchObject({ epoch: 2, transcript_index: 8 });
+  expect(await receipt.json()).toMatchObject({ epoch, transcript_index: 8 });
 }
 
 test("a ready member waits for the longest-connected browser, then rotates when it falls behind", async ({ browser, baseURL }) => {
@@ -452,14 +510,16 @@ test("the first device back after everyone signs out drains seven messages and s
   }
 });
 
-test("a continuing member enrolls a device, removes the creator and rotates the epoch", async ({ browser, baseURL }) => {
+test("a continuing member enrolls a device, rotates while the creator is offline, and removes the creator", async ({ browser, baseURL }) => {
   if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(75_000);
   const contexts = await Promise.all([1, 2, 3, 4].map(() => browser.newContext({ baseURL })));
   try {
-    await Promise.all(contexts.map((context) => context.routeWebSocket("**/api/browser/live", () => {})));
     const [creator, member, newcomer, sibling] = await Promise.all(contexts.map((context) => context.newPage())) as [Page, Page, Page, Page];
     const creatorId = await authenticate(creator, "equal-creator", true);
+    const memberConnected = firstLiveSync(member);
     const memberId = await authenticate(member, "equal-creator");
+    await memberConnected;
     const newcomerId = await authenticate(newcomer, "equal-newcomer", true);
     expect(await authenticate(sibling, "equal-newcomer")).not.toBe(newcomerId);
     await joinPair(creator, member, "Equal member room");
@@ -478,30 +538,32 @@ test("a continuing member enrolls a device, removes the creator and rotates the 
     await expect(newcomer.getByText("Epoch 2", { exact: true })).toBeVisible();
     expect(await (await sibling.request.get("/api/membership-inbox")).json()).toEqual([]);
 
+    const groupId = await member.getByLabel("Group", { exact: true }).inputValue();
+    const group = "/api/groups/" + groupId;
+    await creator.close();
+    await sendBeforeRotation(member);
+    await send(member, "message seven");
+    await expect(member.getByText("Epoch 3", { exact: true })).toBeVisible();
+    await expectEighthMessage(member, group, 3);
+    await expect(newcomer.getByText("message eight", { exact: true })).toBeVisible();
+
+    const returning = await contexts[0]!.newPage();
+    await returning.goto("/");
+    await expect(returning.getByText("message eight", { exact: true })).toBeVisible();
+
     const creatorRow = member.getByRole("list", { name: "Group devices" })
       .getByRole("listitem").filter({ hasText: creatorId });
     await creatorRow.getByRole("button", { name: "Remove device" }).click();
-    await expect(member.getByText("Epoch 3", { exact: true })).toBeVisible();
-    await sync(creator);
-    await expect(creator.getByText("Membership ended")).toBeVisible();
-    await sync(newcomer);
-    await expect(newcomer.getByText("Epoch 3", { exact: true })).toBeVisible();
-
-    for (let index = 1; index <= 7; index++) {
-      const text = "Before member rotation " + index;
-      await send(member, text);
-      await expect(member.getByText(text, { exact: true })).toBeVisible();
-    }
     await expect(member.getByText("Epoch 4", { exact: true })).toBeVisible();
-    await send(member, "After member rotation");
-    await sync(newcomer);
-    await expect(newcomer.getByText("After member rotation", { exact: true })).toBeVisible();
-    const groupId = await member.getByLabel("Group", { exact: true }).inputValue();
+    await expect(returning.getByText("Membership ended")).toBeVisible();
+    await send(member, "After non-creator removal");
+    await expect(newcomer.getByText("After non-creator removal", { exact: true })).toBeVisible();
+    await expect(returning.getByText("After non-creator removal", { exact: true })).toHaveCount(0);
     const record = await storedRecord(newcomer, "group-chat-messages", "chat", newcomerId) as {
       groups: { id: string; roster: (string | null)[] }[];
     };
     expect(record.groups.find(({ id }) => id === groupId)?.roster).toEqual([null, memberId, newcomerId]);
-    expect((await creator.request.get("/api/groups/" + groupId + "/epochs/4/messages")).status()).toBe(403);
+    expect((await returning.request.get(group + "/epochs/4/messages")).status()).toBe(403);
   } finally {
     await Promise.all(contexts.map((context) => context.close()));
   }

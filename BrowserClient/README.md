@@ -18,11 +18,11 @@ After the seventh accepted message, the epoch closes to new sends. Each browser 
 
 ## People
 
-Search for a username in **Discover users** and choose **Send request**. The recipient can accept or decline in **Inbox** from any browser signed in to that account. Use **Refresh people** to load requests or decisions made in another browser. An accepted request appears in both accounts' **Friends** lists.
+Search for a username in **Discover users** and choose **Send request**. The recipient can accept or decline in **Inbox** from any browser signed in to that account. An accepted request appears in both accounts' **Friends** lists. Friends appear online while at least one enrolled browser has a live connection. Use **All friends**, **Online**, and **Offline** to filter the list.
 
 **Devices** shows the browser and operating system when available, with **Current device** beside the browser you're using. Add or edit a label to distinguish similar browsers. Clear the input and save to remove a label. Existing device IDs remain available for group invitations and device management.
 
-`Account.tsx` mounts `People.tsx` and the existing `GroupChatPanel.tsx`. The People view uses `chat/people.ts` for account discovery and friendships and `Devices.tsx` for device management. The friend request Inbox is the integration point for the account invitation UI. Account IDs are available on friend and discovery rows, while `chat/browserAuth.ts` continues to supply the enrolled device ID to chat. See the [People API contract](../Server/README.md#people-api).
+Use **Invite to group** on a friend to choose an eligible equal-member group. The **Inbox** shows incoming friend requests and group invitations, plus the status of sent items. After a friend accepts an invitation, the inviting device selects **Enroll device** from the sent invitation. Enrollment delivers the Welcome to the browser that accepted. The People view refreshes on authenticated live updates and reconnect. Legacy groups still accept device IDs through the group form. See the [People API contract](../Server/README.md#people-api).
 
 ## Group delivery
 

@@ -4,7 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Response
 
 from ..schemas.people import (
-    AccountView, DiscoveryResult, FriendRequestCreate, FriendRequestDecision, FriendRequestInbox,
+    DiscoveryResult, FriendRequestCreate, FriendRequestDecision, FriendRequestInbox, FriendView,
 )
 from ..services import browser_auth, people
 from .browser_auth import BrowserRoute, Cookie
@@ -21,10 +21,10 @@ def discover(q: Annotated[str, Query(max_length=128)], db: Database, token: Cook
 
 
 @router.get("/friends", responses={401: {}})
-def friends(db: Database, token: Cookie) -> list[AccountView]:
+def friends(db: Database, token: Cookie) -> list[FriendView]:
     with db.begin():
         session = browser_auth.require_session(db, token)
-        return people.friends(db, session.account_id)
+        return people.friends(db, session.account_id, session.device_id)
 
 
 @router.get("/friend-requests", responses={401: {}})

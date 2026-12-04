@@ -7,9 +7,12 @@ from sqlalchemy.orm import InstrumentedAttribute, Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from ..models import BrowserAccount, FriendRequest, Friendship
+from ..models.friendship import friend_account_id
 from ..schemas.browser_identity import normalize_username
-from ..schemas.people import AccountView, DiscoveryResult, FriendRequestInbox, PendingFriendRequest, Relationship
+from ..schemas.people import AccountView, DiscoveryResult, FriendRequestInbox, FriendView, PendingFriendRequest, Relationship
+from . import browser_presence, invitation
 from .browser_auth import now
+from .live_updates import account_topic, notify
 
 
 def _pending_pair(account_id: UUID, other: UUID | InstrumentedAttribute[UUID]) -> ColumnElement[bool]:
@@ -19,13 +22,6 @@ def _pending_pair(account_id: UUID, other: UUID | InstrumentedAttribute[UUID]) -
             and_(FriendRequest.sender_id == account_id, FriendRequest.recipient_id == other),
             and_(FriendRequest.recipient_id == account_id, FriendRequest.sender_id == other),
         ),
-    )
-
-
-def _friend_for(account_id: UUID) -> ColumnElement[UUID]:
-    return case(
-        (Friendship.account_low == account_id, Friendship.account_high),
-        (Friendship.account_high == account_id, Friendship.account_low),
     )
 
 
@@ -45,7 +41,7 @@ def discover(db: Session, account_id: UUID, query: str) -> list[DiscoveryResult]
             FriendRequest.recipient_id == account_id,
         )
         .outerjoin(FriendRequest, _pending_pair(account_id, BrowserAccount.account_id))
-        .outerjoin(Friendship, _friend_for(account_id) == BrowserAccount.account_id)
+        .outerjoin(Friendship, friend_account_id(account_id) == BrowserAccount.account_id)
         .where(BrowserAccount.account_id != account_id, BrowserAccount.username.contains(username, autoescape=True))
         .order_by((BrowserAccount.username != username), BrowserAccount.username).limit(25)
     ).tuples()
@@ -55,12 +51,17 @@ def discover(db: Session, account_id: UUID, query: str) -> list[DiscoveryResult]
     ]
 
 
-def friends(db: Session, account_id: UUID) -> list[AccountView]:
-    accounts = db.scalars(
-        select(BrowserAccount).join(Friendship, _friend_for(account_id) == BrowserAccount.account_id)
+def friends(db: Session, account_id: UUID, device_id: str | None) -> list[FriendView]:
+    accounts = list(db.scalars(
+        select(BrowserAccount).join(Friendship, friend_account_id(account_id) == BrowserAccount.account_id)
         .order_by(BrowserAccount.username)
-    )
-    return [AccountView(account_id=account.account_id, username=account.username) for account in accounts]
+    ))
+    ids = [account.account_id for account in accounts]
+    at = now()
+    online: set[UUID] = browser_presence.online_accounts(db, ids, at) if ids else set()
+    eligible = invitation.friend_invitable_groups(db, device_id, ids, at) if device_id and ids else {}
+    return [FriendView(account_id=account.account_id, username=account.username, online=account.account_id in online,
+                       invitable_group_ids=eligible.get(account.account_id, [])) for account in accounts]
 
 
 def inbox(db: Session, account_id: UUID) -> FriendRequestInbox:
@@ -70,16 +71,16 @@ def inbox(db: Session, account_id: UUID) -> FriendRequestInbox:
     )
     rows = db.execute(
         select(FriendRequest, BrowserAccount).join(BrowserAccount, BrowserAccount.account_id == other)
-        .where(FriendRequest.status == "pending",
-               or_(FriendRequest.sender_id == account_id, FriendRequest.recipient_id == account_id))
+        .where(or_(FriendRequest.sender_id == account_id,
+                   and_(FriendRequest.recipient_id == account_id, FriendRequest.status == "pending")))
         .order_by(FriendRequest.created_at.desc(), FriendRequest.request_id)
     ).tuples()
     result = FriendRequestInbox(incoming=[], sent=[])
     for request, account in rows:
-        item = PendingFriendRequest(
-            request_id=request.request_id, created_at=request.created_at,
-            account=AccountView(account_id=account.account_id, username=account.username),
-        )
+        item = PendingFriendRequest.model_validate({
+            "request_id": request.request_id, "created_at": request.created_at, "status": request.status,
+            "account": AccountView(account_id=account.account_id, username=account.username),
+        })
         (result.sent if request.sender_id == account_id else result.incoming).append(item)
     return result
 
@@ -106,6 +107,7 @@ def send(db: Session, sender: UUID, recipient: UUID) -> DiscoveryResult:
     if pending is not None:
         return _discovery(account, "sent" if pending.sender_id == sender else "incoming")
     db.add(FriendRequest(request_id=uuid4(), sender_id=sender, recipient_id=recipient, status="pending", created_at=now()))
+    notify(db, (account_topic(sender), account_topic(recipient)))
     return _discovery(account, "sent")
 
 
@@ -127,3 +129,4 @@ def decide(db: Session, recipient: UUID, request_id: UUID, *, accept: bool) -> N
     request.status = decision
     if accept:
         db.add(Friendship(account_low=min(sender, recipient), account_high=max(sender, recipient)))
+    notify(db, (account_topic(sender), account_topic(recipient)))

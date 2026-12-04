@@ -10,8 +10,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from ..core.config import get_settings
 from ..core.dependencies import browser_cookie
 from ..models import BrowserAccount, BrowserDevice
-from ..schemas.browser_identity import BrowserDeviceView, BrowserSessionView, Credentials, DeviceLabelUpdate, DeviceProof
-from ..schemas.browser_identity import BrowserAccountView, BrowserDeviceView, BrowserSessionView, Credentials, DeviceProof
+from ..schemas.browser_identity import (
+    BrowserAccountView, BrowserDeviceView, BrowserSessionView, Credentials, DeviceLabelUpdate, DeviceProof,
+)
 from ..services import browser_auth
 from ..services.device_names import device_view
 from ..services.live_updates import notify_devices

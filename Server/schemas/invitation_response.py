@@ -16,6 +16,8 @@ class InvitationResponse(BaseModel):
     invitee_user_id: str | None = None
     inviter_account_id: UUID | None = None
     invitee_account_id: UUID | None = None
+    inviter_username: str | None = None
+    invitee_username: str | None = None
     policy: Literal["equal-member"] | None = None
     inviter_signing_public_key_b64: str | None = None
     status: InvitationStatus

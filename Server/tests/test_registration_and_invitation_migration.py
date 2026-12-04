@@ -32,7 +32,8 @@ POLICY = "0008_equal_member_policy"
 INVITATIONS = "0009_account_invitations"
 PRESENCE = "0010_browser_presence"
 ROTATION = "0011_epoch_rotation_turns"
-HEAD = "0012_people_and_devices"
+PEOPLE = "0008_people_and_devices"
+HEAD = "0012_merge_people_and_rotation"
 NEW_TABLES = {
     "registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
     "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries",
@@ -90,9 +91,11 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
-    assert revision is not None and revision.down_revision == ROTATION
+    assert revision is not None and revision.down_revision == (PEOPLE, ROTATION)
+    people = scripts.get_revision(PEOPLE)
+    assert people is not None and people.down_revision == PAIRING
     rotation = scripts.get_revision(ROTATION)
-    assert revision is not None and revision.down_revision == PRESENCE
+    assert rotation is not None and rotation.down_revision == PRESENCE
     presence = scripts.get_revision(PRESENCE)
     assert presence is not None and presence.down_revision == INVITATIONS
     invitations = scripts.get_revision(INVITATIONS)
@@ -111,22 +114,25 @@ def test_revision_and_metadata() -> None:
     assert delivery is not None and delivery.down_revision == SIGNUP
     signup = scripts.get_revision(SIGNUP)
     assert signup is not None and signup.down_revision == INITIAL
-    assert len(Base.metadata.tables) == 19
-    assert NEW_TABLES <= Base.metadata.tables.keys()
+    assert NEW_TABLES | {"users", "key_packages", "package_claims", "chat_groups", "group_epochs", "epoch_members",
+                         "messages"} == Base.metadata.tables.keys()
 
 
 @pytest.mark.parametrize(
     "previous",
     [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY, PAIRING,
-     POLICY, INVITATIONS, PRESENCE, ROTATION],
+     POLICY, INVITATIONS, PRESENCE, ROTATION, PEOPLE, (PEOPLE, ROTATION)],
     ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history", "pairing",
-         "policy", "invitations", "presence", "rotation"],
+         "policy", "invitations", "presence", "rotation", "people", "both-heads"],
 )
-def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
+def test_upgrade_paths(migration_engine: Engine, previous: str | tuple[str, ...] | None) -> None:
     with migration_engine.begin() as conn:
         cfg = config(conn)
         if previous is not None:
-            command.upgrade(cfg, previous)
+            revisions = (previous,) if isinstance(previous, str) else previous
+            for revision in revisions:
+                command.upgrade(cfg, revision)
+            assert set(MigrationContext.configure(conn).get_current_heads()) == set(revisions)
             _ = conn.execute(insert(User).values(
                 user_id="alice", display_name="Alice", websocket_url="ws://example.test",
                 signing_public_key=b"k" * 32,
@@ -137,7 +143,14 @@ def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
 
         command.upgrade(cfg, "head")
         assert MigrationContext.configure(conn).get_current_revision() == HEAD
-        assert set(inspect(conn).get_table_names()) == set(Base.metadata.tables) | {"alembic_version"}
+        schema = inspect(conn)
+        assert set(schema.get_table_names()) == set(Base.metadata.tables) | {"alembic_version"}
+        for name, table in Base.metadata.tables.items():
+            assert {column["name"]: (str(column["type"].compile(dialect=conn.dialect)), column["nullable"])
+                    for column in schema.get_columns(name)} == {
+                column.name: (str(column.type.compile(dialect=conn.dialect)), column.nullable)
+                for column in table.columns
+            }
         if previous is not None:
             assert conn.scalar(select(User.display_name)) == "Alice"
             assert conn.scalar(select(ChatGroup.group_name)) == "Original"
@@ -147,10 +160,15 @@ def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
             assert conn.scalar(select(ChatGroup.group_name)) == "Original"
 
 
-def test_people_upgrade_preserves_existing_device_identity(migration_engine: Engine) -> None:
+@pytest.mark.parametrize("previous", [(PAIRING,), (ROTATION,), (PEOPLE,), (PEOPLE, ROTATION)],
+                         ids=["pairing", "rotation", "people", "both-heads"])
+def test_people_upgrade_preserves_existing_records(migration_engine: Engine, previous: tuple[str, ...]) -> None:
     account_id = uuid4()
     with migration_engine.begin() as conn:
-        command.upgrade(config(conn), PAIRING)
+        cfg = config(conn)
+        for revision in previous:
+            command.upgrade(cfg, revision)
+        assert set(MigrationContext.configure(conn).get_current_heads()) == set(previous)
         _ = conn.execute(insert(User).values(
             user_id="browser-legacy", display_name="legacy", signing_public_key=b"k" * 32, websocket_url="",
         ))
@@ -160,11 +178,29 @@ def test_people_upgrade_preserves_existing_device_identity(migration_engine: Eng
         _ = conn.execute(insert(BrowserDevice).values(
             device_id="browser-legacy", account_id=account_id, signing_public_key=b"k" * 32,
         ))
-        command.upgrade(config(conn), HEAD)
+        _ = conn.execute(insert(ChatGroup).values(
+            group_id="existing-group", group_name="Existing group", founder_user_id="browser-legacy",
+        ))
+        if PEOPLE in previous:
+            _ = conn.execute(update(BrowserDevice).values(label="Existing label"))
+        if ROTATION in previous:
+            _ = conn.execute(insert(ChatGroup).values(
+                group_id="equal-group", group_name="Equal group", founder_user_id="browser-legacy",
+                policy="equal-member",
+            ))
+        command.upgrade(cfg, HEAD)
     with Session(migration_engine) as db:
+        account = db.get_one(BrowserAccount, account_id)
+        assert (account.username, account.password_salt, account.password_hash) == ("legacy", b"s" * 16, b"h" * 64)
         device = db.get_one(BrowserDevice, "browser-legacy")
         assert (device.account_id, device.signing_public_key, device.revoked_at) == (account_id, b"k" * 32, None)
-        assert (device.browser_name, device.os_name, device.label) == (None, None, None)
+        expected_label = "Existing label" if PEOPLE in previous else None
+        assert (device.browser_name, device.os_name, device.label) == (None, None, expected_label)
+        group = db.get_one(ChatGroup, "existing-group")
+        assert (group.group_name, group.founder_user_id, group.policy) == ("Existing group", device.device_id, "legacy")
+        if ROTATION in previous:
+            group = db.get_one(ChatGroup, "equal-group")
+            assert (group.group_name, group.founder_user_id, group.policy) == ("Equal group", device.device_id, "equal-member")
 
 
 def test_invitation_constraints(migrated: Engine) -> None:

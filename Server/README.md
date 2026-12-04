@@ -10,7 +10,7 @@ Swagger UI lives at `https://localhost:8443/docs` on the default stack. `PUT /ap
 
 Set `SERVER_BROWSER_ORIGIN` to the browser app's exact origin to enable browser sessions. The browser and API should share an HTTPS origin outside loopback. Under `/api/browser`, password signup and sign-in issue an opaque, HttpOnly, Secure, SameSite=Strict cookie. The server verifies the configured Origin and a custom request header for browser writes, including cookie-authenticated group and membership calls. Session renewal rotates the cookie and retains its device binding. Sign-out invalidates the session, and device revocation blocks sessions bound to that device.
 
-A password account can own multiple browser devices. Enrollment requires an Ed25519 signature over a session-specific challenge. Each device gets a separate protocol user ID, signing key, key package, and group leaf when admitted. The Alembic migration adds accounts, devices, and sessions while preserving existing desktop users, bearer credentials, roster IDs, and delivery acknowledgements. Revocation blocks API access right away. A group's founder still needs to remove the revoked leaf to replace the group's epoch secrets.
+A password account can own multiple browser devices. Enrollment requires an Ed25519 signature over a session-specific challenge. Each device gets a separate protocol user ID, signing key, key package, and group leaf when admitted. The Alembic migration adds accounts, devices, and sessions while preserving existing desktop users, bearer credentials, roster IDs, and delivery acknowledgements. Revocation blocks API access right away. In a legacy group, the founder removes the revoked leaf to replace the group's epoch secrets. In an equal-member group, any remaining active device can publish the removal.
 
 ## People API
 
@@ -19,16 +19,17 @@ The People routes use the browser session cookie. Writes require the configured 
 | Endpoint | Contract |
 | --- | --- |
 | `GET /api/browser/discover?q=...` | Returns up to 25 matching accounts as `{account_id, username, relationship}`, excluding the caller. Search trims and lowercases like sign-in, accepts a leading `@`, and matches username fragments literally. Relationships are `none`, `sent`, `incoming`, and `friend`. |
-| `GET /api/browser/friends` | Returns mutual friends as `{account_id, username}`. |
-| `GET /api/browser/friend-requests` | Returns `incoming` and `sent` arrays of pending requests. Each row has `request_id`, `created_at`, and the other party's `account`. |
+| `GET /api/browser/friends` | Returns accepted friends as `{account_id, username, online, invitable_group_ids}`. Online means at least one unrevoked device has an authenticated, unexpired WebSocket lease. Eligible groups use equal-member policy and require the acting device to be a current member. |
+| `GET /api/browser/friend-requests` | Returns pending `incoming` requests and `sent` requests with their status. Each row has `request_id`, `created_at`, `status`, and the other party's `account`. |
 | `POST /api/browser/friend-requests` | Takes `{recipient_id}` and returns the recipient in discovery format. Repeated sends report `sent`, crossed sends report `incoming`, and sends to a friend report `friend`. A crossed send leaves the original request for the recipient to decide. |
 | `PUT /api/browser/friend-requests/{request_id}/decision` | Takes `{decision: "accept"}` or `{decision: "decline"}`. The recipient can decide from any signed-in device. The same decision returns `204` on retry. A conflicting decision returns `409`. A non-recipient or unknown request returns `404`. A decline allows a new request. |
+| `POST /api/groups/{group_id}/invitations/friends/{account_id}` | Creates an account-addressed invitation from an enrolled browser for an accepted friend. The browser must be an active member of the equal-member group. A friend with an active device already in the group is ineligible. |
 | `GET /api/browser/devices` | Adds nullable `browser_name`, `os_name`, and `label` to each device. Verified enrollment records recognizable browser and OS names from its user agent. |
 | `PATCH /api/browser/devices/{device_id}` | Takes `{label}` and returns the updated device. An enrolled session may name its account's active devices. Labels are trimmed and limited to 64 characters. An empty string or `null` clears the label. |
 
-When combining with `equal-member-policy`, pass the discovery or friends `account_id` as `invitee_account_id` to the group invitation API. Use the accepting browser's device ID for membership and key-package operations. The branches add separate Alembic heads, `0008_people_and_devices` and `0009_account_invitations`. Join those heads with a merge revision and verify upgrades from both before deploying the combined branch.
+For equal-member groups, pass the discovery or friends `account_id` as `invitee_account_id` to the group invitation API. Acceptance binds the invitation and its key package to the accepting browser's enrolled device. The Alembic head `0012_merge_people_and_rotation` joins `0008_people_and_devices` and `0011_epoch_rotation_turns`. An upgrade to `head` applies any missing revisions from either branch.
 
-## Invite a member
+## Invite a member to a legacy group
 
 1. The founder sends `POST /api/groups/{group_id}/invitations` with
    `{"invitee_user_id": "bob"}`. Equivalent retries return the active invitation.

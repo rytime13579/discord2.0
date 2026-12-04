@@ -119,8 +119,29 @@ li {
   font-size: 0.875rem;
 }
 
-.device-details .people-state {
+.device-details .people-state, .friend-presence {
   margin-inline-start: 0.5rem;
+}
+
+.friend-presence[data-online="true"] {
+  background: #e1f4e7;
+  color: #18552d;
+}
+
+.people button[aria-pressed="true"] {
+  background: #223f51;
+  color: white;
+}
+
+.people dialog {
+  color: inherit;
+  border: 1px solid #d6e0e4;
+  border-radius: 0.75rem;
+  padding: 1.5rem;
+}
+
+.people dialog::backdrop {
+  background: rgb(24 36 45 / 45%);
 }
 
 .device-details code {

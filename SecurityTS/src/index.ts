@@ -1,3 +1,5 @@
+export { ClientSecurity } from "./client.ts";
+export type { DecryptedMessage, EncryptedMessage, GeneratedKeyPackage, StagedCommit } from "./client.ts";
 export { ServerSecurity } from "./server.ts";
 export { EPOCH_MESSAGE_LIMIT, SenderRatchet } from "./models/groupModels/groupState.ts";
 export type { EpochSecrets } from "./models/groupModels/groupState.ts";

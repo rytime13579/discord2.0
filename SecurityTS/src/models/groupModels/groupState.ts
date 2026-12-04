@@ -2,6 +2,7 @@ import type { Bytes } from "../../internal/bytes.ts";
 import type { RatchetTree } from "./ratchetTree.ts";
 
 export const EPOCH_MESSAGE_LIMIT = 7;
+const hasRatchets = Symbol("hasRatchets");
 
 export interface EpochSecrets {
   readonly initSecret: Bytes;
@@ -16,10 +17,10 @@ export class SenderRatchet {
   nextGeneration: number;
 
   constructor(chainSecret: Bytes, nextGeneration = 0) {
-    this.#chainSecret = chainSecret;
+    this.#chainSecret = new Uint8Array(chainSecret);
     this.nextGeneration = nextGeneration;
   }
-  get chainSecret(): Bytes { return this.#chainSecret; }
+  get chainSecret(): Bytes { return this.#chainSecret.slice(); }
 }
 
 export interface GroupStateFields {
@@ -60,12 +61,6 @@ export class GroupState {
     return new Map(Array.from(this.#privateTreeKeys, ([node, key]) => [node, new Uint8Array(key)]));
   }
 
-  /** @internal */
-  requireInitSecret(): Bytes {
-    if (this.#epochSecrets === null) throw new Error("Current epoch secrets are missing.");
-    return this.#epochSecrets.initSecret;
-  }
-
   get epochMessageCount(): number {
     let total = 0;
     for (const ratchet of this.#senderRatchets.values()) total += ratchet.nextGeneration;
@@ -76,8 +71,7 @@ export class GroupState {
   getSenderRatchet(leafIndex: number): SenderRatchet | undefined { return this.#senderRatchets.get(leafIndex); }
   setSenderRatchet(leafIndex: number, ratchet: SenderRatchet): void { this.#senderRatchets.set(leafIndex, ratchet); }
 
-  /** @internal */
-  hasSenderRatchets(): boolean { return this.#senderRatchets.size !== 0; }
+  [hasRatchets](): boolean { return this.#senderRatchets.size !== 0; }
 
   protected copyFieldsForMessage(): GroupStateFields {
     return {
@@ -92,4 +86,14 @@ export class GroupState {
         [leaf, new SenderRatchet(ratchet.chainSecret, ratchet.nextGeneration)])),
     };
   }
+}
+
+export function requireInitSecret(state: GroupState): Bytes {
+  const secrets = state.epochSecrets;
+  if (secrets === null) throw new Error("Current epoch secrets are missing.");
+  return secrets.initSecret;
+}
+
+export function hasSenderRatchets(state: GroupState): boolean {
+  return state[hasRatchets]();
 }

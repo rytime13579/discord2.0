@@ -1,7 +1,7 @@
 # Python to TypeScript parity checklist
 
 Reference implementation: the checked-in `SecurityPY/` package, renamed from `Security/`.
-An unchecked item is planned work. The milestone covers protocol models, codecs and cryptographic services. The client facade and its two facade-only tests are pending.
+The TypeScript package implements the Python public Security API. The FastAPI application still imports `SecurityPY`.
 
 ## Modules and API
 
@@ -9,8 +9,8 @@ Paths on the left are relative to `SecurityPY/`. Paths on the right are relative
 Public methods list their TypeScript names and Python return types. Model fields are Python identifiers.
 Use camelCase in TypeScript APIs and preserve the existing field names and bytes at protocol and persistence boundaries.
 
-- [ ] `__init__.py` → `src/index.ts`
-  - Python package exports. TypeScript exports the ported subset from its entry point: `AddMemberResult`, `ApplicationMessage`, `ClientSecurity`, `DecryptedMessage`, `EPOCH_MESSAGE_LIMIT`, `EncryptedMessage`, `EpochRotationResult`, `EpochSecrets`, `GeneratedKeyPackage`, `ManagedGroupState`, `MissingSenderGeneration`, `PrivateKeyPackage`, `Proposal`, `PublicKeyPackage`, `RatchetTree`, `RemoveMemberResult`, `SenderRatchet`, `ServerSecurity`, `SignedCommit`, `StagedCommit`, `TreeNode`, `TrustedIdentity`, `UpdatePath`, `UpdatePathNode`, `Welcome`, `decode_epoch_zero`, `encode_epoch_zero`.
+- [x] `__init__.py` → `src/index.ts`
+  - Both package roots expose the façades, models and results: `AddMemberResult`, `ApplicationMessage`, `ClientSecurity`, `DecryptedMessage`, `EPOCH_MESSAGE_LIMIT`, `EncryptedMessage`, `EpochRotationResult`, `EpochSecrets`, `GeneratedKeyPackage`, `ManagedGroupState`, `MissingSenderGeneration`, `PrivateKeyPackage`, `Proposal`, `PublicKeyPackage`, `RatchetTree`, `RemoveMemberResult`, `SenderRatchet`, `ServerSecurity`, `SignedCommit`, `StagedCommit`, `TreeNode`, `TrustedIdentity`, `UpdatePath`, `UpdatePathNode`, `Welcome`, `decode_epoch_zero` (`decodeEpochZero`), and `encode_epoch_zero` (`encodeEpochZero`).
 - [x] `_services/group_services/group_service.py` → `src/internal/groupServices/groupService.ts`
   - `_GroupService` → `GroupService` (internal).
     - `__init__` → `constructor`
@@ -42,27 +42,24 @@ Use camelCase in TypeScript APIs and preserve the existing field names and bytes
   - `MissingSenderGeneration` extends `ValueError`.
   - `_MessageService` → `MessageService` (internal).
     - Internal methods: `_advance_ratchet`, `_encrypt`, `_decrypt`, `_decrypt_with_sender`, `_open_envelope`, `_open_sender_data`, `_open_payload`, `_ratchet`, `_sender_data`, `_require_state`, `_member_key`, `_context`, `_application_context`, `_nonce`, `_expand`.
-- [ ] `client.py` → `src/client.ts`
+- [x] `client.py` → `src/client.ts`
   - Internal functions: `_commit_base`.
   - `GeneratedKeyPackage`. Fields: `public_package`, `private_package`.
   - `EncryptedMessage`. Fields: `envelope`, `state`.
   - `DecryptedMessage`. Fields: `sender_leaf_index`, `plaintext`, `state`.
-  - `_StagedCommit` → `StagedCommit` (internal).
-    - `__init__` → `constructor`
-    - Internal methods: `_consume`.
-  - `type StagedCommit = _StagedCommit`.
+  - `_StagedCommit` → module-private transition storage. TypeScript exports the opaque `StagedCommit` type. Only `processCommit` creates a handle, and `mergeCommit` consumes it.
   - `ClientSecurity`.
     - `__init__` → `constructor`
     - `signing_public_key` → `signingPublicKey` → `bytes` (property)
     - `generate_key_packages` → `generateKeyPackages` → `list[GeneratedKeyPackage]`
     - `verify_key_package` → `verifyKeyPackage` → `bool`
     - `create_group` → `createGroup` → `ManagedGroupState`
-    - `add_member` → `addMember` → `AddMemberResult`
-    - `remove_member` → `removeMember` → `RemoveMemberResult`
-    - `rotate_epoch` → `rotateEpoch` → `EpochRotationResult`
-    - `process_commit` → `processCommit` → `StagedCommit`
+    - `add_member` → `addMember` → `AddMemberResult` (async)
+    - `remove_member` → `removeMember` → `RemoveMemberResult` (async)
+    - `rotate_epoch` → `rotateEpoch` → `EpochRotationResult` (async)
+    - `process_commit` → `processCommit` → `StagedCommit` (async)
     - `merge_commit` → `mergeCommit` → `ManagedGroupState`
-    - `join_group` → `joinGroup` → `ManagedGroupState`
+    - `join_group` → `joinGroup` → `ManagedGroupState` (async)
     - `encrypt_message` → `encryptMessage` → `EncryptedMessage`
     - `decrypt_message` → `decryptMessage` → `DecryptedMessage`
     - The constructor takes a user ID, display name, and raw Ed25519 private key. Key-package generation defaults to one package.
@@ -122,19 +119,27 @@ Use camelCase in TypeScript APIs and preserve the existing field names and bytes
 - [x] `server.py` → `src/server.ts`
   - `ServerSecurity`.
     - `verify_key_package` → `verifyKeyPackage` → `bool`
-    - Verification binds the package to the exact user ID and pinned raw Ed25519 public key.
+    - TypeScript takes `(package, expectedUserId, expectedSigningKey)` as positional arguments. Verification binds the package to the exact user ID and pinned raw Ed25519 public key.
+
+### State ownership and async operations
+
+Both clients take a user ID, display name, and raw Ed25519 signing seed. Calls return the updated managed state for the caller to persist. Message calls first copy sender and receiver ratchets, so a failed call leaves the input state intact. The package owns neither account storage nor transport.
+
+Membership calls that use HPKE return promises. The façade snapshots their inputs before awaiting cryptography. `processCommit` binds the verified result to the original group ID, epoch, transcript hash, local leaf index and message count. `mergeCommit` checks the current device and those binding fields, then consumes the handle synchronously. A failed merge leaves the handle available for the original matching state. Synchronous merge provides the single-use check within one JavaScript event loop, corresponding to the lock used by Python.
+
+Public imports go through `discord2-security-ts`. Internal tree, package, and state helpers live outside the package entry point. The production source uses browser-compatible byte arrays and cryptography without Node.js imports.
 
 ## Tests
 
-Of the 35 Python package cases, 33 have TypeScript counterparts, including all 15 parameterized cases. The two pending cases target the client facade.
+All 35 Python package cases have TypeScript counterparts, including all 15 parameterized cases. Node test fixtures create fresh devices where pytest uses fixture injection. Python's `dataclasses.replace` maps to object copies or managed-state reconstruction, and `pytest.raises` maps to `assert.throws` or `assert.rejects` for the same observable failure. The ratchet test observes derivation through a subclass instead of monkeypatching. The invalid JSON tests check that no JavaScript error cause exposes input, corresponding to Python's suppressed exception context.
 
 - `tests/__init__.py` is the Python test package marker. The Node test runner discovers files directly.
 - [x] `tests/protocol_services.py` → `tests/protocolServices.ts` for the `ProtocolGroups`, `ProtocolMessages` test adapters.
 
 ### `tests/test_client_security.py` → `tests/clientSecurity.test.ts`
 
-- [ ] `test_messages_stage_ratchets_without_advancing_supplied_state` → `messages stage ratchets without advancing supplied state`
-- [ ] `test_merge_commit_requires_current_state_and_consumes_transition_once` → `merge commit requires current state and consumes transition once`
+- [x] `test_messages_stage_ratchets_without_advancing_supplied_state` → `messages stage ratchets without advancing supplied state`
+- [x] `test_merge_commit_requires_current_state_and_consumes_transition_once` → `merge commit requires current state and consumes transition once`
 
 ### `tests/test_epoch_rotation.py` → `tests/epochRotation.test.ts`
 
@@ -189,9 +194,12 @@ From `SecurityTS/` with Node.js 22.18 or newer:
 npm ci
 npx tsc --noEmit --pretty false
 npm test
+npm run test:interop
 ```
 
 TypeScript checks the source and test files. `npm test` uses the [Node test runner](https://nodejs.org/api/test.html) with [native TypeScript type stripping](https://nodejs.org/api/typescript.html#type-stripping).
+
+The interop test starts the Python peer using `python` on the path. To use another interpreter, set `SECURITY_INTEROP_PYTHON` to the Python executable in the repository's test environment. The test uses fresh test-owned identities, Python's existing membership artifact codecs, and both public API façades. It checks KeyPackage verification and Add Commit and Welcome processing in both directions, exchanges messages before and after a seven-message rotation and a removal, and confirms the removed member cannot authenticate the new epoch's message.
 
 ## Wire compatibility
 

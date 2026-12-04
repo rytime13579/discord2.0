@@ -3,7 +3,7 @@ import type { Bytes } from "../../bytes.ts";
 import { sha256 } from "../../crypto.ts";
 import { encodePythonJson } from "../../pythonJson.ts";
 import type { ManagedGroupState } from "../../../models/groupModels/managedGroupState.ts";
-import { PublicKeyPackage } from "../../../models/keyModels/keyPackage.ts";
+import { equalKeyPackages, PublicKeyPackage } from "../../../models/keyModels/keyPackage.ts";
 import type { Commit } from "../../../models/keyModels/protocols/commit.ts";
 import { requirePayload } from "../../../models/keyModels/protocols/proposal.ts";
 
@@ -24,7 +24,7 @@ export function encodeBody(context: Bytes, commit: Commit, invitee?: PublicKeyPa
   const payload = requirePayload(proposal);
   let fields: (string | number)[];
   if (payload instanceof PublicKeyPackage) {
-    if (invitee !== undefined && !invitee.equals(payload)) {
+    if (invitee !== undefined && !equalKeyPackages(invitee, payload)) {
       throw new Error("The invitee argument differs from the Add proposal.");
     }
     fields = [bytesToHex(payload.serializeUnsigned()), bytesToHex(payload.signature)];

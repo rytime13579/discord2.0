@@ -1,6 +1,7 @@
-import type { PublicKeyPackage } from "../keyModels/keyPackage.ts";
 import { bytesToHex } from "../../internal/bytes.ts";
 import type { Bytes } from "../../internal/bytes.ts";
+
+const cloneTree = Symbol("cloneTree");
 
 export class TreeNode {
   readonly nodeIndex: number;
@@ -25,11 +26,6 @@ export class TreeNode {
 export class RatchetTree {
   root: TreeNode | null = null;
   #leaves: TreeNode[] = [];
-
-  /** @internal */
-  insertMember(package_: PublicKeyPackage): number {
-    return this.insertLeaf(package_.leafPublicKey);
-  }
 
   insertLeaf(publicKey: Bytes): number {
     const leafIndex = this.#leaves.length;
@@ -59,49 +55,13 @@ export class RatchetTree {
     return leaf;
   }
 
-  /** @internal */
-  blankLeaf(leafIndex: number): void {
-    for (let node: TreeNode | null = this.getLeaf(leafIndex); node !== null; node = node.parent) {
-      node.publicKey = new Uint8Array();
-    }
-  }
-
   iterLeaves(): IterableIterator<TreeNode> {
     return this.#leaves.values();
   }
 
-  /** @internal */
-  printTree(): void {
-    if (this.root === null) {
-      console.log("Ratchet tree is empty.");
-      return;
-    }
-    function print(node: TreeNode, label: string, depth: number): void {
-      let details = "node=" + node.nodeIndex;
-      if (node.isLeaf()) details += ", leaf=" + node.nodeIndex / 2;
-      const key = node.publicKey.length ? bytesToHex(node.publicKey) : "(unset)";
-      console.log("    ".repeat(depth) + label + " [" + details + "] public_key=" + key);
-      if (node.left !== null) print(node.left, "Left", depth + 1);
-      if (node.right !== null) print(node.right, "Right", depth + 1);
-    }
-    print(this.root, "Root", 0);
-  }
-
-  /** @internal */
-  *nodes(): IterableIterator<TreeNode> {
-    const pending = this.root === null ? [] : [this.root];
-    while (pending.length) {
-      const node = pending.pop()!;
-      yield node;
-      if (node.left !== null) pending.push(node.left);
-      if (node.right !== null) pending.push(node.right);
-    }
-  }
-
-  /** @internal */
-  copy(): RatchetTree {
+  [cloneTree](): RatchetTree {
     const tree = new RatchetTree();
-    const copies = new Map(Array.from(this.nodes(), (node) => [node, new TreeNode(node.nodeIndex, node.publicKey.slice())]));
+    const copies = new Map(Array.from(treeNodes(this), (node) => [node, new TreeNode(node.nodeIndex, new Uint8Array(node.publicKey))]));
     for (const [source, copy] of copies) {
       copy.left = source.left === null ? null : copies.get(source.left)!;
       copy.right = source.right === null ? null : copies.get(source.right)!;
@@ -111,4 +71,40 @@ export class RatchetTree {
     tree.#leaves = this.#leaves.map((leaf) => copies.get(leaf)!);
     return tree;
   }
+}
+
+export function blankLeaf(tree: RatchetTree, leafIndex: number): void {
+  for (let node: TreeNode | null = tree.getLeaf(leafIndex); node !== null; node = node.parent) {
+    node.publicKey = new Uint8Array();
+  }
+}
+
+export function printTree(tree: RatchetTree): void {
+  if (tree.root === null) {
+    console.log("Ratchet tree is empty.");
+    return;
+  }
+  function print(node: TreeNode, label: string, depth: number): void {
+    let details = "node=" + node.nodeIndex;
+    if (node.isLeaf()) details += ", leaf=" + node.nodeIndex / 2;
+    const key = node.publicKey.length ? bytesToHex(node.publicKey) : "(unset)";
+    console.log("    ".repeat(depth) + label + " [" + details + "] public_key=" + key);
+    if (node.left !== null) print(node.left, "Left", depth + 1);
+    if (node.right !== null) print(node.right, "Right", depth + 1);
+  }
+  print(tree.root, "Root", 0);
+}
+
+export function* treeNodes(tree: RatchetTree): IterableIterator<TreeNode> {
+  const pending = tree.root === null ? [] : [tree.root];
+  while (pending.length) {
+    const node = pending.pop()!;
+    yield node;
+    if (node.left !== null) pending.push(node.left);
+    if (node.right !== null) pending.push(node.right);
+  }
+}
+
+export function copyTree(tree: RatchetTree): RatchetTree {
+  return tree[cloneTree]();
 }

@@ -27,15 +27,15 @@ export class PublicKeyPackage {
     const fields = [utf8(this.packageId), this.credential, this.initPublicKey, this.leafPublicKey, this.signingPublicKey];
     return concatBytes(utf8("6200 KeyPackage v1\0"), ...fields.flatMap((field) => [uint32(field.length), field]));
   }
+}
 
-  equals(other: PublicKeyPackage): boolean {
-    return this.packageId === other.packageId
-      && equalBytes(this.credential, other.credential)
-      && equalBytes(this.initPublicKey, other.initPublicKey)
-      && equalBytes(this.leafPublicKey, other.leafPublicKey)
-      && equalBytes(this.signingPublicKey, other.signingPublicKey)
-      && equalBytes(this.signature, other.signature);
-  }
+export function equalKeyPackages(left: PublicKeyPackage, right: PublicKeyPackage): boolean {
+  return left.packageId === right.packageId
+    && equalBytes(left.credential, right.credential)
+    && equalBytes(left.initPublicKey, right.initPublicKey)
+    && equalBytes(left.leafPublicKey, right.leafPublicKey)
+    && equalBytes(left.signingPublicKey, right.signingPublicKey)
+    && equalBytes(left.signature, right.signature);
 }
 
 export class PrivateKeyPackage {

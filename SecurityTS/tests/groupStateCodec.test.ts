@@ -7,9 +7,9 @@ import { GroupService } from "../src/internal/groupServices/groupService.ts";
 import { decodeEpochZero, encodeEpochZero } from "../src/internal/groupServices/groupServiceHelpers/groupStateCodec.ts";
 import { generatePackages } from "../src/internal/groupServices/keyServices/keyPackageService.ts";
 import { MessageService } from "../src/internal/messageServices/messageService.ts";
-import { EPOCH_MESSAGE_LIMIT, SenderRatchet } from "../src/models/groupModels/groupState.ts";
+import { EPOCH_MESSAGE_LIMIT, hasSenderRatchets, SenderRatchet } from "../src/models/groupModels/groupState.ts";
 import type { ManagedGroupState } from "../src/models/groupModels/managedGroupState.ts";
-import { RatchetTree } from "../src/models/groupModels/ratchetTree.ts";
+import { blankLeaf, RatchetTree } from "../src/models/groupModels/ratchetTree.ts";
 import { User } from "../src/models/user.ts";
 import { identity, replaceState } from "./protocolServices.ts";
 import type { StateFields } from "./protocolServices.ts";
@@ -34,7 +34,7 @@ test("round trip preserves exact founder state", () => {
   assert.deepEqual(restored.memberSigningKeys, original.memberSigningKeys);
   assert.deepEqual(restored.memberSigningKeys, [user.signingPublicKey]);
   assert.deepEqual(restored.transcriptHash, original.transcriptHash);
-  assert.equal(restored.hasSenderRatchets(), false);
+  assert.equal(hasSenderRatchets(restored), false);
   assert.equal(restored.epochMessageCount, 0);
   assert.equal(restored.rotationDue, false);
   const originalLeaves = [...original.ratchetTree.iterLeaves()];
@@ -115,7 +115,7 @@ test("restored founder can rotate after seven messages", async () => {
   assert.equal(result.commit.proposals[0]!.action, "rotate");
   assert.equal(result.state.epoch, 1);
   assert.equal(result.state.epochMessageCount, 0);
-  assert.equal(result.state.hasSenderRatchets(), false);
+  assert.equal(hasSenderRatchets(result.state), false);
   assert.throws(() => encodeEpochZero(result.state), /founder at leaf 0 in epoch 0/);
   assert.equal(messages.encrypt(user, result.state, "After rotation").epoch, 1);
 });
@@ -137,7 +137,7 @@ test("encode rejects inconsistent founder state", () => {
   }
   const tree = original.ratchetTree;
   const leafKey = tree.getLeaf(0).publicKey;
-  tree.blankLeaf(0);
+  blankLeaf(tree, 0);
   assert.throws(() => encodeEpochZero(original), /occupied founder leaf/);
   tree.insertLeaf(leafKey);
   assert.throws(() => encodeEpochZero(original), /single founder leaf/);

@@ -6,6 +6,7 @@
   "exports": "./src/index.ts",
   "scripts": {
     "test": "node --test \"tests/*.test.ts\"",
+    "test:interop": "node --test tests/apiInterop.ts",
     "typecheck": "tsc --noEmit --pretty false"
   },
   "engines": {

@@ -3,6 +3,7 @@ import type { Bytes } from "../../bytes.ts";
 import { x25519PublicKey } from "../../crypto.ts";
 import { encodePythonJson, isJsonObject, parsePythonJson } from "../../pythonJson.ts";
 import { ManagedGroupState } from "../../../models/groupModels/managedGroupState.ts";
+import { hasSenderRatchets } from "../../../models/groupModels/groupState.ts";
 import { RatchetTree } from "../../../models/groupModels/ratchetTree.ts";
 import { genesisTranscriptHash } from "./commitCodec.ts";
 
@@ -53,7 +54,7 @@ function checkGenesis(groupId: string, title: string, leaf: Bytes, key: Bytes, t
 
 export function encodeEpochZero(state: ManagedGroupState): Bytes {
   checkScope(state.epoch, state.ownLeafIndex);
-  if (state.hasSenderRatchets()) throw new Error("Epoch-zero snapshots cannot include sender ratchet progress.");
+  if (hasSenderRatchets(state)) throw new Error("Epoch-zero snapshots cannot include sender ratchet progress.");
   const secrets = state.epochSecrets;
   if (secrets === null) throw new Error("Epoch-zero snapshots require initialized epoch secrets.");
   const leaves = [...state.ratchetTree.iterLeaves()];

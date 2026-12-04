@@ -2,8 +2,9 @@ import { concatBytes, equalBytes } from "../bytes.ts";
 import type { Bytes } from "../bytes.ts";
 import { generateX25519PrivateKey, hmacSha256, InvalidSignature, randomBytes, sha256, signEd25519, verifyEd25519, x25519PublicKey } from "../crypto.ts";
 import { ManagedGroupState } from "../../models/groupModels/managedGroupState.ts";
+import { requireInitSecret } from "../../models/groupModels/groupState.ts";
 import type { EpochSecrets } from "../../models/groupModels/groupState.ts";
-import { RatchetTree } from "../../models/groupModels/ratchetTree.ts";
+import { blankLeaf, copyTree, RatchetTree, treeNodes } from "../../models/groupModels/ratchetTree.ts";
 import type { AddMemberResult } from "../../models/groupModels/addMemberResult.ts";
 import type { RemoveMemberResult } from "../../models/groupModels/removeMemberResult.ts";
 import type { EpochRotationResult } from "../../models/groupModels/epochRotationResult.ts";
@@ -24,8 +25,8 @@ function stageAdd(state: ManagedGroupState, invitee: PublicKeyPackage): RatchetT
   if (state.memberSigningKeys.some((key) => key !== null && equalBytes(key, invitee.signingPublicKey))) {
     throw new Error("This signing identity is already in the group.");
   }
-  const tree = state.ratchetTree.copy();
-  tree.insertMember(invitee);
+  const tree = copyTree(state.ratchetTree);
+  tree.insertLeaf(invitee.leafPublicKey);
   return tree;
 }
 
@@ -33,8 +34,8 @@ function stageRemove(state: ManagedGroupState, target: number): readonly [Ratche
   if (!Number.isSafeInteger(target)) throw new Error("The removal target must be an integer leaf index.");
   if (target === 0) throw new Error("The founder cannot remove itself.");
   state.requireActiveSigningKey(target);
-  const tree = state.ratchetTree.copy();
-  tree.blankLeaf(target);
+  const tree = copyTree(state.ratchetTree);
+  blankLeaf(tree, target);
   const roster = [...state.memberSigningKeys];
   roster[target] = null;
   return [tree, roster];
@@ -44,7 +45,7 @@ function finish(
   state: ManagedGroupState, tree: RatchetTree, commit: Commit, roster: readonly (Bytes | null)[],
   update: TreeUpdateSecrets, secrets: EpochSecrets, body: Bytes,
 ): ManagedGroupState {
-  const nodes = new Map(Array.from(tree.nodes(), (node) => [node.nodeIndex, node]));
+  const nodes = new Map(Array.from(treeNodes(tree), (node) => [node.nodeIndex, node]));
   tree.getLeaf(commit.senderLeafIndex).publicKey = commit.updatePath.leafPublicKey;
   for (const entry of commit.updatePath.nodes) nodes.get(entry.nodeIndex)!.publicKey = entry.publicKey;
 
@@ -97,7 +98,7 @@ export class GroupService {
     this.#requireFounder(user, state, "rotate the epoch");
     if (!state.rotationDue) throw new Error("The epoch message limit has not been reached.");
     const { commit, state: updated } = await this.#buildCommit(
-      user, state, state.ratchetTree.copy(), state.memberSigningKeys, "rotate", null, null,
+      user, state, copyTree(state.ratchetTree), state.memberSigningKeys, "rotate", null, null,
     );
     return { commit, state: updated };
   }
@@ -129,7 +130,7 @@ export class GroupService {
       updatePath: built.updatePath, confirmationTag: new Uint8Array(),
     };
     const body = encodeBody(context, unsigned, invitee ?? undefined);
-    const seed = deriveNextSeed(state.requireInitSecret(), built.secrets.commitSecret, body);
+    const seed = deriveNextSeed(requireInitSecret(state), built.secrets.commitSecret, body);
     const secrets = deriveEpochSecrets(seed);
     const confirmationTag = hmacSha256(secrets.confirmationKey, body);
     const signature = signEd25519(user.signingSeed, concatBytes(body, confirmationTag));
@@ -170,14 +171,14 @@ export class GroupService {
     } else if (proposal.action === "rotate") {
       if (sender !== 0) throw new Error("Only the founder at leaf 0 may rotate the epoch.");
       if (!state.rotationDue) throw new Error("Process the remaining epoch messages before rotating.");
-      tree = state.ratchetTree.copy();
+      tree = copyTree(state.ratchetTree);
       roster = state.memberSigningKeys;
     } else {
       throw new Error("Unsupported membership action: " + proposal.action + ".");
     }
 
     const update = await this.#treeKeys.processUpdates(state, tree, sender, commit.updatePath, context);
-    const seed = deriveNextSeed(state.requireInitSecret(), update.commitSecret, body);
+    const seed = deriveNextSeed(requireInitSecret(state), update.commitSecret, body);
     const secrets = deriveEpochSecrets(seed);
     if (!equalBytes(commit.confirmationTag, hmacSha256(secrets.confirmationKey, body))) throw new Error("Commit confirmation failed.");
     return finish(state, tree, commit, roster, update, secrets, body);

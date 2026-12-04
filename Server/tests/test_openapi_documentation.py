@@ -62,6 +62,10 @@ def test_swagger_and_openapi_contract() -> None:
         (history_path + "/entries", "get"): {"200", "401", "403", "422"},
         (history_path + "/entries/{message_id}", "put"): {"204", "401", "403", "409", "422"},
     }
+    pairing = {
+        ("/api/browser/history-pairing", "post"): {"201", "401", "403", "422"},
+        ("/api/browser/history-pairing/{pairing_id}", "get"): {"200", "401", "404", "422"},
+    }
     with TestClient(app) as client:
         docs = client.get("/docs")
         assert docs.status_code == 200 and "/openapi.json" in docs.text
@@ -70,7 +74,8 @@ def test_swagger_and_openapi_contract() -> None:
 
     paths = cast(dict[str, dict[str, Operation]], schema.json()["paths"])
     assert {(path, method) for path, item in paths.items() for method in item} == (
-        set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public} | browser | set(history)
+        set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public}
+        | browser | set(history) | set(pairing)
     )
     for path, statuses in public.items():
         op = paths[path]["post"]
@@ -97,6 +102,11 @@ def test_swagger_and_openapi_contract() -> None:
     for (path, method), statuses in history.items():
         op = paths[path][method]
         assert op["tags"] == ["Personal history"]
+        assert op["security"] == [{"APIKeyCookie": []}]
+        assert statuses <= op["responses"].keys()
+    for (path, method), statuses in pairing.items():
+        op = paths[path][method]
+        assert op["tags"] == ["History pairing"]
         assert op["security"] == [{"APIKeyCookie": []}]
         assert statuses <= op["responses"].keys()
 

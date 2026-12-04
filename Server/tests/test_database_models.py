@@ -15,6 +15,9 @@ from Server.core.database import Base
 
 
 COLUMNS = {
+    "history_pairings": {"pairing_id": "UUID", "account_id": "UUID", "requester_id": "TEXT",
+                         "requester_session": "UUID", "expires_at": "TIMESTAMP WITH TIME ZONE", "public_key": "BYTEA",
+                         "approver_session": "UUID", "response_key": "BYTEA", "ciphertext": "BYTEA"},
     "history_backups": {"account_id": "UUID", "version": "BIGINT", "salt": "BYTEA", "ciphertext": "BYTEA"},
     "history_entries": {"account_id": "UUID", "message_id": "TEXT", "sequence": "BIGINT",
                         "key_version": "BIGINT", "ciphertext": "BYTEA"},
@@ -90,6 +93,7 @@ COLUMNS = {
 }
 
 NULLABLE = {
+    "history_pairings": {"approver_session", "response_key", "ciphertext"},
     "browser_devices": {"revoked_at"},
     "browser_sessions": {"device_id"},
     "messages": {"payload_digest"},
@@ -99,6 +103,7 @@ NULLABLE = {
 }
 
 PRIMARY_KEYS = {
+    "history_pairings": ("pairing_id",),
     "history_backups": ("account_id",),
     "history_entries": ("account_id", "message_id"),
     "browser_accounts": ("account_id",),
@@ -123,6 +128,7 @@ EPOCH_REFERENCE = (
 )
 
 FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
+    "history_pairings": {(("account_id", "browser_accounts.account_id"),), (("requester_id", "browser_devices.device_id"),)},
     "history_backups": {(("account_id", "browser_accounts.account_id"),)},
     "history_entries": {(("account_id", "history_backups.account_id"),)},
     "browser_accounts": set(),
@@ -178,6 +184,7 @@ def test_all_models_use_shared_metadata() -> None:
         models.BrowserSession,
         models.HistoryBackup,
         models.HistoryEntry,
+        models.HistoryPairing,
         models.User,
         models.KeyPackage,
         models.PackageClaim,
@@ -277,7 +284,7 @@ with patch("psycopg.connect", side_effect=AssertionError("Unexpected DB connecti
     import Server.models
     from Server.core.database import Base
 
-    assert len(Base.metadata.tables) == 16
+    assert len(Base.metadata.tables) == 17
     for table in Base.metadata.sorted_tables:
         assert "CREATE TABLE" in str(CreateTable(table).compile(dialect=dialect()))
 """

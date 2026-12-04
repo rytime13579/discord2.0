@@ -23,9 +23,10 @@ SIGNUP = "0002_registration_invites"
 DELIVERY = "0003_membership_deliveries"
 BROWSER = "0004_browser_identity"
 RETENTION = "0005_browser_delivery_retention"
-HEAD = "0006_personal_history"
+HISTORY = "0006_personal_history"
+HEAD = "0007_history_pairing"
 NEW_TABLES = {"registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
-              "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries"}
+              "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries", "history_pairings"}
 
 
 def config(connection: Connection | None = None) -> Config:
@@ -78,7 +79,9 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
-    assert revision is not None and revision.down_revision == RETENTION
+    assert revision is not None and revision.down_revision == HISTORY
+    history = scripts.get_revision(HISTORY)
+    assert history is not None and history.down_revision == RETENTION
     retention = scripts.get_revision(RETENTION)
     assert retention is not None and retention.down_revision == BROWSER
     browser = scripts.get_revision(BROWSER)
@@ -87,13 +90,13 @@ def test_revision_and_metadata() -> None:
     assert delivery is not None and delivery.down_revision == SIGNUP
     signup = scripts.get_revision(SIGNUP)
     assert signup is not None and signup.down_revision == INITIAL
-    assert len(Base.metadata.tables) == 16
+    assert len(Base.metadata.tables) == 17
     assert NEW_TABLES <= Base.metadata.tables.keys()
 
 
 @pytest.mark.parametrize(
-    "previous", [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION],
-    ids=["fresh", "initial", "signup", "delivery", "browser", "retention"],
+    "previous", [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY],
+    ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history"],
 )
 def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
     with migration_engine.begin() as conn:

@@ -58,3 +58,18 @@ the new key. The backup retains older keys for earlier messages. An unlocked
 browser reads the latest backup as it syncs. Keep the history passphrase
 available for new browsers because the server only stores encrypted history
 and cannot recover the passphrase.
+
+An unlocked browser can show a recovery secret for you to save privately.
+Enter it under **Restore with recovery secret** in a newly signed-in browser,
+even when the original browser is offline. The recovery secret can unlock the
+backup on its own. Existing history passphrases still work with the same
+backups, and key rotation keeps every saved key version available.
+
+For browser-to-browser restore, choose **Request history pairing** in the new
+browser. Copy the displayed code into an already unlocked browser signed in
+to the same account. Verify the code and explicitly approve it there. The
+code binds the request to the new browser's temporary public key, and the
+approving browser encrypts the unlock material to that key. The relay expires
+within two minutes or when the requesting session reaches its original
+expiration, and each request can deliver once. A restored browser still
+needs its own group invitations and Welcomes for future live group messages.

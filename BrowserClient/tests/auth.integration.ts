@@ -136,6 +136,8 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
   const first = await browser.newContext({ baseURL });
   const second = await browser.newContext({ baseURL });
   try {
+    // Isolate the explicit reload and sync from reconnect-triggered retries in either founder tab.
+    await first.routeWebSocket("**/api/browser/live", () => {});
     const founder = await first.newPage();
     const member = await second.newPage();
     // This test controls exactly when the member reads duplicate archive records and a removal.
@@ -598,5 +600,86 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
     await first.close();
     await second.close();
     await outside.close();
+  }
+});
+
+test("restores both history key versions through trusted pairing and a saved recovery secret", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(75_000);
+  const trustedContext = await browser.newContext({ baseURL });
+  const pairingContext = await browser.newContext({ baseURL });
+  const recoveryContext = await browser.newContext({ baseURL });
+  const passphrase = "only the trusted browser enters this passphrase";
+  const account = "pairing-history";
+  const saved = (page: Page) => page.getByRole("list", { name: "Saved messages" });
+  try {
+    const trusted = await trustedContext.newPage();
+    await authenticate(trusted, account, true);
+    await trusted.getByLabel("History passphrase").fill(passphrase);
+    await trusted.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(trusted.getByText("History key version 1")).toBeVisible();
+    await trusted.getByRole("button", { name: "Show recovery secret" }).click();
+    const secret = await trusted.getByLabel("Saved recovery secret").inputValue();
+    expect(secret).toMatch(/^ghr1\.[A-Za-z0-9_-]{43}$/);
+    await trusted.getByLabel("Group name").fill("Pairing history room");
+    await trusted.getByRole("button", { name: "Create group" }).click();
+    await send(trusted, "history under original key");
+    await expect(saved(trusted).getByText("history under original key", { exact: true })).toBeVisible();
+    await trusted.getByRole("button", { name: "Rotate history key" }).click();
+    await expect(trusted.getByText("History key version 2")).toBeVisible();
+    await send(trusted, "history under rotated key");
+    await expect(saved(trusted).getByText("history under rotated key", { exact: true })).toBeVisible();
+
+    const paired = await pairingContext.newPage();
+    await authenticate(paired, account);
+    await paired.getByRole("button", { name: "Request history pairing" }).click();
+    const code = await paired.getByLabel("New browser pairing code").inputValue();
+    expect(code).toMatch(/^[a-f0-9-]{36}\.[a-f0-9]{32}$/);
+    const entered = trusted.getByLabel("Pairing code from new browser");
+    const verify = trusted.getByRole("button", { name: "Verify pairing code" });
+    const approve = trusted.getByRole("button", { name: "Approve history pairing" });
+    await entered.fill(code.slice(0, -1) + (code.endsWith("a") ? "b" : "a"));
+    await verify.click();
+    await expect(trusted.getByText("History pairing code does not match.")).toBeVisible();
+    await expect(approve).toHaveCount(0);
+
+    const frames: string[] = [];
+    trusted.on("websocket", (socket) => {
+      if (socket.url().includes("/history-pairing/")) {
+        socket.on("framesent", ({ payload }) => { if (typeof payload === "string") frames.push(payload); });
+      }
+    });
+    await entered.fill(code);
+    await verify.click();
+    await expect(approve).toBeEnabled();
+    await expect(saved(paired)).toHaveCount(0);
+    await approve.click();
+    await expect(paired.getByText("History key version 2")).toBeVisible();
+    await expect(saved(paired).getByText("history under original key", { exact: true })).toBeVisible();
+    await expect(saved(paired).getByText("history under rotated key", { exact: true })).toBeVisible();
+    await expect(paired.getByRole("list", { name: "Messages", exact: true })).toHaveCount(0);
+    expect(frames).toHaveLength(1);
+    expect(JSON.parse(frames[0]!)).toEqual({ public_key: expect.any(String), ciphertext: expect.any(String) });
+    expect(frames[0]).not.toContain(secret);
+    expect(frames[0]).not.toContain(passphrase);
+
+    await trusted.close();
+    await paired.close();
+    const recovered = await recoveryContext.newPage();
+    await authenticate(recovered, account);
+    const recovery = recovered.getByLabel("Recovery secret", { exact: true });
+    await recovery.fill("ghr1." + "A".repeat(43));
+    await recovered.getByRole("button", { name: "Restore with recovery secret" }).click();
+    await expect(recovered.getByText("Could not unlock the history backup with this recovery secret.")).toBeVisible();
+    await recovery.fill(secret);
+    await recovered.getByRole("button", { name: "Restore with recovery secret" }).click();
+    await expect(recovered.getByText("History key version 2")).toBeVisible();
+    await expect(saved(recovered).getByText("history under original key", { exact: true })).toBeVisible();
+    await expect(saved(recovered).getByText("history under rotated key", { exact: true })).toBeVisible();
+    await expect(recovered.getByRole("list", { name: "Messages", exact: true })).toHaveCount(0);
+  } finally {
+    await trustedContext.close();
+    await pairingContext.close();
+    await recoveryContext.close();
   }
 });

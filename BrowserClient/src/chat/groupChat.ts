@@ -132,6 +132,17 @@ export class GroupChat {
     });
   }
 
+  async recoverHistory(secret: string): Promise<void> {
+    await this.run(async () => {
+      this.personalHistory = await PersonalHistory.recover(this.account, secret);
+    });
+  }
+
+  historyRecoverySecret(): Promise<string> {
+    if (!this.personalHistory) throw new Error("Unlock personal history first.");
+    return this.personalHistory.recoverySecret();
+  }
+
   async rotateHistory(): Promise<void> {
     await this.run(async () => {
       if (!this.personalHistory) throw new Error("Unlock personal history first.");

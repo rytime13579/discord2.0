@@ -30,11 +30,15 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const algorithm = "AES-GCM";
 
+function formatRecoverySecret(key: Uint8Array): string {
+  return "ghr1." + base64(key).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 async function passwordKey(passphrase: string, salt: string): Promise<CryptoKey> {
   const password = await crypto.subtle.importKey("raw", encoder.encode(passphrase), "PBKDF2", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
     { name: "PBKDF2", salt: new Uint8Array(unbase64(salt)), iterations: 600_000, hash: "SHA-256" },
-    password, { name: algorithm, length: 256 }, false, ["encrypt", "decrypt"],
+    password, { name: algorithm, length: 256 }, true, ["encrypt", "decrypt"],
   );
 }
 
@@ -44,7 +48,7 @@ async function importHistoryKey(value: string): Promise<CryptoKey> {
   return crypto.subtle.importKey("raw", bytes, algorithm, false, ["encrypt", "decrypt"]);
 }
 
-async function seal(key: CryptoKey, aad: string, value: unknown): Promise<string> {
+export async function seal(key: CryptoKey, aad: string, value: unknown): Promise<string> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = new Uint8Array(await crypto.subtle.encrypt(
     { name: algorithm, iv, additionalData: encoder.encode(aad) }, key, encoder.encode(JSON.stringify(value)),
@@ -55,7 +59,7 @@ async function seal(key: CryptoKey, aad: string, value: unknown): Promise<string
   return base64(packet);
 }
 
-async function open(key: CryptoKey, aad: string, value: string): Promise<unknown> {
+export async function open(key: CryptoKey, aad: string, value: string): Promise<unknown> {
   const packet = new Uint8Array(unbase64(value));
   const decoded = await crypto.subtle.decrypt(
     { name: algorithm, iv: packet.subarray(0, 12), additionalData: encoder.encode(aad) }, key, packet.subarray(12),
@@ -130,6 +134,27 @@ export class PersonalHistory {
     }
   }
 
+  static async recover(account: string, secret: string): Promise<PersonalHistory> {
+    const encoded = /^ghr1\.([A-Za-z0-9_-]{43})$/.exec(secret)?.[1];
+    if (!encoded) throw new Error("Invalid history recovery secret.");
+    const material = new Uint8Array(unbase64(encoded.replace(/-/g, "+").replace(/_/g, "/") + "="));
+    if (formatRecoverySecret(material) !== secret) throw new Error("Invalid history recovery secret.");
+    const backup = await this.backup(account);
+    if (!backup) throw new Error("The history key backup is unavailable.");
+    const key = await crypto.subtle.importKey(
+      "raw", material,
+      algorithm, true, ["encrypt", "decrypt"],
+    );
+    const history = new PersonalHistory(account, backup.salt, key);
+    await history.load(backup, "Could not unlock the history backup with this recovery secret.");
+    return history;
+  }
+
+  async recoverySecret(): Promise<string> {
+    const key = await crypto.subtle.exportKey("raw", this.wrappingKey);
+    return formatRecoverySecret(new Uint8Array(key));
+  }
+
   get version(): number {
     return this.#version;
   }
@@ -142,14 +167,14 @@ export class PersonalHistory {
     return JSON.stringify(["group-chat personal history v1", this.account, kind, version, id]);
   }
 
-  private async load(backup: Backup): Promise<void> {
+  private async load(backup: Backup, unlockError = "Could not unlock the history backup with this passphrase."): Promise<void> {
     if (backup.salt !== this.salt || backup.version < this.#version) throw new Error("Unexpected history key backup.");
     if (backup.version === this.#version) return;
     let keys: unknown;
     try {
       keys = await open(this.wrappingKey, this.context("backup", backup.version), backup.ciphertext);
     } catch {
-      throw new Error("Could not unlock the history backup with this passphrase.");
+      throw new Error(unlockError);
     }
     if (!Array.isArray(keys) || keys.length !== backup.version
         || !keys.every((key): key is string => typeof key === "string")

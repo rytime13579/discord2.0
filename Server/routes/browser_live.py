@@ -12,7 +12,7 @@ from starlette.concurrency import run_in_threadpool
 from ..core.config import get_settings
 from ..core import dependencies
 from ..services import browser_auth
-from ..services.live_updates import LiveUpdates, Subscription
+from ..services.live_updates import LiveUpdates, Subscription, account_topic, device_topic
 
 router = APIRouter()
 HEARTBEAT_SECONDS = 15
@@ -76,7 +76,7 @@ async def browser_live(websocket: WebSocket) -> None:
         if current is None:
             await websocket.close(code=1008)
             return
-        async with hub.subscribe(current.device_id, current.account_id) as subscription:
+        async with hub.subscribe(device_topic(current.device_id), account_topic(current.account_id)) as subscription:
             # Authentication can change while the database listener is coming up.
             if await run_in_threadpool(identity, token) != current:
                 await websocket.close(code=1008)

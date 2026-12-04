@@ -4,6 +4,7 @@ from .chat_group import ChatGroup
 from .epoch_member import EpochMember
 from .group_epoch import GroupEpoch
 from .group_invitation import GroupInvitation
+from .history_pairing import HistoryPairing
 from .key_package import KeyPackage
 from .membership_delivery import MembershipDelivery
 from .message import Message
@@ -24,6 +25,7 @@ __all__ = [
     "GroupEpoch",
     "HistoryBackup",
     "HistoryEntry",
+    "HistoryPairing",
     "KeyPackage",
     "MembershipDelivery",
     "Message",

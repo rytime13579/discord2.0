@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 import { GroupChat } from "./chat/groupChat";
 import type { ChatView } from "./chat/groupChat";
 import type { BrowserSession } from "./chat/browserAuth";
+import { HistoryRestore } from "./HistoryRestore";
 import { connectLiveUpdates } from "./chat/liveUpdates";
 
 export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSession; sessionEnded: () => void }) {
@@ -107,6 +108,13 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
               <button>Unlock personal history</button>
             </form>
           )}
+          {chat && <HistoryRestore key={view.personalHistory ? "unlocked" : "locked"} account={username}
+            unlocked={Boolean(view.personalHistory)}
+            restore={async (secret) => {
+              await chat.recoverHistory(secret);
+              setView(await chat.sync());
+            }}
+            recoverySecret={() => chat.historyRecoverySecret()} />}
         </section>
         <form onSubmit={(event) => submit(event, "group", (service, name) => service.create(name))}>
           <label>Group name <input name="group" required /></label>

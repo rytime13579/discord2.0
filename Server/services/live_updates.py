@@ -71,8 +71,8 @@ class LiveUpdates:
         self._listener: asyncio.Task[None] | None = None
 
     @asynccontextmanager
-    async def subscribe(self, device_id: str, account_id: UUID) -> AsyncGenerator[Subscription, None]:
-        subscription = Subscription(frozenset({device_topic(device_id), account_topic(account_id)}))
+    async def subscribe(self, *topics: str) -> AsyncGenerator[Subscription, None]:
+        subscription = Subscription(frozenset(topics))
         self._subscriptions.add(subscription)
         if self._listener is None or self._listener.done():
             self._listener = asyncio.create_task(self._listen())

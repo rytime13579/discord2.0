@@ -10,7 +10,7 @@ from ..schemas.encrypted_message_upload import EncryptedMessageUpload
 from ..schemas.transcript_entry import TranscriptEntry
 from .groups import Conflict, Forbidden, archived_count, current_epoch
 from ..schemas.archive_status import ArchiveStatus
-from Security import EPOCH_MESSAGE_LIMIT
+from SecurityPY import EPOCH_MESSAGE_LIMIT
 
 
 class ArchiveNotFound(Exception):

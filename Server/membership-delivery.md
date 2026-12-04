@@ -32,7 +32,7 @@ ID. Continuing members other than the founder each receive a `commit`.
 The joining member receives a `welcome`. The removed member receives a
 `removed` notice with an empty payload. The server enforces these recipient
 sets. Clients verify and apply the signed Commit or encrypted Welcome with
-Security. Private snapshots and unencrypted epoch secrets stay in SQLite.
+`SecurityPY`. Private snapshots and unencrypted epoch secrets stay in SQLite.
 
 The roster, deliveries, and invitation completion commit together. Repeating
 the same request returns the saved epoch even after recipients have

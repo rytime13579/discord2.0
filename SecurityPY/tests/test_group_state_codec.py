@@ -7,13 +7,13 @@ from typing import cast
 import pytest
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from Security.models.group_models.group_state import EPOCH_MESSAGE_LIMIT, SenderRatchet
-from Security.models.group_models.managed_group_state import ManagedGroupState
-from Security.models.group_models.ratchet_tree import RatchetTree
-from Security.models._user import _User
-from Security._services.group_services.group_service_helpers.group_state_codec import decode_epoch_zero, encode_epoch_zero
-from Security._services.group_services.key_services.key_package_service import TrustedIdentity, _generate_packages
-from Security._services.group_services.key_services.tree_key_service import _TreeKeyService
+from SecurityPY.models.group_models.group_state import EPOCH_MESSAGE_LIMIT, SenderRatchet
+from SecurityPY.models.group_models.managed_group_state import ManagedGroupState
+from SecurityPY.models.group_models.ratchet_tree import RatchetTree
+from SecurityPY.models._user import _User
+from SecurityPY._services.group_services.group_service_helpers.group_state_codec import decode_epoch_zero, encode_epoch_zero
+from SecurityPY._services.group_services.key_services.key_package_service import TrustedIdentity, _generate_packages
+from SecurityPY._services.group_services.key_services.tree_key_service import _TreeKeyService
 
 from .protocol_services import ProtocolGroups, ProtocolMessages
 

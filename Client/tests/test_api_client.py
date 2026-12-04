@@ -6,7 +6,7 @@ from uuid import UUID
 import httpx
 import pytest
 
-from Security import PublicKeyPackage
+from SecurityPY import PublicKeyPackage
 
 from Client.networking.api_client import ApiClient, ApiHttpError, ApiMalformedResponseError, ApiTransportError
 from Client.models.groups.group_registration_result import GroupRegistrationResult

@@ -3,10 +3,10 @@ from dataclasses import replace
 import pytest
 from cryptography.exceptions import InvalidSignature, InvalidTag
 
-from Security.models._user import _User
-from Security._services.group_services.key_services.key_package_service import _generate_packages
-from Security._services.group_services.key_services.tree_key_service import _TreeKeyService
-from Security._services.message_services.message_service import MissingSenderGeneration
+from SecurityPY.models._user import _User
+from SecurityPY._services.group_services.key_services.key_package_service import _generate_packages
+from SecurityPY._services.group_services.key_services.tree_key_service import _TreeKeyService
+from SecurityPY._services.message_services.message_service import MissingSenderGeneration
 
 from .protocol_services import ProtocolGroups, ProtocolMessages
 

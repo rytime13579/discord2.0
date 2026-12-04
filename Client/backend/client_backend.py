@@ -2,7 +2,7 @@
 
 from uuid import UUID, uuid4
 
-from Security import (
+from SecurityPY import (
     ClientSecurity,
     TrustedIdentity,
     ManagedGroupState,

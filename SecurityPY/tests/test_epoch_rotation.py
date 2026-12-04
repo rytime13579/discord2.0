@@ -3,17 +3,17 @@ from dataclasses import replace
 import pytest
 from cryptography.exceptions import InvalidSignature
 
-from Security.models.group_models.group_state import SenderRatchet
-from Security.models.group_models.managed_group_state import ManagedGroupState
-from Security.models.key_models.protocols.application_message import ApplicationMessage
-from Security.models.key_models.protocols.commit import SignedCommit
-from Security.models.key_models.protocols.proposal import Proposal
-from Security.models._user import _User
-from Security._services.group_services.key_services.key_package_service import (
+from SecurityPY.models.group_models.group_state import SenderRatchet
+from SecurityPY.models.group_models.managed_group_state import ManagedGroupState
+from SecurityPY.models.key_models.protocols.application_message import ApplicationMessage
+from SecurityPY.models.key_models.protocols.commit import SignedCommit
+from SecurityPY.models.key_models.protocols.proposal import Proposal
+from SecurityPY.models._user import _User
+from SecurityPY._services.group_services.key_services.key_package_service import (
     TrustedIdentity, _generate_packages,
 )
-from Security._services.group_services.key_services.tree_key_service import _TreeKeyService
-from Security._services.message_services.message_service import _RatchetStep
+from SecurityPY._services.group_services.key_services.tree_key_service import _TreeKeyService
+from SecurityPY._services.message_services.message_service import _RatchetStep
 
 
 from .protocol_services import ProtocolGroups, ProtocolMessages

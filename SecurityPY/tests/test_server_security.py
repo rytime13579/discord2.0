@@ -2,7 +2,7 @@ from dataclasses import replace
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from Security import ClientSecurity, ServerSecurity
+from SecurityPY import ClientSecurity, ServerSecurity
 
 
 def test_verify_key_package_binds_exact_user_id_and_pinned_signing_key() -> None:

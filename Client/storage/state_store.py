@@ -8,7 +8,7 @@ from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from Security import ApplicationMessage, PrivateKeyPackage, PublicKeyPackage
+from SecurityPY import ApplicationMessage, PrivateKeyPackage, PublicKeyPackage
 from ..models.messaging.chat import ChatEntry
 from ..membership.membership_codec import decode_publication, encode_publication
 from ..models.groups.membership import AppliedMembership, StagedMembership

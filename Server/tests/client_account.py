@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from Security import ClientSecurity
+from SecurityPY import ClientSecurity
 
 
 @dataclass(frozen=True)

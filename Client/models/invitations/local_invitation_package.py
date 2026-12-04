@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from uuid import UUID
 
-from Security import PrivateKeyPackage, PublicKeyPackage
+from SecurityPY import PrivateKeyPackage, PublicKeyPackage
 
 
 @dataclass(frozen=True, slots=True)

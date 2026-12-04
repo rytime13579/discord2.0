@@ -6,7 +6,7 @@ from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from Security import (
+from SecurityPY import (
     EpochSecrets,
     SenderRatchet,
     ManagedGroupState,

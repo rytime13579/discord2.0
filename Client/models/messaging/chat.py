@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from uuid import UUID
 
-from Security import ApplicationMessage
+from SecurityPY import ApplicationMessage
 
 
 @dataclass(frozen=True, slots=True)

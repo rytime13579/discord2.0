@@ -12,7 +12,7 @@ from uuid import UUID
 
 import pytest
 
-from Security import ApplicationMessage
+from SecurityPY import ApplicationMessage
 
 from Client.networking.api_client import ApiHttpError, ApiTransportError
 from Client.models.messaging.chat import ChatEntry, ChatSync

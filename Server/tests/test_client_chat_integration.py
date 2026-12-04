@@ -15,7 +15,7 @@ from Client.backend.client_backend import ClientBackend
 from Client.identity.service import IdentityService
 from Client.networking.api_client import ApiClient
 from Client.storage.state_store import ClientStateStore
-from Security import EPOCH_MESSAGE_LIMIT
+from SecurityPY import EPOCH_MESSAGE_LIMIT
 from Server.schemas.archived_message_response import ArchivedMessageResponse
 from Server.schemas.encrypted_message_upload import EncryptedMessageUpload
 

@@ -2,8 +2,8 @@
 
 from typing import final
 
-from Security._services.group_services.group_service import _GroupService
-from Security._services.message_services.message_service import _MessageService
+from SecurityPY._services.group_services.group_service import _GroupService
+from SecurityPY._services.message_services.message_service import _MessageService
 
 
 @final

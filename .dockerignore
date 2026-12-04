@@ -15,9 +15,9 @@
 !Server/services/*.py
 !Server/migrations/
 !Server/migrations/**
-!Security/
-!Security/**/
-!Security/**/*.py
+!SecurityPY/
+!SecurityPY/**/
+!SecurityPY/**/*.py
 **/__pycache__/
 **/*.pyc
 **/.env*

@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 
-from Security import MissingSenderGeneration, ManagedGroupState
+from SecurityPY import MissingSenderGeneration, ManagedGroupState
 
 from ..identity.service import IdentityService
 from ..networking.api_client import ApiClient, ApiHttpError, ApiMalformedResponseError

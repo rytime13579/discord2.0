@@ -1,4 +1,4 @@
-from Security.models.group_models.ratchet_tree import TreeNode
+from SecurityPY.models.group_models.ratchet_tree import TreeNode
 from dataclasses import dataclass
 from .group_state import GroupState
 

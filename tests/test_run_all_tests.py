@@ -24,7 +24,7 @@ def test_main_selects_all_suites_and_propagates_failure(monkeypatch: pytest.Monk
     monkeypatch.setattr(runner, "run_database_suites", database_suites)
     assert runner.main() == 1
     assert commands == [
-        (*runner.PYTEST, "tests", "Client/tests", "Security/tests"),
+        (*runner.PYTEST, "tests", "Client/tests", "SecurityPY/tests"),
         (*runner.PYTEST, "Server/tests"),
         (runner.PYTEST[0], "-m", "basedpyright", "--pythonpath", runner.PYTEST[0]),
     ]

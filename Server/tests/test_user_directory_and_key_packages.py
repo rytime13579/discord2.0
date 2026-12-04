@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from Client.identity.service import IdentityService
 from Client.models.accounts.local_identity import LocalIdentity
 from Client.models.accounts.user_profile import UserProfile
-from Security import PublicKeyPackage
+from SecurityPY import PublicKeyPackage
 from Server.core import dependencies
 from Server.core.database import Base
 from Server.main import app

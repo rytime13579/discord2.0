@@ -13,7 +13,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
 PYTEST = (sys.executable, "-m", "pytest", "-q", "-ra")
-LOCAL_SUITES = ("tests", "Client/tests", "Security/tests")
+LOCAL_SUITES = ("tests", "Client/tests", "SecurityPY/tests")
 DATABASE_SUITES = ("Server/tests",)
 
 
@@ -101,7 +101,7 @@ def main() -> int:
     for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_PUBLIC_SIGNUP_ENABLED"):
         _ = env.pop(key, None)
     results = [
-        check("runner, Client and Security Python tests", [*PYTEST, *LOCAL_SUITES], env),
+        check("runner, Client and SecurityPY tests", [*PYTEST, *LOCAL_SUITES], env),
         run_database_suites(env),
         check("repository-wide BasedPyright", [sys.executable, "-m", "basedpyright", "--pythonpath", sys.executable], env),
     ]

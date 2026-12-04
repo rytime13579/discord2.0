@@ -17,7 +17,7 @@ The client backend constructs the fa?ade with the enrolled device identity.
 The chat service uses the returned envelope and ratchet state together.
 
 ```python
-from Security import ClientSecurity
+from SecurityPY import ClientSecurity
 
 security = ClientSecurity(profile.id, profile.display_name, signing_private_key)
 group = security.create_group(group_id, title)
@@ -34,7 +34,7 @@ pinned raw Ed25519 public key. The API layer maps an invalid package to
 its existing HTTP error.
 
 ```python
-from Security import PublicKeyPackage, ServerSecurity
+from SecurityPY import PublicKeyPackage, ServerSecurity
 
 package = PublicKeyPackage(
     payload.package_id,

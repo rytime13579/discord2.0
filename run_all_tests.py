@@ -3,13 +3,20 @@
 
 import argparse
 import os
+import re
 import subprocess
 import sys
+from codecs import IncrementalDecoder, getincrementaldecoder
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from locale import getpreferredencoding
 from pathlib import Path
 from secrets import token_hex
 from shutil import which
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from traceback import format_exc
+from typing import BinaryIO, TextIO
 from uuid import uuid4
 
 
@@ -19,29 +26,187 @@ DATABASE_SUITES = ("Server/tests",)
 BROWSER_INTEGRATION_SUITE = (sys.executable, "-m", "BrowserClient.tests.serve_auth")
 
 
-def check(label: str, command: Sequence[str], env: Mapping[str, str], *, cwd: Path = ROOT) -> bool:
+NPM = "npm availability"
+PYTHON_DEPS = "Python test dependency installation"
+NPM_PACKAGES = ("SecurityTS", "BrowserClient")
+NPM_DEPS = tuple(f"{name} dependency installation" for name in NPM_PACKAGES)
+CHROMIUM = "Configured Chromium executable"
+PLAYWRIGHT = "Playwright Chromium installation"
+SECURITY_PY = "SecurityPY tests"
+COMPOSE_VERSION = "Docker Compose version"
+POSTGRES_START = "PostgreSQL Compose startup"
+POSTGRES_PORT = "PostgreSQL published port"
+POSTGRES_CREATE = "PostgreSQL migration database creation"
+POSTGRES = "Server tests with PostgreSQL"
+POSTGRES_CLEANUP = "PostgreSQL Compose cleanup"
+POSTGRES_FALLBACK = "Server tests without PostgreSQL"
+HTTPS = "BrowserClient integration over HTTPS with PostgreSQL"
+BASEDPYRIGHT = "repository-wide BasedPyright"
+WEB_CHECKS = (
+    ("BrowserClient production browser tests", ("test",), "BrowserClient"),
+    ("BrowserClient TypeScript", ("run", "typecheck"), "BrowserClient"),
+    ("SecurityTS tests", ("test",), "SecurityTS"),
+    ("SecurityTS Python interoperability", ("run", "test:interop"), "SecurityTS"),
+    ("SecurityTS TypeScript", ("run", "typecheck"), "SecurityTS"),
+    ("SecurityTS browser TypeScript", ("run", "typecheck:browser"), "SecurityTS"),
+)
+CHECKS = (
+    NPM, PYTHON_DEPS, *NPM_DEPS, CHROMIUM, PLAYWRIGHT, SECURITY_PY, COMPOSE_VERSION, POSTGRES_START,
+    POSTGRES_PORT, POSTGRES_CREATE, POSTGRES, POSTGRES_CLEANUP, POSTGRES_FALLBACK, HTTPS,
+    *(label for label, _, _ in WEB_CHECKS), BASEDPYRIGHT,
+)
+WARNING = re.compile(
+    r"""\b(?:WARN(?:ING)?|\w+Warning)\s*[:\[]|\blevel=warn(?:ing)?\b
+        |^\s*(?:npm[ ]warn\b|warn\s|deprecation:|beware:)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def warnings_in(output: str) -> str:
+    warnings: list[str] = []
+    in_warning = False
+    in_pytest_section = False
+    for line in ANSI_ESCAPE.sub("", output).splitlines():
+        if line.startswith("="):
+            in_pytest_section = " warnings summary " in line
+        if in_pytest_section or WARNING.search(line):
+            in_warning = True
+        elif not line.startswith((" ", "\t")) or not line.strip():
+            in_warning = False
+        if in_warning:
+            warnings.append(line)
+        if line.startswith("-- Docs:"):
+            in_pytest_section = False
+    return "\n".join(warnings)
+
+
+@dataclass
+class Result:
+    status: str
+    detail: str = ""
+    stdout: str = ""
+    stderr: str = ""
+
+
+class Report:
+    def __init__(self) -> None:
+        self.results: dict[str, Result] = {}
+        self.runner_error: str = ""
+
+    def block_remaining(self, reason: str, *, except_checks: Sequence[str] = ()) -> None:
+        for label in CHECKS:
+            if label not in except_checks:
+                _ = self.results.setdefault(label, Result("blocked", reason))
+
+    def print(self) -> None:
+        print("\nTest run summary", flush=True)
+        for label in CHECKS:
+            result = self.results.get(label, Result("skipped"))
+            detail = f" — {result.detail}" if result.detail else ""
+            print(f"{result.status.upper()}: {label}{detail}")
+            for stream, output in (("stdout", result.stdout), ("stderr", result.stderr)):
+                if result.status == "passed":
+                    heading = f"  Warnings ({stream})"
+                else:
+                    heading = f"  {stream}"
+                if output.strip():
+                    print(heading)
+                    print(output, end="" if output.endswith("\n") else "\n")
+        if self.runner_error:
+            print("FAILED: Test runner")
+            print(self.runner_error, end="")
+        _ = sys.stdout.flush()
+
+
+def relay(reader: BinaryIO, writer: TextIO, decoder: IncrementalDecoder, chunks: list[str], *,
+          final: bool = False) -> bool:
+    data = reader.read() if final else reader.read(65536)
+    message = decoder.decode(data, final=final)
+    if message:
+        chunks.append(message)
+        _ = writer.write(message)
+        writer.flush()
+    return bool(data)
+
+
+def stream_command(
+    command: Sequence[str], env: Mapping[str, str], output: Result, *, cwd: Path, timeout: int | None = None,
+) -> int:
+    # Separate files let us relay both streams without waiting for inherited pipes to close after a timeout.
+    with TemporaryDirectory(prefix="test-runner-output-") as directory:
+        stdout = Path(directory) / "stdout"
+        stderr = Path(directory) / "stderr"
+        with (
+            stdout.open("wb") as out, stderr.open("wb") as err,
+            stdout.open("rb") as out_reader, stderr.open("rb") as err_reader,
+        ):
+            # Match subprocess text mode for Compose output. Relay carriage returns for live progress.
+            decoder = getincrementaldecoder(getpreferredencoding(False))
+            out_decoder, err_decoder = decoder("replace"), decoder("replace")
+            stdout_chunks: list[str] = []
+            stderr_chunks: list[str] = []
+            with subprocess.Popen(command, cwd=cwd, env=env, stdout=out, stderr=err) as process:
+                started = monotonic()
+                try:
+                    while (status := process.poll()) is None:
+                        if timeout is not None and monotonic() - started >= timeout:
+                            process.kill()
+                            _ = process.wait()
+                            raise subprocess.TimeoutExpired(command, timeout)
+                        out_ready = relay(out_reader, sys.stdout, out_decoder, stdout_chunks)
+                        err_ready = relay(err_reader, sys.stderr, err_decoder, stderr_chunks)
+                        if not (out_ready or err_ready):
+                            sleep(0.05)
+                    return status
+                finally:
+                    _ = relay(out_reader, sys.stdout, out_decoder, stdout_chunks, final=True)
+                    _ = relay(err_reader, sys.stderr, err_decoder, stderr_chunks, final=True)
+                    output.stdout = "".join(stdout_chunks)
+                    output.stderr = "".join(stderr_chunks)
+
+
+def run_command(
+    label: str, command: Sequence[str], env: Mapping[str, str], report: Report | None, *,
+    cwd: Path, timeout: int | None = None,
+) -> Result:
     print(f"Running {label}", flush=True)
+    result = Result("failed")
+    if report is not None:
+        report.results[label] = result
     try:
-        status = subprocess.run(command, cwd=cwd, env=env, check=False).returncode
-    except OSError as error:
-        print(f"{label} could not run: {error}", file=sys.stderr, flush=True)
-        return False
+        status = stream_command(command, env, result, cwd=cwd, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        result.detail = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+        print(f"{label}: {result.detail}", file=sys.stderr, flush=True)
+        raise
     if status:
+        result.detail = f"exit code {status}"
         print(f"{label} exited with status {status}.", file=sys.stderr, flush=True)
-    return status == 0
+        raise subprocess.CalledProcessError(status, command, output=result.stdout, stderr=result.stderr)
+    result.status = "passed"
+    if report is not None:
+        report.results[label] = Result("passed", stdout=warnings_in(result.stdout), stderr=warnings_in(result.stderr))
+    return result
+
+
+def check(label: str, command: Sequence[str], env: Mapping[str, str], report: Report, *, cwd: Path = ROOT) -> bool:
+    try:
+        _ = run_command(label, command, env, report, cwd=cwd)
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return True
 
 
 def compose(
     command: Sequence[str], env: Mapping[str, str], *, capture: bool = False, timeout: int = 30,
+    label: str = "Docker Compose", report: Report | None = None,
 ) -> str:
-    result = subprocess.run(
-        command, cwd=ROOT, env=env, check=True, text=True, stdout=subprocess.PIPE if capture else None,
-        timeout=timeout,
-    )
-    return result.stdout.strip() if capture else ""
+    result = run_command(label, command, env, report, cwd=ROOT, timeout=timeout)
+    return result.stdout.replace("\r\n", "\n").replace("\r", "\n").strip() if capture else ""
 
 
-def run_database_suites(env: Mapping[str, str]) -> bool:
+def run_database_suites(env: Mapping[str, str], report: Report) -> bool:
     project = f"group-chat-tests-{uuid4().hex}"
     # An explicit env file and Compose project keep the local deployment's configuration out of this run.
     docker_env = dict(env, POSTGRES_PASSWORD=token_hex(24), CHAT_APP_PASSWORD=token_hex(24),
@@ -59,23 +224,31 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
         started = False
         cleaned = True
         passed = False
-        blocked = False
+        setup_failure = ""
         try:
-            _ = compose(["docker", "compose", "version"], docker_env)
+            _ = compose(["docker", "compose", "version"], docker_env, label=COMPOSE_VERSION, report=report)
             print(f"Starting PostgreSQL for integration suites in {project}", flush=True)
             started = True
-            _ = compose([*command, "up", "-d", "--wait", "--wait-timeout", "90", "db"], docker_env, timeout=180)
-            address = compose([*command, "port", "db", "5432"], docker_env, capture=True)
+            _ = compose([*command, "up", "-d", "--wait", "--wait-timeout", "90", "db"], docker_env,
+                        timeout=180, label=POSTGRES_START, report=report)
+            address = compose([*command, "port", "db", "5432"], docker_env,
+                              capture=True, label=POSTGRES_PORT, report=report)
             host, _, port = address.rpartition(":")
             if host != "127.0.0.1" or not port.isdecimal():
-                raise ValueError("Docker did not publish a loopback port for the test database.")
+                raise ValueError(f"Docker did not publish a loopback port for the test database: {address!r}")
             _ = compose([
                 *command, "exec", "-T", "--user", "postgres", "db", "psql", "-U", "postgres", "-d", "postgres",
                 "-v", "ON_ERROR_STOP=1", "-c",
                 "CREATE DATABASE chat_demo_migration_test OWNER chat_demo_app TEMPLATE template0",
-            ], docker_env)
+            ], docker_env, label=POSTGRES_CREATE, report=report)
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as error:
-            blocked = True
+            setup_failure = next(reversed(report.results))
+            if isinstance(error, ValueError):
+                result = report.results[setup_failure]
+                result.status = "failed"
+                result.detail = f"ValueError: {error}"
+            for label in (POSTGRES_START, POSTGRES_PORT, POSTGRES_CREATE, POSTGRES):
+                _ = report.results.setdefault(label, Result("blocked", f"{setup_failure} failed"))
             print(
                 "BLOCKED: Server PostgreSQL tests require Docker Compose and a ready database. "
                 + f"Check `docker compose version` and `docker info`, then rerun `python run_all_tests.py`. {error}",
@@ -85,59 +258,60 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
             app_url = f"postgresql+psycopg://chat_demo_app:{docker_env['CHAT_APP_PASSWORD']}@{address}"
             live_env = dict(env, RUN_POSTGRES_TESTS="1", SERVER_DATABASE_URL=f"{app_url}/chat_demo",
                             SERVER_MIGRATION_TEST_URL=f"{app_url}/chat_demo_migration_test")
-            passed = check("Server tests with PostgreSQL", [*PYTEST, *DATABASE_SUITES], live_env)
+            passed = check(POSTGRES, [*PYTEST, *DATABASE_SUITES], live_env, report)
         finally:
             if started:
                 try:
-                    _ = compose([*command, "down", "--volumes"], docker_env, timeout=60)
+                    _ = compose([*command, "down", "--volumes"], docker_env, timeout=60,
+                                label=POSTGRES_CLEANUP, report=report)
                 except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                     print(f"Cleanup failed for the test project {project}: {error}", file=sys.stderr, flush=True)
                     cleaned = False
-        if blocked:
-            _ = check("Server tests without PostgreSQL", [*PYTEST, *DATABASE_SUITES], env)
+                    original = setup_failure or (POSTGRES if not passed else "")
+                    if original:
+                        report.results[POSTGRES_CLEANUP].detail += f" (after failure in {original})"
+        if setup_failure:
+            _ = check(POSTGRES_FALLBACK, [*PYTEST, *DATABASE_SUITES], env, report)
+        else:
+            report.results[POSTGRES_FALLBACK] = Result("skipped", "PostgreSQL setup succeeded")
         return passed and cleaned
 
 
-def install_test_dependencies(npm: str, env: Mapping[str, str], *, with_browser_deps: bool) -> bool:
-    if not check("Python test dependency installation", (
+def install_test_dependencies(npm: str, env: Mapping[str, str], report: Report, *, with_browser_deps: bool) -> bool:
+    if not check(PYTHON_DEPS, (
         sys.executable, "-m", "pip", "install", "-r", "Server/requirements-dev.txt", "basedpyright",
-    ), env):
+    ), env, report):
         print("Use a Python virtual environment with pip, then rerun this command.", file=sys.stderr)
         return False
 
     # BrowserClient references SecurityTS as a local npm package.
-    for name in ("SecurityTS", "BrowserClient"):
-        if not check(f"{name} dependency installation", (npm, "ci"), env, cwd=ROOT / name):
+    for name, label in zip(NPM_PACKAGES, NPM_DEPS, strict=True):
+        if not check(label, (npm, "ci"), env, report, cwd=ROOT / name):
             return False
 
     chromium = env.get("BROWSER_CLIENT_CHROMIUM_PATH")
     if chromium:
+        report.results[PLAYWRIGHT] = Result("skipped", "using BROWSER_CLIENT_CHROMIUM_PATH")
         if not Path(chromium).is_absolute() or which(chromium) is None:
-            print("BROWSER_CLIENT_CHROMIUM_PATH must point to an executable Chromium binary.",
-                  file=sys.stderr)
+            message = "BROWSER_CLIENT_CHROMIUM_PATH must point to an executable Chromium binary."
+            report.results[CHROMIUM] = Result("failed", message)
+            print(message, file=sys.stderr)
             return False
+        report.results[CHROMIUM] = Result("passed", chromium)
         return True
 
+    report.results[CHROMIUM] = Result("skipped", "BROWSER_CLIENT_CHROMIUM_PATH is unset")
     playwright = [npm, "exec", "--", "playwright", "install"]
     if with_browser_deps:
         playwright.append("--with-deps")
-    return check("Playwright Chromium installation", [*playwright, "chromium"], env,
+    return check(PLAYWRIGHT, [*playwright, "chromium"], env, report,
                  cwd=ROOT / "BrowserClient")
 
 
-def run_web_suites(npm: str, env: Mapping[str, str]) -> bool:
+def run_web_suites(npm: str, env: Mapping[str, str], report: Report) -> bool:
     web_env = dict(env, SECURITY_INTEROP_PYTHON=sys.executable)
-    browser = ROOT / "BrowserClient"
-    security = ROOT / "SecurityTS"
-    checks = (
-        ("BrowserClient production browser tests", (npm, "test"), browser),
-        ("BrowserClient TypeScript", (npm, "run", "typecheck"), browser),
-        ("SecurityTS tests", (npm, "test"), security),
-        ("SecurityTS Python interoperability", (npm, "run", "test:interop"), security),
-        ("SecurityTS TypeScript", (npm, "run", "typecheck"), security),
-        ("SecurityTS browser TypeScript", (npm, "run", "typecheck:browser"), security),
-    )
-    results = [check(label, command, web_env, cwd=directory) for label, command, directory in checks]
+    results = [check(label, (npm, *args), web_env, report, cwd=ROOT / directory)
+               for label, args, directory in WEB_CHECKS]
     return all(results)
 
 
@@ -153,23 +327,45 @@ def main() -> int:
     )
     options = Options()
     _ = parser.parse_args(namespace=options)
+    report = Report()
+    try:
+        return run_tests(options, report)
+    except KeyboardInterrupt:
+        report.block_remaining("run interrupted")
+        raise
+    except Exception:
+        report.block_remaining("runner raised an exception")
+        report.runner_error = format_exc()
+        raise
+    finally:
+        report.print()
+
+
+def run_tests(options: Options, report: Report) -> int:
     npm = which("npm.cmd" if os.name == "nt" else "npm")
     if npm is None:
-        print("Install Node.js and npm, then rerun this command.", file=sys.stderr)
+        message = "Install Node.js and npm, then rerun this command."
+        report.results[NPM] = Result("failed", message)
+        report.block_remaining(f"{NPM} failed", except_checks=(POSTGRES_CLEANUP, POSTGRES_FALLBACK))
+        print(message, file=sys.stderr)
         return 1
+    report.results[NPM] = Result("passed", npm)
 
     env = dict(os.environ, RUN_POSTGRES_TESTS="0")
+    _ = env.setdefault("PYTHONUNBUFFERED", "1")
     for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_PUBLIC_SIGNUP_ENABLED",
                 "SERVER_BROWSER_ORIGIN", "SERVER_BROWSER_SESSION_SECONDS"):
         _ = env.pop(key, None)
-    if not install_test_dependencies(npm, env, with_browser_deps=options.with_browser_deps):
+    if not install_test_dependencies(npm, env, report, with_browser_deps=options.with_browser_deps):
+        failed = next(label for label, result in report.results.items() if result.status == "failed")
+        report.block_remaining(f"{failed} failed", except_checks=(POSTGRES_CLEANUP, POSTGRES_FALLBACK))
         return 1
     results = [
-        check("SecurityPY tests", [*PYTEST, "SecurityPY/tests"], env),
-        run_database_suites(env),
-        check("BrowserClient integration over HTTPS with PostgreSQL", BROWSER_INTEGRATION_SUITE, env),
-        run_web_suites(npm, env),
-        check("repository-wide BasedPyright", [sys.executable, "-m", "basedpyright", "--pythonpath", sys.executable], env),
+        check(SECURITY_PY, [*PYTEST, "SecurityPY/tests"], env, report),
+        run_database_suites(env, report),
+        check(HTTPS, BROWSER_INTEGRATION_SUITE, env, report),
+        run_web_suites(npm, env, report),
+        check(BASEDPYRIGHT, [sys.executable, "-m", "basedpyright", "--pythonpath", sys.executable], env, report),
     ]
     return 0 if all(results) else 1
 

@@ -71,14 +71,18 @@ def main(playwright_args: Sequence[str] = ()) -> int:
             "docker", "compose", "--project-directory", str(ROOT), "--env-file", str(env_file),
             "--project-name", project, "-f", str(ROOT / "compose.yaml"),
         ]
+        primary_failure = ""
         try:
-            _ = compose([*command, "up", "--build", "-d", "--wait", "--wait-timeout", "90"], env, timeout=600)
+            _ = compose([*command, "up", "--build", "-d", "--wait", "--wait-timeout", "90"], env,
+                        timeout=600, label="HTTPS Compose startup")
             for service, private_port in (("db", "5432"), ("api", "8000")):
-                published = compose([*command, "ps", "--format", "{{.Ports}}", service], env, capture=True)
+                published = compose([*command, "ps", "--format", "{{.Ports}}", service], env,
+                                    capture=True, label=f"HTTPS Compose {service} ports")
                 if f"->{private_port}/" in published:
                     raise RuntimeError(f"The HTTPS deployment must keep {service} private")
             certificate = compose(
                 [*command, "exec", "-T", "web", "cat", "/data/caddy/pki/authorities/local/root.crt"], env, capture=True,
+                label="HTTPS Compose test CA",
             )
             _ = ca.write_text(certificate + "\n", encoding="ascii")
             fingerprint = verify_https(port, ca)
@@ -87,8 +91,19 @@ def main(playwright_args: Sequence[str] = ()) -> int:
                 env=dict(env, BROWSER_CLIENT_AUTH_URL=env["SERVER_BROWSER_ORIGIN"],
                          BROWSER_CLIENT_TEST_CERT_KEY=fingerprint, NODE_EXTRA_CA_CERTS=str(ca)),
             ).returncode
+            if result:
+                primary_failure = f"Playwright exited with status {result}"
+        except (OSError, CalledProcessError, TimeoutExpired, RuntimeError) as error:
+            primary_failure = f"{type(error).__name__}: {error}"
+            raise
         finally:
-            _ = compose([*command, "down", "--volumes"], env, timeout=60)
+            try:
+                _ = compose([*command, "down", "--volumes"], env, timeout=60, label="HTTPS Compose cleanup")
+            except (OSError, CalledProcessError, TimeoutExpired):
+                if primary_failure:
+                    print(f"Original HTTPS integration failure before cleanup: {primary_failure}",
+                          file=sys.stderr, flush=True)
+                raise
         return result
 
 

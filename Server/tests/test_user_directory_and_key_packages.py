@@ -13,9 +13,6 @@ from sqlalchemy import Engine, create_engine, func, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
-from Client.identity.service import IdentityService
-from Client.models.accounts.local_identity import LocalIdentity
-from Client.models.accounts.user_profile import UserProfile
 from SecurityPY import PublicKeyPackage
 from Server.core import dependencies
 from Server.core.database import Base
@@ -106,15 +103,16 @@ class _SQLiteRegistrationClock:
 
 def register_test_account(db: Session, account: ClientAccount) -> None:
     """Register a test-owned identity with the token expected by the route tests."""
-    profile = UserProfile(account.user_id, account.display_name)
-    identity = LocalIdentity(profile, account.signing_key.private_bytes_raw())
-    public_key = IdentityService.public_key_bytes(identity)
+    public_key = account.signing_key.public_key().public_bytes_raw()
     challenge = registration.issue(db, RegistrationChallengeRequest(
-        user_id=profile.id, signing_public_key_b64=public_key,
+        user_id=account.user_id, signing_public_key_b64=public_key,
     ))
-    url = "ws://localhost:5555"
-    signature = IdentityService.sign_registration_proof(identity, challenge.challenge_id, challenge.challenge_b64, url)
-    token = "test-" + profile.id
+    token = "test-" + account.user_id
+    proof = RegistrationRequest(
+        user_id=account.user_id, display_name=account.display_name, websocket_url="ws://localhost:5555",
+        signing_public_key_b64=public_key, challenge_id=challenge.challenge_id, proof_signature_b64=bytes(64),
+    )
+    signature = account.signing_key.sign(registration.proof_bytes(proof, challenge.challenge_b64))
 
     def issue_test_token(_size: int) -> str:
         return token
@@ -124,10 +122,7 @@ def register_test_account(db: Session, account: ClientAccount) -> None:
         if db.get_bind().dialect.name == "sqlite":
             # SQLite drops timezone information when it reloads the challenge.
             patch.setattr(registration, "datetime", _SQLiteRegistrationClock)
-        result = registration.register(db, RegistrationRequest(
-            user_id=profile.id, display_name=profile.display_name, websocket_url=url,
-            signing_public_key_b64=public_key, challenge_id=challenge.challenge_id, proof_signature_b64=signature,
-        ))
+        result = registration.register(db, proof.model_copy(update={"proof_signature_b64": signature}))
     assert result.api_token == token
 
 

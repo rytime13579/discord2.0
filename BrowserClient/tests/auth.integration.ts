@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import type { Page } from "@playwright/test";
+import type { BrowserContext, Page } from "@playwright/test";
 
 const cookieName = "__Host-chat-session";
 const password = "test-only long passphrase";
@@ -78,6 +78,54 @@ async function send(page: Page, text: string) {
   await page.getByRole("button", { name: "Send", exact: true }).click();
 }
 
+function observeWrites(context: BrowserContext): string[] {
+  const bodies: string[] = [];
+  context.on("request", (request) => {
+    const body = request.postData();
+    if (body !== null) bodies.push(body);
+  });
+  return bodies;
+}
+
+async function storedRecord(page: Page, database: string, store: string, id: string): Promise<unknown> {
+  return page.evaluate(async ({ database, store, id }) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open(database, 1);
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      return await new Promise<unknown>((resolve, reject) => {
+        const read = db.transaction(store).objectStore(store).get(id);
+        read.onsuccess = () => {
+          const result = read.result as unknown;
+          if (result && typeof result === "object" && "offers" in result && result.offers instanceof Map) {
+            resolve({ ...result, offers: Object.fromEntries(result.offers as Map<string, unknown>) });
+          } else {
+            resolve(result);
+          }
+        };
+        read.onerror = () => reject(read.error);
+      });
+    } finally {
+      db.close();
+    }
+  }, { database, store, id });
+}
+
+function expectLocalSecrets(bodies: string[], secrets: Uint8Array[]) {
+  expect(secrets).toHaveLength(4);
+  for (const secret of secrets) {
+    expect(secret).toHaveLength(32);
+    const bytes = Buffer.from(secret);
+    for (const body of bodies) {
+      expect(body).not.toContain(bytes.toString("base64"));
+      expect(body).not.toContain(bytes.toString("hex"));
+      expect(body).not.toContain(JSON.stringify([...secret]));
+    }
+  }
+}
+
 async function savedGroup(page: Page, device: string, groupId: string) {
   return page.evaluate(async ({ device, groupId }) => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -136,6 +184,8 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
   const first = await browser.newContext({ baseURL });
   const second = await browser.newContext({ baseURL });
   try {
+    const founderWrites = observeWrites(first);
+    const memberWrites = observeWrites(second);
     // Isolate the explicit reload and sync from reconnect-triggered retries in either founder tab.
     await first.routeWebSocket("**/api/browser/live", () => {});
     const founder = await first.newPage();
@@ -144,6 +194,33 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
     await member.routeWebSocket("**/api/browser/live", () => {});
     const founderDevice = await authenticate(founder, "chat-pair", true);
     const device = await authenticate(member, "chat-peer", true);
+    expect(founderDevice).not.toBe(device);
+    const founderCookie = (await first.cookies()).find(({ name }) => name === cookieName);
+    const memberCookie = (await second.cookies()).find(({ name }) => name === cookieName);
+    expect(founderCookie?.value).toBeDefined();
+    expect(memberCookie?.value).toBeDefined();
+    expect(founderCookie?.value).not.toBe(memberCookie?.value);
+    for (const peer of [founder, member]) {
+      const directory = await peer.request.get("/api/users");
+      expect(directory.status()).toBe(200);
+      expect(await directory.json()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ user_id: founderDevice }), expect.objectContaining({ user_id: device }),
+      ]));
+    }
+    const founderIdentity = await storedRecord(founder, "group-chat-browser", "devices", "chat-pair") as { seed: Uint8Array };
+    const memberIdentity = await storedRecord(member, "group-chat-browser", "devices", "chat-peer") as { seed: Uint8Array };
+    expect(founderIdentity.seed).not.toEqual(memberIdentity.seed);
+    const invitationKeys: Uint8Array[] = [];
+    await second.route("**/api/invitations/*/decision", async (route) => {
+      const invitation = new URL(route.request().url()).pathname.split("/").at(-2)!;
+      const data = await storedRecord(member, "group-chat-messages", "chat", device) as {
+        offers: Record<string, { init: Uint8Array; leaf: Uint8Array }>;
+      };
+      const offer = data.offers[invitation];
+      expect(offer).toBeDefined();
+      invitationKeys.push(offer!.init, offer!.leaf);
+      await route.continue();
+    });
     await joinPair(founder, member, device, "Encrypted test room");
     const groupId = await founder.getByLabel("Group", { exact: true }).inputValue();
     const uploads: { url: string; body: string | null }[] = [];
@@ -171,6 +248,13 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
     expect(JSON.parse(uploads[0]!.body!)).toEqual({
       epoch: 1, encrypted_sender_data: expect.any(String), ciphertext: expect.any(String),
     });
+    const transcriptPath = "/api/groups/" + groupId + "/messages";
+    const firstArchived = await member.request.get(transcriptPath + "/1");
+    expect(firstArchived.status()).toBe(200);
+    expect(await firstArchived.json()).toEqual({
+      ...JSON.parse(uploads[0]!.body!),
+      group_id: groupId, transcript_index: 1, message_id: uploads[0]!.url.split("/").at(-1),
+    });
 
     const follower = await first.newPage();
     await follower.goto("/");
@@ -188,10 +272,20 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
     for (const value of ["first encrypted message", "first tab", "second tab"]) {
       await expect(member.getByText(value, { exact: true })).toHaveCount(1);
     }
+    const replySent = member.waitForRequest((request) => request.method() === "PUT" && request.url().includes(transcriptPath + "/"));
     await send(member, "encrypted answer");
     await expect(member.getByText("encrypted answer", { exact: true })).toBeVisible();
     await sync(founder);
     await expect(founder.getByText("encrypted answer", { exact: true })).toBeVisible();
+    const reply = await replySent;
+    expect(reply.postData()).not.toContain("encrypted answer");
+    expect(reply.postDataJSON()).toEqual({ epoch: 1, encrypted_sender_data: expect.any(String), ciphertext: expect.any(String) });
+    const replyArchived = await founder.request.get(transcriptPath + "/4");
+    expect(replyArchived.status()).toBe(200);
+    expect(await replyArchived.json()).toEqual({
+      ...reply.postDataJSON(), group_id: groupId, transcript_index: 4, message_id: reply.url().split("/").at(-1),
+    });
+    expectLocalSecrets([...founderWrites, ...memberWrites], [founderIdentity.seed, memberIdentity.seed, ...invitationKeys]);
 
     // Lose the response after the membership transition is committed in PostgreSQL.
     const publications: (string | null)[] = [];
@@ -215,6 +309,7 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
     await expect(member.getByText("encrypted answer", { exact: true })).toBeVisible();
     await expect(member.getByText("after removal", { exact: true })).toHaveCount(0);
     expect((await member.request.get("/api/groups/" + groupId + "/messages")).status()).toBe(403);
+    expect((await member.request.get(transcriptPath + "/1")).status()).toBe(403);
     expect((await member.request.get("/api/groups/" + groupId + "/epochs/2/messages")).status()).toBe(403);
   } finally {
     await first.close();
@@ -521,6 +616,7 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
       }
     });
     await member.routeWebSocket("**/api/browser/live", (socket) => {
+      expect(socket.url()).toBe("wss://" + new URL(baseURL).host + "/api/browser/live");
       if (paused) {
         blockedReconnects++;
         void socket.close({ code: 1013 });
@@ -646,6 +742,8 @@ test("restores both history key versions through trusted pairing and a saved rec
     const frames: string[] = [];
     trusted.on("websocket", (socket) => {
       if (socket.url().includes("/history-pairing/")) {
+        const id = code.split(".")[0];
+        expect(socket.url()).toBe("wss://" + new URL(baseURL).host + "/api/browser/history-pairing/" + id + "/relay");
         socket.on("framesent", ({ payload }) => { if (typeof payload === "string") frames.push(payload); });
       }
     });
@@ -681,5 +779,153 @@ test("restores both history key versions through trusted pairing and a saved rec
     await trustedContext.close();
     await pairingContext.close();
     await recoveryContext.close();
+  }
+});
+
+test("group creation and invitation acceptance recover their saved state after lost responses", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  const founderContext = await browser.newContext({ baseURL });
+  const memberContext = await browser.newContext({ baseURL });
+  try {
+    await founderContext.routeWebSocket("**/api/browser/live", () => {});
+    await memberContext.routeWebSocket("**/api/browser/live", () => {});
+    const founder = await founderContext.newPage();
+    const member = await memberContext.newPage();
+    const founderId = await authenticate(founder, "startup-recovery", true);
+    const memberId = await authenticate(member, "startup-recovery");
+    const registrations: { url: string; body: string | null }[] = [];
+    await founder.route(/\/api\/groups\/[0-9a-f-]+$/, async (route) => {
+      const request = route.request();
+      if (request.method() !== "PUT") return route.continue();
+      registrations.push({ url: request.url(), body: request.postData() });
+      const id = request.url().split("/").at(-1)!;
+      const persisted = await storedRecord(founder, "group-chat-messages", "chat", founderId) as {
+        groups: { id: string; registered: boolean; roster: string[]; state: { epoch: number } }[];
+      };
+      expect(persisted.groups).toHaveLength(1);
+      expect(persisted.groups[0]).toMatchObject({ id, registered: false, roster: [founderId], state: { epoch: 0 } });
+      if (registrations.length === 1) {
+        expect((await route.fetch()).ok()).toBe(true);
+        return route.abort();
+      }
+      return route.continue();
+    });
+
+    await founder.getByLabel("Group name").fill("Persistent setup");
+    await founder.getByRole("button", { name: "Create group" }).click();
+    await expect(founder.getByRole("alert")).toBeVisible();
+    await founder.reload();
+    await expect(founder.getByText("Epoch 0", { exact: true })).toBeVisible();
+    expect(registrations).toEqual([registrations[0], registrations[0]]);
+
+    await founder.getByLabel("Device ID", { exact: true }).fill(memberId);
+    await founder.getByRole("button", { name: "Invite device" }).click();
+    await expect(founder.getByLabel("Device ID", { exact: true })).toHaveValue("");
+    await sync(member);
+    const offers: { id: string; body: string | null; init: Uint8Array; leaf: Uint8Array }[] = [];
+    await member.route("**/api/invitations/*/decision", async (route) => {
+      const request = route.request();
+      const id = request.url().split("/").at(-2)!;
+      const persisted = await storedRecord(member, "group-chat-messages", "chat", memberId) as {
+        groups: unknown[];
+        offers: Record<string, { init: Uint8Array; leaf: Uint8Array }>;
+      };
+      expect(persisted.groups).toHaveLength(0);
+      const offer = persisted.offers[id];
+      expect(offer).toBeDefined();
+      offers.push({ id, body: request.postData(), init: offer!.init, leaf: offer!.leaf });
+      if (offers.length === 2) expect((await route.fetch()).ok()).toBe(true);
+      await route.abort();
+    });
+    await member.getByRole("button", { name: "Accept invitation" }).click();
+    await expect(member.getByRole("alert")).toBeVisible();
+    await member.reload();
+    await member.getByRole("button", { name: "Accept invitation" }).click();
+    await expect(member.getByRole("alert")).toBeVisible();
+    expect(offers).toEqual([offers[0], offers[0]]);
+    await expect(member.getByLabel("Group", { exact: true })).toHaveCount(0);
+    await sync(founder);
+    await founder.getByRole("button", { name: "Enroll device" }).click();
+    await expect(founder.getByText("Epoch 1", { exact: true })).toBeVisible();
+    await member.reload();
+    await expect(member.getByText("Epoch 1", { exact: true })).toBeVisible();
+    expect(await member.getByLabel("Group", { exact: true }).inputValue()).toBe(
+      await founder.getByLabel("Group", { exact: true }).inputValue(),
+    );
+  } finally {
+    await founderContext.close();
+    await memberContext.close();
+  }
+});
+
+test("recovers a send rejected at the rotation boundary exactly once", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(60_000);
+  const founderContext = await browser.newContext({ baseURL });
+  const memberContext = await browser.newContext({ baseURL });
+  try {
+    await memberContext.routeWebSocket("**/api/browser/live", () => {});
+    const founder = await founderContext.newPage();
+    const member = await memberContext.newPage();
+    await authenticate(founder, "boundary-recovery", true);
+    const memberId = await authenticate(member, "boundary-recovery");
+    await joinPair(founder, member, memberId, "Boundary recovery");
+    const groupId = await founder.getByLabel("Group", { exact: true }).inputValue();
+    const path = "/api/groups/" + groupId + "/messages";
+    for (let index = 1; index <= 6; index++) {
+      await send(founder, "before boundary " + index);
+      await expect(founder.getByText("before boundary " + index, { exact: true })).toBeVisible();
+    }
+
+    const uploads: { id: string; packet: unknown }[] = [];
+    await memberContext.route("**" + path + "/*", async (route) => {
+      const request = route.request();
+      if (request.method() !== "PUT") return route.continue();
+      uploads.push({ id: request.url().split("/").at(-1)!, packet: request.postDataJSON() as unknown });
+      if (uploads.length === 1) {
+        await send(founder, "last slot");
+        await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+        const response = await route.fetch();
+        expect(response.status()).toBe(409);
+        expect(response.headers()["x-archive-rejection"]).toBe("epoch-closed");
+        return route.fulfill({ response });
+      }
+      if (uploads.length === 2) {
+        const response = await route.fetch();
+        expect(response.ok()).toBe(true);
+        const receipt = await response.json() as object;
+        return route.fulfill({ response, json: { ...receipt, message_id: uploads[0]!.id } });
+      }
+      return route.continue();
+    });
+
+    await send(member, "recover this message");
+    await expect(member.getByRole("alert")).toContainText("The epoch stopped accepting messages");
+    await expect(member.getByRole("button", { name: "Recover send" })).toHaveCount(0);
+    await member.reload();
+    await expect(member.getByText("Epoch 2", { exact: true })).toBeVisible();
+    const secondTab = await memberContext.newPage();
+    await secondTab.goto("/");
+    const recover = (page: Page) => page.getByRole("button", { name: "Recover send" });
+    await expect(recover(secondTab)).toBeEnabled();
+    await recover(member).click();
+    await expect(member.getByRole("alert")).toContainText("The message receipt did not match the saved send.");
+    expect((await savedGroup(member, memberId, groupId)).outbox).toEqual(uploads[1]);
+    expect(uploads[1]!.id).not.toBe(uploads[0]!.id);
+    expect(uploads[0]!.packet).toMatchObject({ epoch: 1 });
+    expect(uploads[1]!.packet).toMatchObject({ epoch: 2 });
+
+    await recover(secondTab).click();
+    await expect.poll(() => uploads.length).toBe(3);
+    expect(uploads[2]).toEqual(uploads[1]);
+    await expect(recover(secondTab)).toHaveCount(0);
+    await expect(secondTab.getByText("recover this message", { exact: true })).toHaveCount(1);
+    await expect(founder.getByText("recover this message", { exact: true })).toHaveCount(1);
+    const transcript = await founder.request.get(path + "/8");
+    expect(transcript.status()).toBe(200);
+    expect(await transcript.json()).toMatchObject({ message_id: uploads[1]!.id, transcript_index: 8, epoch: 2 });
+  } finally {
+    await founderContext.close();
+    await memberContext.close();
   }
 });

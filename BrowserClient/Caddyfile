@@ -1,0 +1,19 @@
+{
+	auto_https disable_redirects
+}
+
+https://{$BROWSER_SITE:localhost} {
+	encode zstd gzip
+	@api path /api /api/* /docs /docs/* /redoc /openapi.json
+	handle @api {
+		reverse_proxy api:8000
+	}
+	handle {
+		root * /srv
+		file_server
+	}
+}
+
+http://127.0.0.1:8080 {
+	respond /health 200
+}

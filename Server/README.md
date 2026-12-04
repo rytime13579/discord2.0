@@ -1,19 +1,10 @@
 # Chat server
 
-Start the PostgreSQL database, Alembic migration service, and FastAPI server
-with `docker compose up --build -d --wait` from the repository root. Follow
-the [root setup instructions](../README.md#start-the-server) to set the database
-passwords. The API and PostgreSQL ports are published on loopback by default.
-The migration service applies all revisions through Alembic head.
+Start the [HTTPS Compose stack](../README.md#start-the-https-stack) from the repository root. Caddy serves BrowserClient and sends API requests and WebSocket upgrades to FastAPI. PostgreSQL and FastAPI use only the Compose network. The migration service applies all Alembic revisions before FastAPI starts.
 
-To allow new accounts, set `SERVER_PUBLIC_SIGNUP_ENABLED=true` in `.env`.
-Set it to `false` to close signup and apply the change with
-`docker compose up -d api`. Existing accounts use their stored credentials.
-Use HTTPS for signup and bearer-token requests over a network.
+Set `SERVER_PUBLIC_SIGNUP_ENABLED=true` in `.env` to allow new accounts. Set it to `false` and run `docker compose up -d --wait` to close signup. Existing browser accounts use their stored credentials.
 
-Swagger UI lives at `http://127.0.0.1:8000/docs`. Use **Authorize** with an
-issued bearer token. `PUT /api/users/{user_id}` updates the caller's profile.
-`GET /api/users` includes peer addresses and registered signing keys.
+Swagger UI lives at `https://localhost:8443/docs` on the default stack. `PUT /api/users/{user_id}` updates the caller's profile. `GET /api/users` includes registered signing keys.
 
 ## Browser accounts
 

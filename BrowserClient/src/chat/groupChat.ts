@@ -28,13 +28,11 @@ interface Packet {
   ciphertext: string;
 }
 interface Receipt {
+  group_id: string;
   message_id: string;
   transcript_index: number;
-  epoch: number;
 }
-interface ArchivePacket extends Packet, Receipt {
-  group_id: string;
-}
+type ArchivePacket = Packet & Receipt;
 interface Batch {
   active_epoch: number;
   accepted: number;
@@ -212,28 +210,41 @@ export class GroupChat {
   async send(groupId: string, text: string): Promise<void> {
     await this.run(async (data, save) => {
       await this.syncData(data, save);
-      const group = this.find(data, groupId);
-      if (!group.state) throw new Error("Membership in this group has ended.");
-      const status = await this.drain(group, save);
-      const saved = group.state;
-      if (!saved) throw new Error("Membership in this group has ended.");
-      if (status.revoked_device_ids.length || status.active_epoch !== saved.epoch || status.accepted >= status.limit) {
-        throw new Error("Waiting for the group founder to advance the epoch.");
-      }
-      const { envelope, state } = this.security.encryptMessage(restore(saved), text);
-      const id = crypto.randomUUID();
-      group.outbox = { id, packet: {
-        epoch: envelope.epoch, ciphertext: base64(envelope.ciphertext), encrypted_sender_data: base64(envelope.encryptedSenderData),
-      } };
-      group.state = snapshot(state);
-      group.history.push({ id, sender: this.deviceId, text, epoch: state.epoch, index: null });
-      await save();
-      await this.flush(group, save);
-      if (group.history.find((item) => item.id === id)?.failed) {
-        throw new Error("The epoch stopped accepting messages before this send. Sync and try again.");
-      }
-      await this.syncGroup(group, save);
+      await this.sendText(this.find(data, groupId), text, save);
     });
+  }
+
+  async recoverSend(groupId: string, failedId: string): Promise<void> {
+    await this.run(async (data, save) => {
+      await this.syncData(data, save);
+      const group = this.find(data, groupId);
+      const failed = group.history.find((item) => item.id === failedId && item.failed && item.index === null);
+      if (failed) await this.sendText(group, failed.text, save, failed);
+    });
+  }
+
+  private async sendText(group: Group, text: string, save: Save, failed?: History): Promise<void> {
+    if (!group.state) throw new Error("Membership in this group has ended.");
+    const status = await this.drain(group, save);
+    const saved = group.state;
+    if (status.revoked_device_ids.length || status.active_epoch !== saved.epoch || status.accepted >= status.limit
+        || (failed && saved.epoch <= failed.epoch)) {
+      throw new Error("Waiting for the group founder to advance the epoch.");
+    }
+    const { envelope, state } = this.security.encryptMessage(restore(saved), text);
+    const id = crypto.randomUUID();
+    group.outbox = { id, packet: {
+      epoch: envelope.epoch, ciphertext: base64(envelope.ciphertext), encrypted_sender_data: base64(envelope.encryptedSenderData),
+    } };
+    group.state = snapshot(state);
+    if (failed) group.history = group.history.filter((item) => item !== failed);
+    group.history.push({ id, sender: this.deviceId, text, epoch: state.epoch, index: null });
+    await save();
+    await this.flush(group, save);
+    if (group.history.find((item) => item.id === id)?.failed) {
+      throw new Error("The epoch stopped accepting messages before this send. Sync to recover it.");
+    }
+    await this.syncGroup(group, save);
   }
 
   sync(): Promise<ChatView> {
@@ -319,6 +330,10 @@ export class GroupChat {
     if (!entry) throw new Error("Missing local outbox entry.");
     try {
       const receipt = await request<Receipt>(groupPath(group.id) + "/messages/" + id, "PUT", packet);
+      if (receipt.message_id !== id || receipt.group_id !== group.id
+          || !Number.isSafeInteger(receipt.transcript_index) || receipt.transcript_index < 1) {
+        throw new Error("The message receipt did not match the saved send.");
+      }
       entry.index = receipt.transcript_index;
       entry.accountSync = "pending";
     } catch (error) {

@@ -4,16 +4,9 @@ The browser client supports password accounts, device enrollment, and encrypted 
 
 ## Run the browser client
 
-Use Node.js 22.18 or newer. From `BrowserClient/`, run:
+Start the [HTTPS Compose stack](../README.md#start-the-https-stack) and open its public origin. For loopback, trust the local CA as described in the root setup instructions. Browser sessions use a host-only Secure cookie and expire after seven days by default. Set `SERVER_BROWSER_SESSION_SECONDS` on FastAPI to choose a shorter lifetime.
 
-```sh
-npm ci
-npm run dev
-```
-
-Start FastAPI and its database from the repository root with `docker compose up --build -d --wait`. Set `SERVER_BROWSER_ORIGIN=http://127.0.0.1:5173` in the Compose environment and enable `SERVER_PUBLIC_SIGNUP_ENABLED` to create accounts. Open `http://127.0.0.1:5173`. Vite proxies the browser's same-origin `/api` requests to FastAPI on port 8000. For a different local API address, set `BROWSER_CLIENT_API_URL` when starting Vite.
-
-Use HTTPS and a same-origin API proxy when hosting the browser build on a network. Forward WebSocket upgrades on `/api/browser/live` and preserve the browser's Origin header. Set `SERVER_BROWSER_ORIGIN` to the exact public origin. Browser sessions use a host-only Secure cookie and expire after seven days by default. Set `SERVER_BROWSER_SESSION_SECONDS` on FastAPI to choose a shorter lifetime.
+For frontend development, install locked dependencies with `npm ci` and use `npm run dev` from this directory. Set `BROWSER_CLIENT_API_URL` to a separately started development FastAPI server. The Vite proxy forwards the API and both WebSockets. Configure FastAPI's browser origin as `http://127.0.0.1:5173` for this loopback workflow.
 
 Use a separate browser profile to enroll a second device for the same account. Signing out clears the session and preserves the local device key for the next sign-in. Revocation blocks the device's sessions and removes it from the archive's retention requirements. Its groups pause uploads until the founder publishes a signed Remove Commit. Browser founders do this during sync. A revoked founder cannot sign a Remove Commit, so its group remains paused.
 
@@ -22,6 +15,8 @@ Create a group and invite the other browser using its device ID. In the invited 
 On reconnect, the browser drains each missed epoch before applying its closing Commit. It saves the updated ratchets and history before acknowledging the transition. A closed batch remains available until every eligible device has acknowledged it or been explicitly revoked. Signing out, closing the browser, and session expiration preserve that obligation. The browser keeps its personal history in IndexedDB after the server prunes the batch.
 
 While connected, the browser receives WebSocket hints after PostgreSQL commits group or personal-history changes. The hints trigger the same HTTP reconciliation used on reconnect and by **Sync chat**. Group envelopes, membership events, and acknowledgments travel through the durable HTTP endpoints.
+
+If the server rejects a pending send because its epoch closed, sync to the next epoch and use **Recover send** beside that message. The browser saves the replacement before retrying upload and shows one confirmed message after recovery.
 
 In PowerShell environments that block script execution, use `npm.cmd` and `npx.cmd` for the commands below.
 
@@ -37,9 +32,9 @@ npx tsc --noEmit --pretty false
 npm test
 ```
 
-On systems that already have Chromium or Edge installed, set `BROWSER_CLIENT_CHROMIUM_PATH` to its executable path to use it for the test run. `npm test` builds the production bundle and serves it on a dynamically assigned loopback port for the Playwright smoke tests. Run `python run_all_tests.py` from the repository root for all Python, PostgreSQL, TypeScript, browser, and interoperability checks. The runner also launches the built app against a disposable PostgreSQL-backed FastAPI process to test browser authentication, encrypted group chat, offline catch-up, and retention.
+On systems that already have Chromium or Edge installed, set `BROWSER_CLIENT_CHROMIUM_PATH` to its executable path to use it for the test run. `npm test` builds the production bundle and serves it on a dynamically assigned loopback port for the Playwright smoke tests. Run `python run_all_tests.py` from the repository root for all Python, PostgreSQL, TypeScript, browser, and interoperability checks. The runner also starts the production HTTPS Compose stack with a disposable PostgreSQL database to test browser authentication, live delivery, offline catch-up, retention, and history recovery.
 
-See the [desktop client cutover inventory](CUTOVER.md) for the routes, persistence, and coverage that still rely on the Python client.
+See the [desktop recovery guide](CUTOVER.md) for accessing data saved by the old desktop app.
 
 ## Personal history
 

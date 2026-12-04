@@ -14,7 +14,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
 PYTEST = (sys.executable, "-m", "pytest", "-q", "-ra")
-LOCAL_SUITES = ("tests", "Client/tests", "SecurityPY/tests")
+LOCAL_SUITES = ("tests", "SecurityPY/tests")
 DATABASE_SUITES = ("Server/tests",)
 BROWSER_INTEGRATION_SUITE = (sys.executable, "-m", "BrowserClient.tests.serve_auth")
 
@@ -50,7 +50,7 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
         env_file = Path(directory) / "test.env"
         _ = env_file.write_text("", encoding="utf-8")
         override = Path(directory) / "ports.yaml"
-        _ = override.write_text('services:\n  db:\n    ports: !override ["127.0.0.1::5432"]\n', encoding="utf-8")
+        _ = override.write_text('services:\n  db:\n    ports: ["127.0.0.1::5432"]\n', encoding="utf-8")
         command = [
             "docker", "compose", "--project-directory", str(ROOT), "--env-file", str(env_file),
             "--project-name", project, "-f", str(ROOT / "compose.yaml"), "-f", str(override),
@@ -85,10 +85,7 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
             app_url = f"postgresql+psycopg://chat_demo_app:{docker_env['CHAT_APP_PASSWORD']}@{address}"
             live_env = dict(env, RUN_POSTGRES_TESTS="1", SERVER_DATABASE_URL=f"{app_url}/chat_demo",
                             SERVER_MIGRATION_TEST_URL=f"{app_url}/chat_demo_migration_test")
-            passed = all([
-                check("Server tests with PostgreSQL", [*PYTEST, *DATABASE_SUITES], live_env),
-                check("BrowserClient integration with PostgreSQL", BROWSER_INTEGRATION_SUITE, live_env),
-            ])
+            passed = check("Server tests with PostgreSQL", [*PYTEST, *DATABASE_SUITES], live_env)
         finally:
             if started:
                 try:
@@ -97,7 +94,6 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
                     print(f"Cleanup failed for the test project {project}: {error}", file=sys.stderr, flush=True)
                     cleaned = False
         if blocked:
-            print("BLOCKED: BrowserClient integration tests require the PostgreSQL test database.", file=sys.stderr)
             _ = check("Server tests without PostgreSQL", [*PYTEST, *DATABASE_SUITES], env)
         return passed and cleaned
 
@@ -129,8 +125,9 @@ def main() -> int:
                 "SERVER_BROWSER_ORIGIN", "SERVER_BROWSER_SESSION_SECONDS"):
         _ = env.pop(key, None)
     results = [
-        check("runner, Client and SecurityPY tests", [*PYTEST, *LOCAL_SUITES], env),
+        check("runner and SecurityPY tests", [*PYTEST, *LOCAL_SUITES], env),
         run_database_suites(env),
+        check("BrowserClient integration over HTTPS with PostgreSQL", BROWSER_INTEGRATION_SUITE, env),
         run_web_suites(env),
         check("repository-wide BasedPyright", [sys.executable, "-m", "basedpyright", "--pythonpath", sys.executable], env),
     ]

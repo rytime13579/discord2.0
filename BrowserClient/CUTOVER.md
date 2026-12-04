@@ -1,48 +1,61 @@
-# Desktop client cutover inventory
+# Recover desktop data after cutover
 
-The Python desktop startup path is `python -m Client.client_runner`. It creates a `ClientBackend` around the HTTP API client, identity service, and SQLite store, then connects it to Tkinter and to an inbound peer WebSocket listener. FastAPI routes and the PostgreSQL migrations have no production dependency on `Client/`. Public key-package verification stays with `SecurityPY.ServerSecurity`.
+The browser starts with a password account and a separately enrolled signing
+identity. Create browser groups and invite the new device IDs for future
+messages. The cutover preserves existing PostgreSQL records and does not
+convert desktop accounts, pending sends, live group keys, or plaintext
+history into browser accounts or browser personal history.
 
-Browser password accounts now enroll separate device principals through `/api/browser`. The existing protocol fields named `user_id` continue to name one signing identity. Browser sessions reach these routes only after binding to a device, so membership leaves, invitation package credentials, and inbox acknowledgements remain per device even when two devices share a login. Existing signed desktop registration and bearer credentials retain their original identifiers.
+## Preserve existing desktop data
 
-Enrollment publishes a device's directory package. Accepting an invitation still requires a fresh package reserved to that invitation. A browser account with multiple devices can add them as separate group leaves through the ordinary per-device invitation flow.
+Keep a private backup of every directory formerly passed as the desktop
+data directory. Stop the desktop process before copying the directory so
+the snapshot includes any SQLite journal files. Each `client.sqlite` can
+contain the account signing key and bearer credential, pending invitation
+keys, group and ratchet state, unsent messages, and local plaintext history.
+Keep the original backup unchanged.
 
-## API and synchronization
+The last checkout with the full desktop runtime is pinned in the
+[`544c3e0` recovery checkout](https://github.com/rytime13579/discord2.0/tree/544c3e004f5e44e7511c41afe63da2a2c0876164).
+Create a detached worktree from a full clone so recovery can use a copy of
+the saved data without switching the browser deployment:
 
-| Client area | Desktop contract | Browser implementation or remaining work |
-| --- | --- | --- |
-| Identity and discovery | Desktop clients use signed registration, a pinned device identity, and bearer credentials. | Browsers enroll signing identities through cookie sessions, pin signing keys from the directory, and reach FastAPI through a same-origin proxy. |
-| Groups and invitations | Desktop clients register groups and create, decide, and claim invitations through the group and invitation routes. | Browsers use the same routes and accept invitations with a fresh key package stored locally until the Welcome is applied. |
-| Membership | Desktop clients publish epoch rosters and read and acknowledge deliveries through the membership inbox. | Browsers use the versioned Commit and Welcome encodings, stage publications in IndexedDB, and apply each transition before acknowledging. |
-| Archive | Desktop clients upload encrypted messages and use the transcript, status, and indexed retrieval endpoints. | Browsers use the same archive upload contract and fetch ordered epoch batches for catch-up. The browser retries an uncertain upload with its saved envelope. A definitive rejection when the epoch closes leaves a failed entry for manual resend. |
-| Live hints | `Client/networking/chat_live.py` listens for bounded `sync:<group-id>` notifications at the advertised peer URL. The authenticated HTTP archive and membership inbox remain authoritative. Startup and periodic reconciliation recover missed hints. | Browsers open an authenticated WebSocket for device-scoped hints sent after PostgreSQL commits. On reconnect they reconcile through the archive and inbox. |
+```sh
+git worktree add --detach ../discord2-desktop-recovery 544c3e004f5e44e7511c41afe63da2a2c0876164
+```
 
-## Persisted client state
+That checkout's desktop guide lists its dependencies and options. Use a
+copied data directory and keep the backup available until recovery is
+complete. The old desktop software and data formats are available at that
+commit for recovery.
 
-`Client/storage/state_store.py` owns `client.sqlite`, currently schema version 6. The browser stores device keys, ratchets, local history, and pending deliveries in IndexedDB. Account-scoped personal history has its own encrypted PostgreSQL archive and key backup.
+## Read previously saved messages offline
 
-- `local_identity` holds the user ID, display name, raw signing private key, and optional bearer token. `local_group` stores pending or confirmed genesis snapshots.
-- `local_invitation_package` binds public and private package material to an invitation. The corresponding private package must survive until the Welcome is applied.
-- `applied_membership`, `staged_membership`, and `applied_membership_delivery` preserve roster, epoch, staged publication and state, delivery deduplication, and acknowledgement recovery.
-- `chat_epoch` keeps private epoch and ratchet snapshots. `chat_entry` holds local plaintext plus encrypted envelope fields, transcript indexes, and pending or replacement send records.
+Python's SQLite module can read the locally saved message rows from a
+schema 5 or 6 desktop database, including pending rows with no transcript
+index. The command opens the database read-only and prints plaintext JSON
+lines. Run it locally against the copied database in a private terminal:
 
-PostgreSQL stores the directory, bearer authorization data, public packages, group and invitation records, membership deliveries, and encrypted archive. Keep those server contracts available to both clients during migration.
+```sh
+python - /path/to/copied/client.sqlite <<'PY'
+import json
+import sqlite3
+import sys
+from pathlib import Path
 
-## Milestones 1–5 audit
+uri = Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+with sqlite3.connect(uri, uri=True) as db:
+    db.row_factory = sqlite3.Row
+    for message in db.execute("""
+        SELECT gid AS group_id, mid AS message_id, sender, epoch,
+               idx AS transcript_index, body
+        FROM chat_entry
+        ORDER BY gid, idx IS NULL, idx, mid
+    """):
+        print(json.dumps(dict(message), ensure_ascii=False))
+PY
+```
 
-The audit started on `browser-client` at `c53975e5895bee093e423f2b6d76f4eb52c71318`. The fetched GitHub tip matched the clean local checkout and contained delivery retention commit `bee62c2` and personal history commit `c53975e`.
-
-| Milestone | Coverage in the root runner |
-| --- | --- |
-| 1 · Browser scaffold | Production Vite build and Chromium smoke tests, including startup without the required browser cryptography. |
-| 2 · Sessions and devices | Chromium and FastAPI tests cover sign-in across reload, expiration, renewal, separate devices, revocation, and public key-package verification. |
-| 3 · Encrypted group chat | Two browser accounts invite and enroll, exchange ciphertext in both directions, and reopen local history. The browser tests inspect the saved outbox before upload, exercise duplicate deliveries and concurrent tabs, and retry a membership publication after a lost response. |
-| 4 · Catch-up and retention | Browser and PostgreSQL tests cover two missed rotations, durable state before acknowledgment, lost acknowledgments, the last eligible device, later enrollment, and revocation. |
-| 5 · Personal history | Browser and PostgreSQL tests cover account isolation, upload retries, concurrent key backup updates, and restoring two key versions after group pruning. The browser test also verifies that history can sync during a group archive failure. |
-
-## Cutover decisions
-
-- Decide whether to import Python-local history into the browser's encrypted account history or keep it available through the desktop client. An import needs an explicit mapping from desktop identities and groups to browser accounts.
-- Decide how to handle groups whose founder device has been revoked. The current protocol pauses those groups because a founder signature is required to advance the epoch.
-- Before removing `Client/`, relocate the Python membership codecs used by `SecurityTS/tests/api_interop.py` and replace the identity fixture imports used by the server tests.
-
-The root README, `Client/README.md`, `Client/run_tests.py`, Python client dependency installation, and the root test runner reference the desktop entry point. Update these after the browser workflows and migration path pass their replacements.
+Only messages already saved in this SQLite file are available through the
+query. Browser history recovery secrets and trusted-browser pairing apply
+to backups previously created by BrowserClient.

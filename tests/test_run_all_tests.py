@@ -9,7 +9,8 @@ import run_all_tests as runner
 
 @pytest.mark.parametrize(
     "failure",
-    [None, "repository-wide BasedPyright", "BrowserClient production browser tests", "SecurityTS Python interoperability"],
+    [None, "repository-wide BasedPyright", "BrowserClient production browser tests", "SecurityTS Python interoperability",
+     "BrowserClient integration over HTTPS with PostgreSQL"],
 )
 def test_main_selects_all_suites_and_propagates_failure(
     monkeypatch: pytest.MonkeyPatch, failure: str | None,
@@ -36,8 +37,9 @@ def test_main_selects_all_suites_and_propagates_failure(
     monkeypatch.setattr(runner, "run_database_suites", database_suites)
     assert runner.main() == (0 if failure is None else 1)
     assert commands == [
-        ((*runner.PYTEST, "tests", "Client/tests", "SecurityPY/tests"), runner.ROOT),
+        ((*runner.PYTEST, "tests", "SecurityPY/tests"), runner.ROOT),
         ((*runner.PYTEST, "Server/tests"), runner.ROOT),
+        (runner.BROWSER_INTEGRATION_SUITE, runner.ROOT),
         (("npm", "test"), runner.ROOT / "BrowserClient"),
         (("npm", "run", "typecheck"), runner.ROOT / "BrowserClient"),
         (("npm", "test"), runner.ROOT / "SecurityTS"),
@@ -59,16 +61,79 @@ def test_missing_npm_reports_required_web_suites_blocked(
     assert "BLOCKED: BrowserClient and SecurityTS checks require npm on PATH." in capsys.readouterr().err
 
 
-def test_live_browser_runner_rejects_a_non_test_database(monkeypatch: pytest.MonkeyPatch) -> None:
-    from BrowserClient.tests.serve_auth import main
+@pytest.mark.parametrize("failure", [None, "startup", "exposed db", "browser", "cleanup"])
+def test_https_browser_runner_owns_its_deployment(monkeypatch: pytest.MonkeyPatch, failure: str | None) -> None:
+    from subprocess import CompletedProcess
 
-    monkeypatch.setenv("RUN_POSTGRES_TESTS", "1")
-    monkeypatch.setenv("SERVER_MIGRATION_TEST_URL", "postgresql+psycopg://unused/chat_demo")
-    with pytest.raises(RuntimeError, match="disposable migration test database"):
-        _ = main()
+    from BrowserClient.tests import serve_auth
+
+    phases: list[str] = []
+
+    def compose(command: Sequence[str], env: Mapping[str, str], *, capture: bool = False, timeout: int = 30) -> str:
+        assert env["COMPOSE_PROJECT_NAME"].startswith("group-chat-browser-tests-")
+        assert env["CHAT_APP_PASSWORD"] != "developer-password"
+        assert env["SERVER_BROWSER_ORIGIN"] == "https://localhost:" + env["BROWSER_HTTPS_PORT"]
+        assert Path(command[command.index("--env-file") + 1]).read_text() == ""
+        assert timeout >= 30
+        if "up" in command:
+            assert "--build" in command and "--wait" in command
+            phases.append("startup")
+            if failure == "startup":
+                raise CalledProcessError(2, "compose up")
+        elif "ps" in command:
+            assert capture
+            service = command[-1]
+            phases.append(service)
+            return "127.0.0.1:15432->5432/tcp" if failure == "exposed db" and service == "db" else ""
+        elif "exec" in command:
+            assert capture and command[-1] == "/data/caddy/pki/authorities/local/root.crt"
+            phases.append("ca")
+            return "test CA"
+        else:
+            assert command[-2:] == ["down", "--volumes"]
+            phases.append("cleanup")
+            if failure == "cleanup":
+                raise CalledProcessError(2, "compose down")
+        return ""
+
+    def verify_https(port: int, ca: Path) -> str:
+        phases.append("tls")
+        assert port == 45124
+        assert ca.read_text() == "test CA\n"
+        return "test fingerprint"
+
+    def run(command: Sequence[str], *, cwd: Path, check: bool, env: Mapping[str, str]) -> CompletedProcess[bytes]:
+        assert tuple(command) == ("npm", "run", "test:auth")
+        assert cwd == serve_auth.BROWSER and not check
+        assert env["BROWSER_CLIENT_AUTH_URL"] == env["SERVER_BROWSER_ORIGIN"]
+        assert env["BROWSER_CLIENT_TEST_CERT_KEY"] == "test fingerprint"
+        assert Path(env["NODE_EXTRA_CA_CERTS"]).read_text() == "test CA\n"
+        phases.append("browser")
+        return CompletedProcess(command, 2 if failure == "browser" else 0)
+
+    def find_npm(_name: str) -> str:
+        return "npm"
+
+    monkeypatch.setenv("CHAT_APP_PASSWORD", "developer-password")
+    monkeypatch.setattr(serve_auth, "which", find_npm)
+    monkeypatch.setattr(serve_auth, "test_port", lambda: 45124)
+    monkeypatch.setattr(serve_auth, "compose", compose)
+    monkeypatch.setattr(serve_auth, "verify_https", verify_https)
+    monkeypatch.setattr(serve_auth, "run", run)
+    if failure in {"startup", "cleanup"}:
+        with pytest.raises(CalledProcessError):
+            _ = serve_auth.main()
+    elif failure == "exposed db":
+        with pytest.raises(RuntimeError, match="must keep db private"):
+            _ = serve_auth.main()
+    else:
+        assert serve_auth.main() == (2 if failure == "browser" else 0)
+    assert phases == (["startup", "cleanup"] if failure == "startup" else
+                      ["startup", "db", "cleanup"] if failure == "exposed db" else
+                      ["startup", "db", "api", "ca", "tls", "browser", "cleanup"])
 
 
-@pytest.mark.parametrize("failure", [None, "test", "browser", "startup", "cleanup"])
+@pytest.mark.parametrize("failure", [None, "test", "startup", "cleanup"])
 def test_database_readiness_and_cleanup(
     monkeypatch: pytest.MonkeyPatch, failure: str | None,
 ) -> None:
@@ -108,11 +173,6 @@ def test_database_readiness_and_cleanup(
         return ""
 
     def check(_label: str, command: Sequence[str], env: Mapping[str, str]) -> bool:
-        if tuple(command) == runner.BROWSER_INTEGRATION_SUITE:
-            assert env["RUN_POSTGRES_TESTS"] == "1"
-            assert env["SERVER_MIGRATION_TEST_URL"].endswith("@127.0.0.1:45123/chat_demo_migration_test")
-            phases.append("browser")
-            return failure != "browser"
         assert tuple(command[-1:]) == runner.DATABASE_SUITES
         if env["RUN_POSTGRES_TESTS"] == "1":
             assert env["SERVER_DATABASE_URL"].endswith("@127.0.0.1:45123/chat_demo")
@@ -130,7 +190,7 @@ def test_database_readiness_and_cleanup(
     assert len(set(project_names)) == 1
     assert all(not path.exists() for path in temp_paths)
     assert phases == (["startup", "cleanup", "fallback"] if failure == "startup"
-                      else ["startup", "port", "database", "test", "browser", "cleanup"])
+                      else ["startup", "port", "database", "test", "cleanup"])
 
 
 def test_missing_docker_reports_required_live_suites_blocked(

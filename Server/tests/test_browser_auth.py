@@ -9,8 +9,8 @@ from pydantic import TypeAdapter
 from sqlalchemy import Engine, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from Client.membership.membership_codec import encode_commit, encode_welcome
 from SecurityPY import ClientSecurity, TrustedIdentity
+from SecurityPY.tests.membership_wire import encode_commit, encode_welcome
 from Server.core import dependencies
 from Server.core.config import get_settings
 from Server.main import app

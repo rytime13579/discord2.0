@@ -150,6 +150,11 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
               {group.history.map((entry) => (
                 <li key={entry.id}><strong>{entry.sender === session.device_id ? "You" : entry.sender}</strong>{" "}
                   <span>{entry.text}</span>{entry.failed ? " (not sent)" : entry.index === null ? " (pending)" : ""}
+                  {entry.failed && group.epoch !== null && group.epoch > entry.epoch && (
+                    <button type="button" onClick={() => void perform((service) => service.recoverSend(group.id, entry.id))}>
+                      Recover send
+                    </button>
+                  )}
                 </li>
               ))}
             </ol>

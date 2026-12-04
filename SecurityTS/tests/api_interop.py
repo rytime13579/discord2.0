@@ -8,7 +8,6 @@ from typing import cast
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from Client.membership.membership_codec import decode_commit, decode_welcome, encode_commit, encode_welcome
 from SecurityPY import (
     AddMemberResult,
     ApplicationMessage,
@@ -19,6 +18,7 @@ from SecurityPY import (
     ServerSecurity,
     TrustedIdentity,
 )
+from SecurityPY.tests.membership_wire import decode_commit, decode_welcome, encode_commit, encode_welcome
 
 
 def document(value: object) -> dict[str, object]:

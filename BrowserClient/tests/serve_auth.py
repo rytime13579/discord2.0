@@ -36,7 +36,7 @@ def main() -> int:
         listener.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{listener.getsockname()[1]}"
         os.environ.update(SERVER_DATABASE_URL=database, SERVER_BROWSER_ORIGIN=origin, SERVER_PUBLIC_SIGNUP_ENABLED="true",
-                          SERVER_BROWSER_SESSION_SECONDS="8")
+                          SERVER_BROWSER_SESSION_SECONDS="30")
         command.upgrade(Config(str(ROOT / "Server" / "alembic.ini")), "head")
         app.mount("/", StaticFiles(directory=BROWSER / "dist", html=True))
         server = Server(UvicornConfig(app, log_level="warning"))

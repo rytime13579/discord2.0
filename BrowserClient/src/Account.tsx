@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
+import { GroupChatPanel } from "./GroupChatPanel";
 import {
   authenticate, BrowserAuthError, enrollBrowser, getSession, listDevices, renewSession, revokeDevice, signOut,
 } from "./chat/browserAuth";
@@ -93,6 +94,7 @@ export function Account() {
               </li>
             ))}
           </ul>
+          <GroupChatPanel key={session.device_id} session={session} />
         </>
       ) : (
         <form onSubmit={submit}>

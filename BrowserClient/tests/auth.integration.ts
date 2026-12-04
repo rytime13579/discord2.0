@@ -59,9 +59,104 @@ test("profiles share an account and keep separate identities across reload, rene
 });
 
 test("expired browser sessions require password sign-in and preserve local enrollment", async ({ page }) => {
+  test.setTimeout(50_000);
   const deviceId = await authenticate(page, "expiring-account", true);
-  await expect.poll(async () => (await page.request.get("/api/browser/session")).status(), { timeout: 15_000 }).toBe(401);
+  await expect.poll(async () => (await page.request.get("/api/browser/session")).status(), { timeout: 40_000 }).toBe(401);
   await page.reload();
   await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
   expect(await authenticate(page, "expiring-account")).toBe(deviceId);
+});
+
+async function sync(page: Page) {
+  await page.getByRole("button", { name: "Sync chat" }).click();
+  await expect(page.getByRole("button", { name: "Sync chat" })).toBeEnabled();
+}
+
+async function send(page: Page, text: string) {
+  await page.getByLabel("Message", { exact: true }).fill(text);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+}
+
+async function joinPair(founder: Page, member: Page, device: string, name: string) {
+  await founder.getByLabel("Group name").fill(name);
+  await founder.getByRole("button", { name: "Create group" }).click();
+  await founder.getByLabel("Device ID", { exact: true }).fill(device);
+  await founder.getByRole("button", { name: "Invite device" }).click();
+  await expect(founder.getByLabel("Device ID", { exact: true })).toHaveValue("");
+  await sync(member);
+  await member.getByRole("button", { name: "Accept invitation" }).click();
+  await expect(member.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
+  await sync(founder);
+  await founder.getByRole("button", { name: "Enroll device" }).click();
+  await expect(founder.getByText("Epoch 1", { exact: true })).toBeVisible();
+  await sync(member);
+  await expect(member.getByText("Epoch 1", { exact: true })).toBeVisible();
+}
+
+test("browser group chat persists ratchets, reuses the encrypted outbox and excludes removed devices", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  const first = await browser.newContext({ baseURL });
+  const second = await browser.newContext({ baseURL });
+  try {
+    const founder = await first.newPage();
+    const member = await second.newPage();
+    await authenticate(founder, "chat-pair", true);
+    const device = await authenticate(member, "chat-pair");
+    await joinPair(founder, member, device, "Encrypted test room");
+    const groupId = await founder.getByLabel("Group", { exact: true }).inputValue();
+    const uploads: { url: string; body: string | null }[] = [];
+    await first.route("**/messages/*", async (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      uploads.push({ url: route.request().url(), body: route.request().postData() });
+      if (uploads.length !== 1) return route.continue();
+      const accepted = await route.fetch();
+      expect(accepted.ok()).toBe(true);
+      await route.abort();
+    });
+    await send(founder, "first encrypted message");
+    await expect(founder.getByRole("alert")).toBeVisible();
+    await founder.reload();
+    await expect(founder.getByText("first encrypted message", { exact: true })).toBeVisible();
+    expect(uploads).toHaveLength(2);
+    expect(uploads[1]).toEqual(uploads[0]);
+    expect(uploads[0]?.body).not.toContain("first encrypted message");
+    expect(JSON.parse(uploads[0]!.body!)).toEqual({
+      epoch: 1, encrypted_sender_data: expect.any(String), ciphertext: expect.any(String),
+    });
+
+    const follower = await first.newPage();
+    await follower.goto("/");
+    await expect(follower.getByText("first encrypted message", { exact: true })).toBeVisible();
+    await Promise.all([send(founder, "first tab"), send(follower, "second tab")]);
+    await expect(founder.getByLabel("Message", { exact: true })).toHaveValue("");
+    await expect(follower.getByLabel("Message", { exact: true })).toHaveValue("");
+    const transcript = "**/api/groups/" + groupId + "/messages";
+    await member.route(transcript, async (route) => {
+      const response = await route.fetch();
+      const entries = await response.json() as unknown[];
+      await route.fulfill({ response, json: [...entries, ...entries].reverse() });
+    });
+    await member.reload();
+    for (const value of ["first encrypted message", "first tab", "second tab"]) {
+      await expect(member.getByText(value, { exact: true })).toHaveCount(1);
+    }
+    await send(member, "encrypted answer");
+    await expect(member.getByText("encrypted answer", { exact: true })).toBeVisible();
+    await sync(founder);
+    await expect(founder.getByText("encrypted answer", { exact: true })).toBeVisible();
+
+    await founder.getByRole("button", { name: "Remove device" }).click();
+    await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+    const removal = await member.request.get("/api/membership-inbox");
+    expect(await removal.json()).toMatchObject([{ kind: "removed", epoch: 2, payload: "" }]);
+    await send(founder, "after removal");
+    await sync(member);
+    await expect(member.getByText("Membership ended")).toBeVisible();
+    await expect(member.getByText("encrypted answer", { exact: true })).toBeVisible();
+    await expect(member.getByText("after removal", { exact: true })).toHaveCount(0);
+    expect((await member.request.get("/api/groups/" + groupId + "/messages")).status()).toBe(403);
+  } finally {
+    await first.close();
+    await second.close();
+  }
 });

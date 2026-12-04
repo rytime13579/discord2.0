@@ -1,0 +1,121 @@
+import { useEffect, useState } from "react";
+import type { FormEvent } from "react";
+import { GroupChat } from "./chat/groupChat";
+import type { ChatView } from "./chat/groupChat";
+import type { BrowserSession } from "./chat/browserAuth";
+
+export function GroupChatPanel({ session }: { session: BrowserSession }) {
+  const [chat, setChat] = useState<GroupChat>();
+  const [view, setView] = useState<ChatView>({ groups: [], invitations: [] });
+  const [selected, select] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let mounted = true;
+    void GroupChat.open(session).then(async (service) => {
+      if (!mounted) return;
+      setChat(service);
+      const next = await service.sync();
+      if (mounted) setView(next);
+    }).catch((problem: unknown) => {
+      if (mounted) setError(problem instanceof Error ? problem.message : "Could not open chat.");
+    });
+    return () => { mounted = false; };
+  }, [session]);
+
+  async function perform(action: (service: GroupChat) => Promise<void>) {
+    if (!chat) return;
+    setBusy(true);
+    setError("");
+    try {
+      await action(chat);
+      setView(await chat.sync());
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : "The chat request failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>, field: string, action: (service: GroupChat, value: string) => Promise<void>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const value = String(new FormData(form).get(field)).trim();
+    if (value) void perform(async (service) => {
+      await action(service, value);
+      form.reset();
+    });
+  }
+
+  const group = view.groups.find((item) => item.id === selected) ?? view.groups[0];
+  return (
+    <section aria-label="Chat">
+      <h2>Groups</h2>
+      {error && <p role="alert">{error}</p>}
+      <fieldset disabled={!chat || busy}>
+        <button onClick={() => void perform(async () => {})}>Sync chat</button>
+        <form onSubmit={(event) => submit(event, "group", (service, name) => service.create(name))}>
+          <label>Group name <input name="group" required /></label>
+          <button>Create group</button>
+        </form>
+        {view.invitations.some((item) => ["pending", "accepted", "claimed"].includes(item.status)) && (
+          <ul aria-label="Invitations">
+            {view.invitations.map((item) => {
+              if (item.status === "pending" && item.invitee_user_id === session.device_id) {
+                return <li key={item.invitation_id}>{item.group_name}{" "}
+                  <button onClick={() => void perform((service) => service.accept(item.invitation_id))}>Accept invitation</button>
+                </li>;
+              }
+              if (["accepted", "claimed"].includes(item.status) && item.inviter_user_id === session.device_id) {
+                return <li key={item.invitation_id}>{item.group_name}{" "}
+                  <button onClick={() => void perform((service) => service.enroll(item))}>Enroll device</button>
+                </li>;
+              }
+              return null;
+            })}
+          </ul>
+        )}
+        {view.groups.length > 0 && (
+          <label>Group <select aria-label="Group" value={group?.id ?? ""} onChange={(event) => select(event.target.value)}>
+            {view.groups.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select></label>
+        )}
+        {group && (
+          <>
+            <h3>{group.name}</h3>
+            <p>{group.epoch === null ? "Membership ended" : "Epoch " + group.epoch}</p>
+            <ol aria-label="Messages">
+              {group.history.map((entry) => (
+                <li key={entry.id}><strong>{entry.sender === session.device_id ? "You" : entry.sender}</strong>{" "}
+                  <span>{entry.text}</span>{entry.failed ? " (not sent)" : entry.index === null ? " (pending)" : ""}
+                </li>
+              ))}
+            </ol>
+            {group.epoch !== null && (
+              <form onSubmit={(event) => submit(event, "message", (service, value) => service.send(group.id, value))}>
+                <label>Message <input name="message" required /></label>
+                <button>Send</button>
+              </form>
+            )}
+            {group.founder && (
+              <>
+                <form onSubmit={(event) => submit(event, "device", (service, value) => service.invite(group.id, value))}>
+                  <label>Device ID <input name="device" required /></label>
+                  <button>Invite device</button>
+                </form>
+                <ul aria-label="Group devices">
+                  {group.members.filter((id) => id !== session.device_id).map((id) => (
+                    <li key={id}>{id}{" "}
+                      <button onClick={() => void perform((service) => service.remove(group.id, id))}>Remove device</button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </>
+        )}
+      </fieldset>
+    </section>
+  );
+}

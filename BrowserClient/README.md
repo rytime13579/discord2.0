@@ -1,6 +1,6 @@
 # BrowserClient
 
-The browser client supports password accounts and device enrollment. It keeps each account's signing seed and private key package in IndexedDB. The headless security entry point is [chatService.ts](src/chat/chatService.ts).
+The browser client supports password accounts, device enrollment, and encrypted group chat. It keeps signing keys, private group state, pending sends, and personal message history in IndexedDB. The chat service uses the public SecurityTS API.
 
 ## Run the browser client
 
@@ -16,6 +16,8 @@ Start FastAPI and its database from the repository root with `docker compose up 
 Use HTTPS and a same-origin API proxy when hosting the browser build on a network. Set `SERVER_BROWSER_ORIGIN` to the exact public origin. Browser sessions use a host-only Secure cookie and expire after seven days by default. Set `SERVER_BROWSER_SESSION_SECONDS` on FastAPI to choose a shorter lifetime.
 
 Use a separate browser profile to enroll a second device for the same account. Signing out clears the session and preserves the local device key for the next sign-in. Revoking a device blocks its sessions and its key from enrolling again. If the device already belongs to a group, the founder must also publish a Remove Commit to exclude it from later epoch secrets.
+
+Create a group and invite the other browser using its device ID. In the invited profile, use **Sync chat** and accept the invitation. In the founder profile, sync and select **Enroll device**. Sync again in the invited profile to apply the Welcome. Opening the app or choosing **Sync chat** receives new messages and retries any pending send using its saved envelope.
 
 In PowerShell environments that block script execution, use `npm.cmd` and `npx.cmd` for the commands below.
 

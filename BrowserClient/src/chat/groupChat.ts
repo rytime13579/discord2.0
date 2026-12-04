@@ -1,0 +1,391 @@
+import { PrivateKeyPackage } from "discord2-security-ts";
+import type { ClientSecurity, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
+import { BrowserAuthError, loadDeviceSecurity, request } from "./browserAuth";
+import type { BrowserSession } from "./browserAuth";
+import { restore, snapshot, withChatStore } from "./chatStore";
+import { base64, decodeCommit, decodePackage, decodeWelcome, encodeCommit, encodePackage, encodeWelcome, unbase64 } from "./membershipCodec";
+
+type Roster = (string | null)[];
+type DeliveryKind = "welcome" | "removed" | "rotation" | "commit";
+interface Delivery {
+  delivery_id: string;
+  recipient_user_id: string;
+  kind: DeliveryKind;
+  payload: string;
+}
+interface InboxItem extends Delivery {
+  group_id: string;
+  group_name: string;
+  founder_user_id: string;
+  epoch: number;
+  leaf_user_ids: Roster;
+  package_id: string | null;
+}
+interface Packet {
+  epoch: number;
+  encrypted_sender_data: string;
+  ciphertext: string;
+}
+interface Receipt {
+  message_id: string;
+  transcript_index: number;
+  epoch: number;
+}
+interface ArchivePacket extends Packet, Receipt {
+  group_id: string;
+}
+interface History {
+  id: string;
+  sender: string;
+  text: string;
+  epoch: number;
+  index: number | null;
+  failed?: true;
+}
+interface Publication {
+  next: ReturnType<typeof snapshot>;
+  body: {
+    member_user_ids: string[];
+    invitation_id: string | null;
+    previous_message_count: number;
+    membership: { leaf_user_ids: Roster; deliveries: Delivery[] };
+  };
+}
+interface Group {
+  id: string;
+  name: string;
+  roster: Roster;
+  state: ReturnType<typeof snapshot> | null;
+  registered: boolean;
+  history: History[];
+  outbox: { id: string; packet: Packet } | null;
+  publication: Publication | null;
+}
+interface Invitation {
+  invitation_id: string;
+  group_id: string;
+  group_name: string;
+  inviter_user_id: string;
+  invitee_user_id: string;
+  status: "pending" | "accepted" | "claimed" | "completed" | "expired" | "declined";
+}
+interface ChatData {
+  groups: Group[];
+  applied: string[];
+  offers: Map<string, { public: ReturnType<typeof encodePackage>; init: Uint8Array; leaf: Uint8Array }>;
+}
+export interface ChatView {
+  groups: { id: string; name: string; epoch: number | null; members: string[]; founder: boolean; history: History[] }[];
+  invitations: Invitation[];
+}
+
+const groups = "/api/groups/";
+const invites = "/api/invitations";
+const inbox = "/api/membership-inbox";
+const groupPath = (id: string) => groups + encodeURIComponent(id);
+const nonempty = (roster: Roster): string[] => roster.filter((id): id is string => id !== null);
+const initial = (): ChatData => ({ groups: [], applied: [], offers: new Map() });
+type Save = () => Promise<void>;
+
+function newGroup(id: string, name: string, state: ManagedGroupState, roster: Roster, registered: boolean): Group {
+  return { id, name, roster, state: snapshot(state), registered, history: [], outbox: null, publication: null };
+}
+
+function validateRoster(state: ManagedGroupState, roster: Roster, deviceId: string): void {
+  if (roster[state.ownLeafIndex] !== deviceId || roster.length !== state.memberSigningKeys.length
+      || new Set(nonempty(roster)).size !== nonempty(roster).length
+      || roster.some((id, index) => (id === null) !== (state.memberSigningKeys[index] === null))) {
+    throw new Error("Membership delivery does not match the applied group state.");
+  }
+}
+
+export class GroupChat {
+  private constructor(private readonly deviceId: string, private readonly security: ClientSecurity) {}
+
+  static async open(session: BrowserSession): Promise<GroupChat> {
+    if (!session.device_id) throw new Error("Enroll this browser before opening chat.");
+    return new GroupChat(session.device_id, await loadDeviceSecurity(session.username, session.device_id));
+  }
+
+  private run<T>(use: (data: ChatData, save: Save) => Promise<T>): Promise<T> {
+    return withChatStore(this.deviceId, initial, use);
+  }
+
+  async create(name: string): Promise<void> {
+    await this.run(async (data, save) => {
+      const id = crypto.randomUUID();
+      const state = this.security.createGroup(id, name);
+      const group = newGroup(id, name, state, [this.deviceId], false);
+      data.groups.push(group);
+      await save();
+      await this.register(group, save);
+    });
+  }
+
+  invite(groupId: string, deviceId: string): Promise<void> {
+    return request(groupPath(groupId) + "/invitations", "POST", { invitee_user_id: deviceId });
+  }
+
+  async accept(invitationId: string): Promise<void> {
+    await this.run(async (data, save) => {
+      let offer = data.offers.get(invitationId);
+      if (!offer) {
+        const [key] = this.security.generateKeyPackages();
+        if (!key) throw new Error("Could not generate an invitation key package.");
+        offer = { public: encodePackage(key.publicPackage), init: key.privatePackage.initPrivateKey, leaf: key.privatePackage.leafPrivateKey };
+        data.offers.set(invitationId, offer);
+        await save();
+      }
+      await request(invites + "/" + invitationId + "/decision", "PUT", { decision: "accept", key_package: offer.public });
+    });
+  }
+
+  async enroll(invitation: Invitation): Promise<void> {
+    await this.run(async (data, save) => {
+      const group = this.find(data, invitation.group_id);
+      const state = await this.prepareTransition(group, save);
+      const { key_package } = await request<{ key_package: ReturnType<typeof encodePackage> }>(
+        invites + "/" + invitation.invitation_id + "/claim", "POST",
+      );
+      const result = await this.security.addMember(state, decodePackage(key_package), await this.identity(invitation.invitee_user_id));
+      await this.stage(group, result.state, result.commit, [...group.roster, invitation.invitee_user_id], save,
+        { id: invitation.invitation_id, recipient: invitation.invitee_user_id, welcome: result.welcome });
+    });
+  }
+
+  async remove(groupId: string, deviceId: string): Promise<void> {
+    await this.run(async (data, save) => {
+      const group = this.find(data, groupId);
+      const state = await this.prepareTransition(group, save);
+      const leaf = group.roster.indexOf(deviceId);
+      const result = await this.security.removeMember(state, leaf);
+      const roster = group.roster.map((id) => id === deviceId ? null : id);
+      await this.stage(group, result.state, result.commit, roster, save);
+    });
+  }
+
+  async send(groupId: string, text: string): Promise<void> {
+    await this.run(async (data, save) => {
+      await this.syncData(data, save);
+      const group = this.find(data, groupId);
+      const saved = group.state;
+      if (!saved) throw new Error("Membership in this group has ended.");
+      const status = await this.status(group, saved.epoch);
+      if (status.active_epoch !== saved.epoch || status.accepted >= status.limit) {
+        throw new Error("Waiting for the group founder to advance the epoch.");
+      }
+      const { envelope, state } = this.security.encryptMessage(restore(saved), text);
+      const id = crypto.randomUUID();
+      group.outbox = { id, packet: {
+        epoch: envelope.epoch, ciphertext: base64(envelope.ciphertext), encrypted_sender_data: base64(envelope.encryptedSenderData),
+      } };
+      group.state = snapshot(state);
+      group.history.push({ id, sender: this.deviceId, text, epoch: state.epoch, index: null });
+      await save();
+      await this.flush(group, save);
+      await this.syncGroup(group, save);
+    });
+  }
+
+  sync(): Promise<ChatView> {
+    return this.run(async (data, save) => {
+      await this.syncData(data, save);
+      return {
+        groups: data.groups.map((group) => ({
+          id: group.id, name: group.name, epoch: group.state?.epoch ?? null, members: nonempty(group.roster),
+          founder: group.roster[0] === this.deviceId && group.state !== null,
+          history: [...group.history].sort((a, b) => (a.index ?? Infinity) - (b.index ?? Infinity)),
+        })),
+        invitations: await request<Invitation[]>(invites),
+      };
+    });
+  }
+
+  private find(data: ChatData, id: string): Group {
+    const group = data.groups.find((entry) => entry.id === id);
+    if (!group) throw new Error("This group is unavailable on this device.");
+    return group;
+  }
+
+  private async identity(id: string) {
+    const peers = await request<{ user_id: string; signing_public_key_b64: string }[]>("/api/users");
+    const match = peers.find((peer) => peer.user_id === id);
+    if (!match) throw new Error("Membership signing identity is unavailable.");
+    return { credential: new TextEncoder().encode(id), signingPublicKey: unbase64(match.signing_public_key_b64) };
+  }
+
+  private async register(group: Group, save: Save): Promise<void> {
+    if (group.registered) return;
+    await request(groupPath(group.id), "PUT", { group_name: group.name });
+    group.registered = true;
+    await save();
+  }
+
+  private async flush(group: Group, save: Save): Promise<void> {
+    if (!group.outbox) return;
+    const { id, packet } = group.outbox;
+    const entry = group.history.find((item) => item.id === id);
+    if (!entry) throw new Error("Missing local outbox entry.");
+    try {
+      const receipt = await request<Receipt>(groupPath(group.id) + "/messages/" + id, "PUT", packet);
+      entry.index = receipt.transcript_index;
+    } catch (error) {
+      if (!(error instanceof BrowserAuthError) || !["epoch-closed", "epoch-full"].includes(error.archiveRejection ?? "")) throw error;
+      entry.failed = true;
+    }
+    group.outbox = null;
+    await save();
+  }
+
+  private status(group: Group, epoch: number) {
+    return request<{ accepted: number; limit: number; active_epoch: number }>(groupPath(group.id) + "/messages/status?epoch=" + epoch);
+  }
+
+  private async drain(group: Group, save: Save): Promise<void> {
+    const saved = group.state;
+    if (!saved) return;
+    const url = groupPath(group.id) + "/messages";
+    const entries = await request<Receipt[]>(url);
+    let state = restore(saved);
+    for (const item of entries.sort((a, b) => a.transcript_index - b.transcript_index)) {
+      if (item.epoch !== state.epoch || group.history.some((entry) => entry.id === item.message_id)) continue;
+      const packet = await request<ArchivePacket>(url + "/" + item.transcript_index);
+      if (packet.message_id !== item.message_id || packet.epoch !== item.epoch || packet.group_id !== group.id
+          || packet.transcript_index !== item.transcript_index) throw new Error("Unexpected archive packet.");
+      const decoded = this.security.decryptMessage(state, {
+        groupId: group.id, epoch: item.epoch,
+        ciphertext: unbase64(packet.ciphertext), encryptedSenderData: unbase64(packet.encrypted_sender_data),
+      });
+      const sender = group.roster[decoded.senderLeafIndex];
+      if (!sender) throw new Error("Message sender has no active leaf.");
+      state = decoded.state;
+      group.state = snapshot(state);
+      group.history.push({ id: item.message_id, sender, text: decoded.plaintext, index: item.transcript_index, epoch: item.epoch });
+      await save();
+    }
+  }
+
+  private accepted(group: Group, epoch: number): number {
+    return group.history.filter((item) => item.epoch === epoch && item.index !== null).length;
+  }
+
+  private async prepareTransition(group: Group, save: Save): Promise<ManagedGroupState> {
+    await this.publish(group, save);
+    await this.flush(group, save);
+    await this.drain(group, save);
+    if (!group.state || group.roster[0] !== this.deviceId) throw new Error("Only the group founder can advance the epoch.");
+    return restore(group.state);
+  }
+
+  private async stage(
+    group: Group, next: ManagedGroupState, commit: SignedCommit, roster: Roster, save: Save,
+    addition?: { id: string; recipient: string; welcome: Welcome },
+  ): Promise<void> {
+    const rotation = commit.proposals[0]?.action === "rotate";
+    const payload = encodeCommit(commit);
+    const deliveries: Delivery[] = nonempty(group.roster).filter((id) => id !== this.deviceId).map((id) => ({
+      delivery_id: crypto.randomUUID(), recipient_user_id: id,
+      kind: !roster.includes(id) ? "removed" : rotation ? "rotation" : "commit",
+      payload: roster.includes(id) ? payload : "",
+    }));
+    if (rotation && !deliveries.length) {
+      deliveries.push({ delivery_id: crypto.randomUUID(), recipient_user_id: this.deviceId, kind: "rotation", payload });
+    }
+    if (addition) {
+      deliveries.push({ delivery_id: crypto.randomUUID(), recipient_user_id: addition.recipient,
+        kind: "welcome", payload: encodeWelcome(addition.welcome) });
+    }
+    group.publication = { next: snapshot(next), body: {
+      member_user_ids: nonempty(roster), invitation_id: addition?.id ?? null,
+      previous_message_count: this.accepted(group, next.epoch - 1),
+      membership: { leaf_user_ids: roster, deliveries },
+    } };
+    await save();
+    await this.publish(group, save);
+  }
+
+  private async publish(group: Group, save: Save): Promise<void> {
+    const staged = group.publication;
+    if (!staged) return;
+    try {
+      await request(groupPath(group.id) + "/epochs/" + staged.next.epoch, "PUT", staged.body);
+    } catch (error) {
+      if (error instanceof BrowserAuthError && error.archiveRejection === "epoch-changed") {
+        group.publication = null;
+        await save();
+      }
+      throw error;
+    }
+    group.roster = staged.body.membership.leaf_user_ids;
+    group.state = staged.next;
+    group.publication = null;
+    await save();
+  }
+
+  private async apply(data: ChatData, item: InboxItem, save: Save): Promise<void> {
+    if (!data.applied.includes(item.delivery_id)) {
+      const group = data.groups.find((entry) => entry.id === item.group_id);
+      if (item.kind === "welcome") {
+        const offer = [...data.offers.entries()].find(([, candidate]) => candidate.public.package_id === item.package_id);
+        if (!offer || group?.state) return;
+        const [invitation, key] = offer;
+        const joined = await this.security.joinGroup(decodeWelcome(item.payload),
+          new PrivateKeyPackage(key.public.package_id, key.init, key.leaf), await this.identity(item.founder_user_id));
+        if (joined.groupId !== item.group_id || joined.epoch !== item.epoch) throw new Error("Welcome has unexpected scope.");
+        validateRoster(joined, item.leaf_user_ids, this.deviceId);
+        const joinedGroup = newGroup(item.group_id, item.group_name, joined, item.leaf_user_ids, true);
+        if (group) joinedGroup.history = group.history;
+        data.groups = data.groups.filter((entry) => entry !== group).concat(joinedGroup);
+        data.offers.delete(invitation);
+      } else {
+        const saved = group?.state;
+        if (!group || !saved) return;
+        if (item.epoch === saved.epoch && group.roster[0] === this.deviceId && item.kind === "rotation") {
+          // Solo founders publish a delivery to themselves for exact retries.
+        } else {
+          if (item.epoch !== saved.epoch + 1) return;
+          if (item.kind === "removed") {
+            group.state = null;
+          } else {
+            await this.drain(group, save);
+            const status = await this.status(group, saved.epoch);
+            if (status.active_epoch < item.epoch || status.accepted !== this.accepted(group, saved.epoch)) return;
+            const current = restore(group.state!);
+            const commit = decodeCommit(item.payload);
+            const updated = this.security.mergeCommit(current, await this.security.processCommit(current, commit));
+            validateRoster(updated, item.leaf_user_ids, this.deviceId);
+            group.state = snapshot(updated);
+          }
+          group.roster = item.leaf_user_ids;
+        }
+      }
+      data.applied.push(item.delivery_id);
+      await save();
+    }
+    await request(inbox + "/" + item.delivery_id + "/ack", "PUT");
+  }
+
+  private async syncGroup(group: Group, save: Save): Promise<void> {
+    if (!group.state) return;
+    await this.drain(group, save);
+    if (group.roster[0] === this.deviceId) {
+      const { epoch } = group.state;
+      const status = await this.status(group, epoch);
+      if (status.accepted >= status.limit && status.accepted === this.accepted(group, epoch)) {
+        const result = await this.security.rotateEpoch(restore(group.state));
+        await this.stage(group, result.state, result.commit, group.roster, save);
+      }
+    }
+  }
+
+  private async syncData(data: ChatData, save: Save): Promise<void> {
+    for (const group of data.groups) {
+      await this.register(group, save);
+      await this.publish(group, save);
+      await this.flush(group, save);
+    }
+    const deliveries = await request<InboxItem[]>(inbox);
+    for (const item of deliveries.sort((a, b) => a.epoch - b.epoch)) await this.apply(data, item, save);
+    for (const group of data.groups) await this.syncGroup(group, save);
+  }
+}

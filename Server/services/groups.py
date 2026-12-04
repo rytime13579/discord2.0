@@ -28,6 +28,10 @@ class InvalidRoster(Exception):
     pass
 
 
+class ArchiveChanged(Exception):
+    pass
+
+
 def current_epoch(db: Session, group_id: str) -> int:
     query = select(GroupEpoch.epoch).where(GroupEpoch.group_id == group_id)
     return db.scalars(query.order_by(GroupEpoch.epoch.desc()).limit(1)).one()
@@ -95,6 +99,7 @@ def publish(
     members: list[str],
     invitation_id: UUID | None = None,
     membership: MembershipPublication | None = None,
+    previous_message_count: int | None = None,
 ) -> EpochRosterResponse:
     ordered = sorted(members)
 
@@ -120,6 +125,8 @@ def publish(
             previous_epoch = current_epoch(db, group_id)
             if epoch != previous_epoch + 1:
                 raise Conflict("Publish the next consecutive epoch")
+            if previous_message_count is not None and archived_count(db, group_id, previous_epoch) != previous_message_count:
+                raise ArchiveChanged("New messages arrived before publication. Sync and retry.")
             if caller not in members:
                 raise InvalidRoster("Roster must retain the founder")
 

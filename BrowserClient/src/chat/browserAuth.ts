@@ -1,6 +1,7 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
 import type { GeneratedKeyPackage } from "discord2-security-ts";
 import { createChatSecurity } from "./chatService";
+import { base64, unbase64 } from "./membershipCodec";
 
 export interface BrowserSession {
   username: string;
@@ -16,13 +17,13 @@ export interface BrowserDevice {
 export class BrowserAuthError extends Error {
   readonly status: number;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, readonly archiveRejection: string | null = null) {
     super(message);
     this.status = status;
   }
 }
 
-async function request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+export async function request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
   const response = await fetch(path, {
     method,
     credentials: "same-origin",
@@ -34,9 +35,15 @@ async function request<T>(path: string, method = "GET", body?: unknown): Promise
     const error: unknown = await response.json().catch(() => null);
     const detail = error && typeof error === "object" && "detail" in error && typeof error.detail === "string"
       ? error.detail : "Could not reach the chat server.";
-    throw new BrowserAuthError(response.status, detail);
+    throw new BrowserAuthError(response.status, detail, response.headers.get("X-Archive-Rejection"));
   }
   return (response.status === 204 ? undefined : await response.json()) as T;
+}
+
+export async function loadDeviceSecurity(username: string, deviceId: string) {
+  const { seed, offer } = await updateLocalDevice(username, (current) => current);
+  if (offer?.deviceId !== deviceId) throw new Error("This device identity is unavailable.");
+  return createChatSecurity({ userId: deviceId, displayName: username, signingPrivateKey: seed });
 }
 
 export function getSession(): Promise<BrowserSession> {
@@ -116,10 +123,6 @@ async function updateLocalDevice(username: string, update: (current: LocalDevice
   }
 }
 
-function base64(bytes: Uint8Array): string {
-  return btoa(String.fromCharCode(...bytes));
-}
-
 function storedOffer(deviceId: string, { publicPackage, privatePackage }: GeneratedKeyPackage): StoredPackage {
   return {
     deviceId, packageId: publicPackage.packageId, credential: publicPackage.credential,
@@ -132,7 +135,7 @@ function storedOffer(deviceId: string, { publicPackage, privatePackage }: Genera
 export async function enrollBrowser(session: BrowserSession): Promise<BrowserSession> {
   const { username } = session;
   const device = await updateLocalDevice(username, (current) => current);
-  const challenge = Uint8Array.from(atob(session.device_challenge), (byte) => byte.charCodeAt(0));
+  const challenge = unbase64(session.device_challenge);
   const label = new TextEncoder().encode("6200 browser device v1\0");
   const proof = new Uint8Array(label.length + challenge.length);
   proof.set(label);

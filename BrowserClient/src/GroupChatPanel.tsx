@@ -3,15 +3,16 @@ import type { FormEvent } from "react";
 import { GroupChat } from "./chat/groupChat";
 import type { ChatView } from "./chat/groupChat";
 import type { BrowserSession } from "./chat/browserAuth";
+import { connectLiveUpdates } from "./chat/liveUpdates";
 
-export function GroupChatPanel({ session }: { session: BrowserSession }) {
+export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSession; sessionEnded: () => void }) {
   const [chat, setChat] = useState<GroupChat>();
   const [view, setView] = useState<ChatView>({ groups: [], invitations: [] });
   const [selected, select] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const actionRunning = useRef(false);
-  const { username, device_id: deviceId } = session;
+  const { username, device_id: deviceId, device_challenge: challenge } = session;
 
   useEffect(() => {
     let mounted = true;
@@ -27,29 +28,23 @@ export function GroupChatPanel({ session }: { session: BrowserSession }) {
   }, [username, deviceId]);
 
   useEffect(() => {
-    if (!chat) return;
+    if (!chat || !deviceId) return;
     let mounted = true;
-    let syncing = false;
     async function refresh() {
-      if (!chat || syncing || actionRunning.current) return;
-      syncing = true;
+      if (!chat) return;
       try {
         const next = await chat.sync();
         if (mounted) setView(next);
       } catch {
         // The next reconnect or explicit sync retries durable work.
-      } finally {
-        syncing = false;
       }
     }
-    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 5_000);
-    window.addEventListener("online", refresh);
+    const disconnect = connectLiveUpdates(deviceId, () => { void refresh(); }, sessionEnded);
     return () => {
       mounted = false;
-      window.clearInterval(timer);
-      window.removeEventListener("online", refresh);
+      disconnect();
     };
-  }, [chat]);
+  }, [chat, deviceId, challenge, sessionEnded]);
 
   async function perform(action: (service: GroupChat) => Promise<void>) {
     if (!chat || actionRunning.current) return;

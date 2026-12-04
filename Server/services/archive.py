@@ -10,6 +10,7 @@ from ..schemas.archived_message_response import ArchivedMessageResponse
 from ..schemas.encrypted_message_upload import EncryptedMessageUpload
 from ..schemas.transcript_entry import TranscriptEntry
 from .delivery_retention import device_is_revoked, lock_revocation, packet_digest, revoked_members
+from .live_updates import notify_group
 from .groups import Conflict, Forbidden, RemovalRequired, archived_count, current_epoch
 from ..schemas.archive_status import ArchiveStatus
 from SecurityPY import EPOCH_MESSAGE_LIMIT
@@ -76,6 +77,7 @@ def upload(
                                         encrypted_sender_data=packet.encrypted_sender_data)
             db.add(message)
             group.next_transcript_index += 1
+            notify_group(db, group_id, packet.epoch)
         elif message.epoch != packet.epoch or not matches_packet(message, packet):
             raise Conflict("Message ID already holds a different packet")
 

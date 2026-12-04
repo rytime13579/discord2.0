@@ -13,6 +13,7 @@ from ..schemas.invitation_response import InvitationDirection, InvitationRespons
 from ..schemas.public_key_package import PublicKeyPackagePayload
 from .directory import verify_package
 from .groups import Conflict, Forbidden, current_epoch
+from .live_updates import notify_devices
 
 INVITATION_LIFETIME = timedelta(hours=24)
 CREATE_LIMIT = 20
@@ -89,6 +90,7 @@ def create(
             )
             db.add(row)
             db.flush()
+            notify_devices(db, invitee, caller)
             return record(row, group.group_name), True
 
     # Commit any expiration before returning the rate-limit error.
@@ -172,12 +174,15 @@ def decide(
     with db.begin():
         row = find_for_update(db, invitation_id, visible_to(caller, "incoming"))
         if not expire_locked(row, datetime.now(UTC)):
+            previous = row.status
             if data.key_package is not None:
                 accept(db, row, data.key_package)
             elif row.status in ("pending", "declined"):
                 row.status = "declined"
             else:
                 raise Conflict("Invitation already has a different decision")
+            if row.status != previous:
+                notify_devices(db, row.inviter_user_id, row.invitee_user_id)
             return record(row, db.get_one(ChatGroup, row.group_id).group_name)
 
     raise Conflict("Invitation expired")

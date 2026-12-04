@@ -8,6 +8,7 @@ from ..models import BrowserAccount, HistoryBackup, HistoryEntry
 from ..schemas.personal_history import HistoryBackupUpdate, HistoryBackupView, HistoryEntryUpload, HistoryEntryView
 from ..services import browser_auth
 from ..services.delivery_retention import lock_revocation
+from ..services.live_updates import account_topic, notify
 from .browser_auth import BrowserRoute, Cookie
 from .groups import Database
 
@@ -52,6 +53,7 @@ def write_backup(username: str, data: HistoryBackupUpdate, db: Database, token: 
                 raise HTTPException(422, "The backup salt cannot change during key rotation")
             backup.version += 1
             backup.ciphertext = data.ciphertext
+        notify(db, [account_topic(account.account_id)])
         return HistoryBackupView.model_validate(backup, from_attributes=True)
 
 
@@ -85,4 +87,5 @@ def store_entry(
             ).order_by(HistoryEntry.sequence.desc()).limit(1))
             db.add(HistoryEntry(account_id=account.account_id, message_id=message_id, sequence=(latest or 0) + 1,
                                 key_version=data.key_version, ciphertext=data.ciphertext))
+            notify(db, [account_topic(account.account_id)])
     return Response(status_code=204)

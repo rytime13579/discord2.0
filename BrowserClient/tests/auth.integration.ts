@@ -62,6 +62,7 @@ test("expired browser sessions require password sign-in and preserve local enrol
   test.setTimeout(50_000);
   const deviceId = await authenticate(page, "expiring-account", true);
   await expect.poll(async () => (await page.request.get("/api/browser/session")).status(), { timeout: 40_000 }).toBe(401);
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
   await page.reload();
   await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
   expect(await authenticate(page, "expiring-account")).toBe(deviceId);
@@ -137,6 +138,8 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
   try {
     const founder = await first.newPage();
     const member = await second.newPage();
+    // This test controls exactly when the member reads duplicate archive records and a removal.
+    await member.routeWebSocket("**/api/browser/live", () => {});
     const founderDevice = await authenticate(founder, "chat-pair", true);
     const device = await authenticate(member, "chat-peer", true);
     await joinPair(founder, member, device, "Encrypted test room");
@@ -294,6 +297,8 @@ test("an offline browser catches up through two rotations and resumes a saved ac
 
     held = false;
     const resumed = await second.newPage();
+    // Observe the lost acknowledgment response before a live hint can trigger another retry.
+    await resumed.routeWebSocket("**/api/browser/live", () => {});
     await resumed.goto("/");
     await expect(resumed.getByRole("alert")).toBeVisible();
     expect(forwardedAck).toBe(firstAck);
@@ -482,5 +487,116 @@ test("personal history retries encrypted uploads and restores both key versions 
     await first.close();
     await second.close();
     await fresh.close();
+  }
+});
+
+test("authenticated WebSocket hints deliver without polling and reconcile after disconnect", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(75_000);
+  const first = await browser.newContext({ baseURL });
+  const second = await browser.newContext({ baseURL });
+  const outside = await browser.newContext({ baseURL });
+  try {
+    const founder = await first.newPage();
+    const member = await second.newPage();
+    const outsider = await outside.newPage();
+    await member.addInitScript(() => {
+      // Disable the old five-second HTTP reconciliation path.
+      window.setInterval = () => { throw new Error("Periodic polling is disabled in this test."); };
+    });
+
+    let paused = false;
+    let duplicate = false;
+    let connected = 0;
+    let memberHints = 0;
+    let outsideHints = 0;
+    let blockedReconnects = 0;
+    let drop: (() => Promise<void>) | undefined;
+    let memberCloseCode: number | undefined;
+    outsider.on("websocket", (socket) => {
+      if (socket.url().endsWith("/api/browser/live")) {
+        socket.on("framereceived", ({ payload }) => { if (payload === "sync") outsideHints++; });
+      }
+    });
+    await member.routeWebSocket("**/api/browser/live", (socket) => {
+      if (paused) {
+        blockedReconnects++;
+        void socket.close({ code: 1013 });
+        return;
+      }
+      const upstream = socket.connectToServer();
+      connected++;
+      drop = () => socket.close({ code: 1012 });
+      upstream.onClose((code) => {
+        memberCloseCode = code;
+        void socket.close({ code: code ?? 1000 });
+      });
+      upstream.onMessage((message) => {
+        socket.send(message);
+        if (message === "sync") {
+          memberHints++;
+          if (duplicate) socket.send(message);
+        }
+      });
+    });
+
+    const anonymous = await outside.newPage();
+    await anonymous.goto("/");
+    expect(await anonymous.evaluate(() => new Promise<boolean>((resolve) => {
+      const socket = new WebSocket(location.origin.replace(/^http/, "ws") + "/api/browser/live");
+      socket.onopen = () => { socket.close(); resolve(true); };
+      socket.onclose = () => resolve(false);
+    }))).toBe(false);
+    await anonymous.close();
+
+    await authenticate(founder, "live-chat-pair", true);
+    const device = await authenticate(member, "live-chat-pair");
+    await authenticate(outsider, "live-outsider", true);
+    await expect.poll(() => outsideHints).toBeGreaterThan(0);
+    const initialOutsideHints = outsideHints;
+    await joinPair(founder, member, device, "Live test room");
+    const group = "/api/groups/" + await founder.getByLabel("Group", { exact: true }).inputValue();
+    const beforeSend = memberHints;
+    duplicate = true;
+    await send(founder, "live without polling");
+    const inbox = member.getByRole("list", { name: "Messages", exact: true });
+    await expect(inbox.getByText("live without polling", { exact: true })).toHaveCount(1);
+    expect(memberHints).toBeGreaterThan(beforeSend);
+    expect(outsideHints).toBe(initialOutsideHints);
+    expect((await outsider.request.get(group + "/messages")).status()).toBe(403);
+    const signoutClosed = outsider.evaluate(() => new Promise<number>((resolve) => {
+      const socket = new WebSocket(location.origin.replace(/^http/, "ws") + "/api/browser/live");
+      socket.onclose = (event) => resolve(event.code);
+    }));
+    await expect.poll(() => outsideHints).toBeGreaterThan(initialOutsideHints);
+    await outsider.getByRole("button", { name: "Sign out" }).click();
+    expect(await signoutClosed).toBe(1008);
+
+    paused = true;
+    expect(drop).toBeDefined();
+    await drop?.();
+    await expect.poll(() => blockedReconnects).toBeGreaterThan(0);
+    await send(founder, "missed while disconnected");
+    await expect(founder.getByText("missed while disconnected", { exact: true })).toBeVisible();
+    await expect(inbox.getByText("missed while disconnected", { exact: true })).toHaveCount(0);
+    const priorConnections = connected;
+    paused = false;
+    await expect.poll(() => connected).toBeGreaterThan(priorConnections);
+    await expect(inbox.getByText("missed while disconnected", { exact: true })).toHaveCount(1);
+    await expect(inbox.getByText("live without polling", { exact: true })).toHaveCount(1);
+
+    await send(member, "reply after reconnect");
+    await expect(founder.getByText("reply after reconnect", { exact: true })).toBeVisible();
+    memberCloseCode = undefined;
+    await founder.reload();
+    const row = founder.getByRole("region", { name: "Account" }).getByRole("listitem").filter({ hasText: device });
+    await row.getByRole("button", { name: "Revoke", exact: true }).click();
+    await expect.poll(() => memberCloseCode).toBe(1008);
+    await expect(member.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+    await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+  } finally {
+    await first.close();
+    await second.close();
+    await outside.close();
   }
 });

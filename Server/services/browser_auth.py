@@ -17,6 +17,7 @@ from ..models.api_credential import digest_api_token
 from ..schemas.browser_identity import BrowserSessionView, Credentials, DeviceProof
 from ..schemas.public_key_package import encode_binary
 from .delivery_retention import lock_revocation, release_revoked_device
+from .live_updates import notify_devices, notify_revocation
 
 COOKIE = "__Host-chat-session"
 _DEVICE_LABEL = b"6200 browser device v1\x00"
@@ -136,7 +137,11 @@ def renew(session: BrowserSession) -> str:
 
 
 def discard_session(db: Session, token: str) -> None:
-    _ = db.execute(delete(BrowserSession).where(BrowserSession.token_digest == digest_api_token(token)))
+    device_id = db.scalar(delete(BrowserSession).where(
+        BrowserSession.token_digest == digest_api_token(token),
+    ).returning(BrowserSession.device_id))
+    if device_id is not None:
+        notify_devices(db, device_id)
 
 
 def revoke(db: Session, account_id: UUID, device_id: str) -> None:
@@ -147,3 +152,4 @@ def revoke(db: Session, account_id: UUID, device_id: str) -> None:
     if device.revoked_at is None:
         device.revoked_at = now()
         release_revoked_device(db, device_id)
+        notify_revocation(db, device_id)

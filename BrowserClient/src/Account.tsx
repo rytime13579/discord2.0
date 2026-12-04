@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { GroupChatPanel } from "./GroupChatPanel";
 import {
@@ -12,11 +12,15 @@ export function Account() {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [mode, setMode] = useState<"signin" | "signup">("signin");
+  const clearSession = useCallback(() => {
+    setSession(null);
+    setDevices([]);
+    setMode("signin");
+  }, []);
 
   function handleError(problem: unknown) {
     if (problem instanceof BrowserAuthError && problem.status === 401) {
-      setSession(null);
-      setDevices([]);
+      clearSession();
     }
     setError(problem instanceof Error ? problem.message : "The account request failed.");
   }
@@ -59,8 +63,7 @@ export function Account() {
   function leave() {
     return perform(async () => {
       await signOut();
-      setSession(null);
-      setDevices([]);
+      clearSession();
     });
   }
 
@@ -84,8 +87,7 @@ export function Account() {
                   <button disabled={busy} onClick={() => void perform(async () => {
                     await revokeDevice(device.device_id);
                     if (device.device_id === session.device_id) {
-                      setSession(null);
-                      setDevices([]);
+                      clearSession();
                     } else {
                       setDevices(await listDevices());
                     }
@@ -94,7 +96,7 @@ export function Account() {
               </li>
             ))}
           </ul>
-          <GroupChatPanel key={session.device_id} session={session} />
+          <GroupChatPanel key={session.device_id} session={session} sessionEnded={clearSession} />
         </>
       ) : (
         <form onSubmit={submit}>

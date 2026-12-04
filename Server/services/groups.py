@@ -12,6 +12,7 @@ from ..schemas.epoch_roster_update import EpochRosterResponse
 from ..schemas.group_registration import GroupResponse
 from ..schemas.membership_delivery import MembershipPublication
 from .delivery_retention import device_is_revoked, lock_revocation, revoked_members
+from .live_updates import notify_devices
 
 
 class Forbidden(Exception):
@@ -86,6 +87,7 @@ def register(db: Session, group_id: str, name: str, founder: str) -> GroupRespon
 
         if db.scalar(create) is not None:
             store_epoch(db, group_id, 0, [founder])
+            notify_devices(db, founder)
             epoch = 0
         else:
             group = db.get_one(ChatGroup, group_id)
@@ -196,6 +198,7 @@ def publish(
             if invitation is not None:
                 invitation.status = "completed"
                 invitation.joined_epoch = epoch
+            notify_devices(db, *previous_members, *added)
 
         return EpochRosterResponse(
             group_id=group_id,

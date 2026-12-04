@@ -14,7 +14,7 @@ Enrollment publishes a device's directory package. Accepting an invitation still
 | Groups and invitations | Desktop clients register groups and create, decide, and claim invitations through the group and invitation routes. | Browsers use the same routes and accept invitations with a fresh key package stored locally until the Welcome is applied. |
 | Membership | Desktop clients publish epoch rosters and read and acknowledge deliveries through the membership inbox. | Browsers use the versioned Commit and Welcome encodings, stage publications in IndexedDB, and apply each transition before acknowledging. |
 | Archive | Desktop clients upload encrypted messages and use the transcript, status, and indexed retrieval endpoints. | Browsers use the same archive upload contract and fetch ordered epoch batches for catch-up. The browser retries an uncertain upload with its saved envelope. A definitive rejection when the epoch closes leaves a failed entry for manual resend. |
-| Live hints | `Client/networking/chat_live.py` listens for bounded `sync:<group-id>` notifications at the advertised peer URL. The authenticated HTTP archive and membership inbox remain authoritative. Startup and periodic reconciliation recover missed hints. | Provide a browser-compatible way to receive hints or reconcile promptly. A browser cannot accept the desktop client's inbound connections. Preserve recovery through the archive and inbox, including while desktop and browser clients coexist. |
+| Live hints | `Client/networking/chat_live.py` listens for bounded `sync:<group-id>` notifications at the advertised peer URL. The authenticated HTTP archive and membership inbox remain authoritative. Startup and periodic reconciliation recover missed hints. | Browsers open an authenticated WebSocket for device-scoped hints sent after PostgreSQL commits. On reconnect they reconcile through the archive and inbox. |
 
 ## Persisted client state
 
@@ -43,7 +43,6 @@ The audit started on `browser-client` at `c53975e5895bee093e423f2b6d76f4eb52c713
 
 - Decide whether to import Python-local history into the browser's encrypted account history or keep it available through the desktop client. An import needs an explicit mapping from desktop identities and groups to browser accounts.
 - Decide how to handle groups whose founder device has been revoked. The current protocol pauses those groups because a founder signature is required to advance the epoch.
-- Browser WebSocket delivery is tracked separately. The current browser uses startup, reconnect, and periodic HTTP reconciliation.
 - Before removing `Client/`, relocate the Python membership codecs used by `SecurityTS/tests/api_interop.py` and replace the identity fixture imports used by the server tests.
 
 The root README, `Client/README.md`, `Client/run_tests.py`, Python client dependency installation, and the root test runner reference the desktop entry point. Update these after the browser workflows and migration path pass their replacements.

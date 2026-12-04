@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from ..models import ApiCredential, User
 from ..models.api_credential import digest_api_token
 from ..services import browser_auth
-from .database import get_session_factory
+from .database import get_session_factory as get_session_factory
 
 
 @dataclass(frozen=True)

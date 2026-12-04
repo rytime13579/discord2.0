@@ -13,13 +13,15 @@ npm run dev
 
 Start FastAPI and its database from the repository root with `docker compose up --build -d --wait`. Set `SERVER_BROWSER_ORIGIN=http://127.0.0.1:5173` in the Compose environment and enable `SERVER_PUBLIC_SIGNUP_ENABLED` to create accounts. Open `http://127.0.0.1:5173`. Vite proxies the browser's same-origin `/api` requests to FastAPI on port 8000. For a different local API address, set `BROWSER_CLIENT_API_URL` when starting Vite.
 
-Use HTTPS and a same-origin API proxy when hosting the browser build on a network. Set `SERVER_BROWSER_ORIGIN` to the exact public origin. Browser sessions use a host-only Secure cookie and expire after seven days by default. Set `SERVER_BROWSER_SESSION_SECONDS` on FastAPI to choose a shorter lifetime.
+Use HTTPS and a same-origin API proxy when hosting the browser build on a network. Forward WebSocket upgrades on `/api/browser/live` and preserve the browser's Origin header. Set `SERVER_BROWSER_ORIGIN` to the exact public origin. Browser sessions use a host-only Secure cookie and expire after seven days by default. Set `SERVER_BROWSER_SESSION_SECONDS` on FastAPI to choose a shorter lifetime.
 
 Use a separate browser profile to enroll a second device for the same account. Signing out clears the session and preserves the local device key for the next sign-in. Revocation blocks the device's sessions and removes it from the archive's retention requirements. Its groups pause uploads until the founder publishes a signed Remove Commit. Browser founders do this during sync. A revoked founder cannot sign a Remove Commit, so its group remains paused.
 
 Create a group and invite the other browser using its device ID. In the invited profile, use **Sync chat** and accept the invitation. In the founder profile, sync and select **Enroll device**. Sync again in the invited profile to apply the Welcome. Opening the app or choosing **Sync chat** receives new messages and retries any pending send using its saved envelope.
 
 On reconnect, the browser drains each missed epoch before applying its closing Commit. It saves the updated ratchets and history before acknowledging the transition. A closed batch remains available until every eligible device has acknowledged it or been explicitly revoked. Signing out, closing the browser, and session expiration preserve that obligation. The browser keeps its personal history in IndexedDB after the server prunes the batch.
+
+While connected, the browser receives WebSocket hints after PostgreSQL commits group or personal-history changes. The hints trigger the same HTTP reconciliation used on reconnect and by **Sync chat**. Group envelopes, membership events, and acknowledgments travel through the durable HTTP endpoints.
 
 In PowerShell environments that block script execution, use `npm.cmd` and `npx.cmd` for the commands below.
 

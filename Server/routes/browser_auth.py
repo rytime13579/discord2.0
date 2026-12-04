@@ -12,6 +12,7 @@ from ..core.dependencies import browser_cookie
 from ..models import BrowserAccount, BrowserDevice
 from ..schemas.browser_identity import BrowserDeviceView, BrowserSessionView, Credentials, DeviceProof
 from ..services import browser_auth
+from ..services.live_updates import notify_devices
 from .groups import Database
 from .registrations import PeerRateLimit
 
@@ -96,6 +97,8 @@ def renew_session(db: Database, token: Cookie, response: Response) -> BrowserSes
     with db.begin():
         session = browser_auth.require_session(db, token, lock=True)
         replacement = browser_auth.renew(session)
+        if session.device_id is not None:
+            notify_devices(db, session.device_id)
         result = browser_auth.view(session, db.get_one(BrowserAccount, session.account_id).username)
     _set_cookie(response, replacement)
     return result

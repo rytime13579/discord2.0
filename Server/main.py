@@ -1,9 +1,23 @@
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
 from .routes.router import router
+from .services.live_updates import LiveUpdates
+
+
+@asynccontextmanager
+async def lifespan(_application: FastAPI) -> AsyncGenerator[dict[str, LiveUpdates], None]:
+    live_updates = LiveUpdates()
+    try:
+        yield {"live_updates": live_updates}
+    finally:
+        await live_updates.close()
 
 
 app = FastAPI(
+    lifespan=lifespan,
     title="Forward-Secure Group Chat",
     description=(
         "Register peer WebSocket listeners, approve group invitations, "

@@ -114,6 +114,8 @@ function validateRoster(state: ManagedGroupState, roster: Roster, deviceId: stri
 export class GroupChat {
   private personalHistory?: PersonalHistory;
   private invitations: Invitation[] = [];
+  private activeSync: Promise<ChatView> | undefined;
+  private syncAgain = false;
 
   private constructor(
     private readonly deviceId: string, private readonly account: string, private readonly security: ClientSecurity,
@@ -224,6 +226,28 @@ export class GroupChat {
   }
 
   sync(): Promise<ChatView> {
+    if (this.activeSync) {
+      this.syncAgain = true;
+    } else {
+      this.activeSync = this.reconcile();
+    }
+    return this.activeSync;
+  }
+
+  private async reconcile(): Promise<ChatView> {
+    try {
+      let view: ChatView;
+      do {
+        this.syncAgain = false;
+        view = await this.syncOnce();
+      } while (this.syncAgain);
+      return view;
+    } finally {
+      this.activeSync = undefined;
+    }
+  }
+
+  private syncOnce(): Promise<ChatView> {
     return this.run(async (data, save) => {
       let chatError = "";
       try {

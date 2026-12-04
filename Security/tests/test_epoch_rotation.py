@@ -8,40 +8,40 @@ from Security.models.group_models.managed_group_state import ManagedGroupState
 from Security.models.key_models.protocols.application_message import ApplicationMessage
 from Security.models.key_models.protocols.commit import SignedCommit
 from Security.models.key_models.protocols.proposal import Proposal
-from Security.models.user import User
-from Security.services.group_services.group_service import GroupService
-from Security.services.group_services.key_services.key_package_service import (
-    KeyPackageService, TrustedIdentity,
+from Security.models._user import _User
+from Security._services.group_services.key_services.key_package_service import (
+    TrustedIdentity, _generate_packages,
 )
-from Security.services.group_services.key_services.tree_key_service import TreeKeyService
-from Security.services.message_services.message_service import MessageService, RatchetStep
+from Security._services.group_services.key_services.tree_key_service import _TreeKeyService
+from Security._services.message_services.message_service import _RatchetStep
 
 
-Chat = tuple[GroupService, MessageService, list[User], str]
+from .protocol_services import ProtocolGroups, ProtocolMessages
+
+Chat = tuple[ProtocolGroups, ProtocolMessages, list[_User], str]
 
 
-def managed(user: User, group_id: str) -> ManagedGroupState:
+def managed(user: _User, group_id: str) -> ManagedGroupState:
     state = user.groups[group_id]
     assert isinstance(state, ManagedGroupState)
     return state
 
 
-def identity(user: User) -> TrustedIdentity:
+def identity(user: _User) -> TrustedIdentity:
     return TrustedIdentity(user.user_id.encode(), user.signing_key.public_key().public_bytes_raw())
 
 
 @pytest.fixture
 def chat() -> Chat:
-    packages = KeyPackageService()
-    groups = GroupService(packages, TreeKeyService())
-    messages = MessageService()
-    alice, bob, charlie = [User(name, name) for name in ("alice", "bob", "charlie")]
+    groups = ProtocolGroups(_TreeKeyService())
+    messages = ProtocolMessages()
+    alice, bob, charlie = [_User(name, name) for name in ("alice", "bob", "charlie")]
     state = groups.create_group(alice, "Rotation test")
     gid = state.group_id
     members = [alice]
     for peer in (bob, charlie):
         expected = identity(peer)
-        package, = packages.generate_packages(peer, expected.credential, 1)
+        package, = _generate_packages(peer, expected.credential, 1)
         result = groups.add_member(alice, managed(alice, gid), package, expected)
         for existing in members[1:]:
             existing.groups[gid] = groups.apply_commit(managed(existing, gid), result.commit)
@@ -51,7 +51,7 @@ def chat() -> Chat:
     return groups, messages, members, gid
 
 
-def send(messages: MessageService, members: list[User], gid: str, sender: User, text: str) -> ApplicationMessage:
+def send(messages: ProtocolMessages, members: list[_User], gid: str, sender: _User, text: str) -> ApplicationMessage:
     packet = messages.encrypt(sender, sender.groups[gid], text)
     for peer in members:
         if peer is not sender:
@@ -59,7 +59,7 @@ def send(messages: MessageService, members: list[User], gid: str, sender: User, 
     return packet
 
 
-def rotate(groups: GroupService, members: list[User], gid: str) -> SignedCommit:
+def rotate(groups: ProtocolGroups, members: list[_User], gid: str) -> SignedCommit:
     alice = members[0]
     result = groups.rotate_epoch(alice, managed(alice, gid))
     for peer in members[1:]:
@@ -73,16 +73,16 @@ def test_ratchet_advances_only_after_signature_verification(chat: Chat, monkeypa
     sender, receiver, other = (managed(peer, gid) for peer in (alice, bob, charlie))
     leaf = sender.own_leaf_index
     initial: list[SenderRatchet] = []
-    derived: list[RatchetStep] = []
+    derived: list[_RatchetStep] = []
     advance = messages.advance_ratchet
 
-    def count_derivation(ratchet: SenderRatchet) -> RatchetStep:
+    def count_derivation(ratchet: SenderRatchet) -> _RatchetStep:
         initial.append(ratchet)
         step = advance(ratchet)
         derived.append(step)
         return step
 
-    monkeypatch.setattr(messages, "advance_ratchet", count_derivation)
+    monkeypatch.setattr(messages, "_advance_ratchet", count_derivation)
     packet = messages.encrypt(alice, sender, "Verified message")
     assert len(derived) == 1 and initial[0].next_generation == 0
 

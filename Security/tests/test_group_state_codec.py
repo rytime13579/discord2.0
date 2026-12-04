@@ -10,24 +10,24 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from Security.models.group_models.group_state import EPOCH_MESSAGE_LIMIT, SenderRatchet
 from Security.models.group_models.managed_group_state import ManagedGroupState
 from Security.models.group_models.ratchet_tree import RatchetTree
-from Security.models.user import User
-from Security.services.group_services.group_service import GroupService
-from Security.services.group_services.group_service_helpers.group_state_codec import decode_epoch_zero, encode_epoch_zero
-from Security.services.group_services.key_services.key_package_service import KeyPackageService, TrustedIdentity
-from Security.services.group_services.key_services.tree_key_service import TreeKeyService
-from Security.services.message_services.message_service import MessageService
+from Security.models._user import _User
+from Security._services.group_services.group_service_helpers.group_state_codec import decode_epoch_zero, encode_epoch_zero
+from Security._services.group_services.key_services.key_package_service import TrustedIdentity, _generate_packages
+from Security._services.group_services.key_services.tree_key_service import _TreeKeyService
+
+from .protocol_services import ProtocolGroups, ProtocolMessages
 
 _TITLE = 'Étude, "6200" 🔑'
 
 
 @pytest.fixture
-def founder() -> tuple[User, ManagedGroupState]:
-    user = User("alice", "Alice")
-    service = GroupService(KeyPackageService(), TreeKeyService())
+def founder() -> tuple[_User, ManagedGroupState]:
+    user = _User("alice", "Alice")
+    service = ProtocolGroups(_TreeKeyService())
     return user, service.create_group(user, _TITLE)
 
 
-def _signing_key(user: User) -> bytes:
+def _signing_key(user: _User) -> bytes:
     return user.signing_key.public_key().public_bytes_raw()
 
 
@@ -35,7 +35,7 @@ def _document(state: ManagedGroupState) -> dict[str, object]:
     return cast(dict[str, object], loads(encode_epoch_zero(state)))
 
 
-def test_round_trip_preserves_exact_founder_state(founder: tuple[User, ManagedGroupState]) -> None:
+def test_round_trip_preserves_exact_founder_state(founder: tuple[_User, ManagedGroupState]) -> None:
     user, original = founder
     snapshot = encode_epoch_zero(original)
     restored = decode_epoch_zero(snapshot, _signing_key(user))
@@ -44,7 +44,7 @@ def test_round_trip_preserves_exact_founder_state(founder: tuple[User, ManagedGr
     assert (restored.epoch, restored.own_leaf_index) == (0, 0)
     assert restored.member_signing_keys == original.member_signing_keys == (_signing_key(user),)
     assert restored.transcript_hash == original.transcript_hash
-    assert not restored.has_sender_ratchets()
+    assert not restored._has_sender_ratchets()  # pyright: ignore[reportPrivateUsage]
     assert restored.epoch_message_count == 0
     assert not restored.rotation_due
 
@@ -78,33 +78,32 @@ def test_round_trip_preserves_exact_founder_state(founder: tuple[User, ManagedGr
     assert restored.transcript_hash == sha256(previous_genesis).digest()
 
 
-def test_restored_founder_can_add_first_member(founder: tuple[User, ManagedGroupState]) -> None:
+def test_restored_founder_can_add_first_member(founder: tuple[_User, ManagedGroupState]) -> None:
     user, original = founder
     restored = decode_epoch_zero(encode_epoch_zero(original), _signing_key(user))
-    packages = KeyPackageService()
-    groups = GroupService(packages, TreeKeyService())
-    invitee = User("bob", "Bob")
-    package, = packages.generate_packages(invitee, b"bob", 1)
+    groups = ProtocolGroups(_TreeKeyService())
+    invitee = _User("bob", "Bob")
+    package, = _generate_packages(invitee, b"bob", 1)
     result = groups.add_member(user, restored, package, TrustedIdentity(b"bob", _signing_key(invitee)))
     joined = groups.accept_welcome(invitee, result.welcome, expected_inviter=TrustedIdentity(b"alice", _signing_key(user)))
 
     assert joined.group_id == restored.group_id
     assert joined.epoch == result.state.epoch == 1
-    messages = MessageService()
+    messages = ProtocolMessages()
     packet = messages.encrypt(user, result.state, "Welcome")
     assert messages.decrypt(joined, packet) == "Welcome"
 
 
-def test_encode_rejects_sender_progress_even_at_epoch_zero(founder: tuple[User, ManagedGroupState]) -> None:
+def test_encode_rejects_sender_progress_even_at_epoch_zero(founder: tuple[_User, ManagedGroupState]) -> None:
     user, state = founder
-    _ = MessageService().encrypt(user, state, "Epoch-zero message")
+    _ = ProtocolMessages().encrypt(user, state, "Epoch-zero message")
     assert state.epoch == 0
     assert state.epoch_message_count == 1
     with pytest.raises(ValueError, match="sender ratchet progress"):
         _ = encode_epoch_zero(state)
 
 
-def test_encode_rejects_a_ratchet_entry_with_zero_messages(founder: tuple[User, ManagedGroupState]) -> None:
+def test_encode_rejects_a_ratchet_entry_with_zero_messages(founder: tuple[_User, ManagedGroupState]) -> None:
     _, state = founder
     state.set_sender_ratchet(0, SenderRatchet(chain_secret=bytes(32)))
     assert state.epoch_message_count == 0
@@ -112,11 +111,11 @@ def test_encode_rejects_a_ratchet_entry_with_zero_messages(founder: tuple[User, 
         _ = encode_epoch_zero(state)
 
 
-def test_restored_founder_can_rotate_after_seven_messages(founder: tuple[User, ManagedGroupState]) -> None:
+def test_restored_founder_can_rotate_after_seven_messages(founder: tuple[_User, ManagedGroupState]) -> None:
     user, original = founder
     state = decode_epoch_zero(encode_epoch_zero(original), _signing_key(user))
-    groups = GroupService(KeyPackageService(), TreeKeyService())
-    messages = MessageService()
+    groups = ProtocolGroups(_TreeKeyService())
+    messages = ProtocolMessages()
 
     with pytest.raises(ValueError, match="limit has not been reached"):
         _ = groups.rotate_epoch(user, state)
@@ -132,13 +131,13 @@ def test_restored_founder_can_rotate_after_seven_messages(founder: tuple[User, M
     assert result.commit.proposals[0].action == "rotate"
     assert result.state.epoch == 1
     assert result.state.epoch_message_count == 0
-    assert not result.state.has_sender_ratchets()
+    assert not result.state._has_sender_ratchets()  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(ValueError, match="founder at leaf 0 in epoch 0"):
         _ = encode_epoch_zero(result.state)
     assert messages.encrypt(user, result.state, "After rotation").epoch == 1
 
 
-def test_encode_rejects_inconsistent_founder_state(founder: tuple[User, ManagedGroupState]) -> None:
+def test_encode_rejects_inconsistent_founder_state(founder: tuple[_User, ManagedGroupState]) -> None:
     _, state = founder
     for invalid, message in (
         (replace(state, epoch=1), "founder at leaf 0 in epoch 0"),
@@ -155,7 +154,7 @@ def test_encode_rejects_inconsistent_founder_state(founder: tuple[User, ManagedG
 
     tree = state.ratchet_tree
     leaf_key = tree.get_leaf(0).public_key
-    tree.blank_leaf(0)
+    tree._blank_leaf(0)  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(ValueError, match="occupied founder leaf"):
         _ = encode_epoch_zero(state)
     _ = tree.insert_leaf(leaf_key)
@@ -181,7 +180,7 @@ def test_encode_rejects_inconsistent_founder_state(founder: tuple[User, ManagedG
     ],
 )
 def test_decode_rejects_invalid_snapshot_fields(
-    founder: tuple[User, ManagedGroupState], field: str, value: object, message: str
+    founder: tuple[_User, ManagedGroupState], field: str, value: object, message: str
 ) -> None:
     user, state = founder
     document = _document(state)
@@ -190,7 +189,7 @@ def test_decode_rejects_invalid_snapshot_fields(
         _ = decode_epoch_zero(dumps(document).encode(), _signing_key(user))
 
 
-def test_decode_rejects_missing_field_and_invalid_epoch_secret(founder: tuple[User, ManagedGroupState]) -> None:
+def test_decode_rejects_missing_field_and_invalid_epoch_secret(founder: tuple[_User, ManagedGroupState]) -> None:
     user, state = founder
     signing_key = _signing_key(user)
     document = _document(state)
@@ -207,7 +206,7 @@ def test_decode_rejects_missing_field_and_invalid_epoch_secret(founder: tuple[Us
 
 @pytest.mark.parametrize("snapshot", [b"\xff", b"not JSON", b'{"version":1,"version":1}'])
 def test_invalid_json_does_not_leak_input(
-    founder: tuple[User, ManagedGroupState], snapshot: bytes
+    founder: tuple[_User, ManagedGroupState], snapshot: bytes
 ) -> None:
     user, _ = founder
     with pytest.raises(ValueError, match="Invalid UTF-8 JSON") as error:
@@ -215,7 +214,7 @@ def test_invalid_json_does_not_leak_input(
     assert error.value.__context__ is None
 
 
-def test_decode_rejects_another_accounts_signing_key(founder: tuple[User, ManagedGroupState]) -> None:
+def test_decode_rejects_another_accounts_signing_key(founder: tuple[_User, ManagedGroupState]) -> None:
     _, state = founder
     with pytest.raises(ValueError, match="signing key does not match the account"):
-        _ = decode_epoch_zero(encode_epoch_zero(state), _signing_key(User("bob", "Bob")))
+        _ = decode_epoch_zero(encode_epoch_zero(state), _signing_key(_User("bob", "Bob")))

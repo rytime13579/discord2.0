@@ -1,5 +1,3 @@
-# Security/models/user.py
-
 from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -8,8 +6,11 @@ from .group_models.group_state import GroupState
 from .key_models.key_package import PrivateKeyPackage
 
 
+__all__ = ["_User"]
+
+
 @dataclass(eq=False)
-class User:
+class _User:
     """Store a participant's identity and local group state.
 
     The user ID identifies the participant, and the display name is the

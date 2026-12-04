@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from ....models.group_models.group_state import EpochSecrets
 from ....models.group_models.managed_group_state import ManagedGroupState
 from ....models.group_models.ratchet_tree import RatchetTree
-from .commit_codec import CommitCodec
+from .commit_codec import _genesis_transcript_hash
 
 _VERSION = 1
 _BINARY_SIZE = 32
@@ -68,7 +68,7 @@ def _check_scope(epoch: object, own_leaf_index: object) -> None:
 def _check_genesis(
     group_id: str, title: str, leaf_public_key: bytes, signing_public_key: bytes, transcript_hash: bytes
 ) -> None:
-    expected = CommitCodec().genesis_transcript_hash(group_id, title, leaf_public_key, signing_public_key)
+    expected = _genesis_transcript_hash(group_id, title, leaf_public_key, signing_public_key)
     if not compare_digest(_fixed_bytes(transcript_hash), expected):
         raise ValueError("Epoch-zero genesis transcript hash mismatch.")
 
@@ -77,7 +77,7 @@ def encode_epoch_zero(state: ManagedGroupState) -> bytes:
     """Encode an unused founder state as version-1 UTF-8 JSON."""
     _check_scope(state.epoch, state.own_leaf_index)
     # The epoch message count is derived from these entries, even if it is currently zero.
-    if state.has_sender_ratchets():
+    if state._has_sender_ratchets():  # pyright: ignore[reportPrivateUsage]
         raise ValueError("Epoch-zero snapshots cannot include sender ratchet progress.")
     secrets = state.epoch_secrets
     if secrets is None:

@@ -45,7 +45,7 @@ class GroupState:
     def private_tree_keys_snapshot(self) -> dict[int, X25519PrivateKey]:
         return self._private_tree_keys.copy()
 
-    def require_init_secret(self) -> bytes:
+    def _require_init_secret(self) -> bytes:
         if self._epoch_secrets is None:
             raise ValueError("Current epoch secrets are missing.")
         return self._epoch_secrets.init_secret
@@ -62,14 +62,14 @@ class GroupState:
     def get_sender_ratchet(self, leaf_index: int) -> SenderRatchet | None:
         return self._sender_ratchets.get(leaf_index)
 
-    def has_sender_ratchets(self) -> bool:
+    def _has_sender_ratchets(self) -> bool:
         """Return whether any sender ratchet has been recorded."""
         return bool(self._sender_ratchets)
 
     def set_sender_ratchet(self, leaf_index: int, ratchet: SenderRatchet) -> None:
         self._sender_ratchets[leaf_index] = ratchet
 
-    def copy_for_message(self) -> Self:
+    def _copy_for_message(self) -> Self:
         """Copy the ratchet map so a message can stage an independent state."""
         return replace(self, _sender_ratchets={leaf: replace(ratchet) for leaf, ratchet in self._sender_ratchets.items()})
 

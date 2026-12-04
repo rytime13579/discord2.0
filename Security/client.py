@@ -14,12 +14,12 @@ from .models.key_models.key_package import PrivateKeyPackage, PublicKeyPackage
 from .models.key_models.protocols.application_message import ApplicationMessage
 from .models.key_models.protocols.commit import SignedCommit
 from .models.key_models.protocols.welcome import Welcome
-from .models.user import User
-from .services.group_services.group_service import GroupService
-from .services.group_services.group_service_helpers.welcome_service import WelcomeService
-from .services.group_services.key_services.key_package_service import KeyPackageService, TrustedIdentity
-from .services.group_services.key_services.tree_key_service import TreeKeyService
-from .services.message_services.message_service import MessageService, MissingSenderGeneration
+from .models._user import _User
+from ._services.group_services.group_service import _GroupService
+from ._services.group_services.group_service_helpers.welcome_service import _WelcomeService
+from ._services.group_services.key_services.key_package_service import TrustedIdentity, _generate_packages, _verify_package
+from ._services.group_services.key_services.tree_key_service import _TreeKeyService
+from ._services.message_services.message_service import _MessageService, MissingSenderGeneration
 
 __all__ = [
     "ClientSecurity", "DecryptedMessage", "EncryptedMessage", "GeneratedKeyPackage",
@@ -59,7 +59,7 @@ class _StagedCommit:
         self._updated: ManagedGroupState | None = updated
         self._lock = Lock()
 
-    def consume(self, group: ManagedGroupState) -> ManagedGroupState:
+    def _consume(self, group: ManagedGroupState) -> ManagedGroupState:
         with self._lock:
             updated = self._updated
             if updated is None:
@@ -85,41 +85,40 @@ class ClientSecurity:
             raise ValueError("The saved account signing key is invalid.") from None
         self._user_id: str = user_id
         self._display_name: str = display_name
-        self._packages: KeyPackageService = KeyPackageService()
-        self._groups: GroupService = GroupService(self._packages, TreeKeyService())
-        self._welcomes: WelcomeService = WelcomeService()
-        self._messages: MessageService = MessageService()
+        self._groups: _GroupService = _GroupService(_TreeKeyService())
+        self._welcomes: _WelcomeService = _WelcomeService()
+        self._messages: _MessageService = _MessageService()
 
     @property
     def signing_public_key(self) -> bytes:
         return self._signing_key.public_key().public_bytes_raw()
 
-    def _user(self) -> User:
-        return User(self._user_id, self._display_name, self._signing_key)
+    def _user(self) -> _User:
+        return _User(self._user_id, self._display_name, self._signing_key)
 
     def generate_key_packages(self, count: int = 1) -> list[GeneratedKeyPackage]:
         user = self._user()
-        packages = self._packages.generate_packages(user, user.user_id.encode("utf-8"), count)
+        packages = _generate_packages(user, user.user_id.encode("utf-8"), count)
         return [GeneratedKeyPackage(package, user.private_packages[package.package_id]) for package in packages]
 
     @staticmethod
     def verify_key_package(package: PublicKeyPackage, expected_identity: TrustedIdentity) -> bool:
         """Verify a saved or received public package against a pinned identity."""
-        return KeyPackageService().verify_package(package, expected_identity)
+        return _verify_package(package, expected_identity)
 
     def create_group(self, group_id: str, title: str) -> ManagedGroupState:
-        return self._groups.create_group(self._user(), title, group_id=group_id)
+        return self._groups._create_group(self._user(), title, group_id=group_id)  # pyright: ignore[reportPrivateUsage]
 
     def add_member(
         self, group: ManagedGroupState, key_package: PublicKeyPackage, expected_identity: TrustedIdentity,
     ) -> AddMemberResult:
-        return self._groups.add_member(self._user(), group, key_package, expected_identity)
+        return self._groups._add_member(self._user(), group, key_package, expected_identity)  # pyright: ignore[reportPrivateUsage]
 
     def remove_member(self, group: ManagedGroupState, leaf_index: int) -> RemoveMemberResult:
-        return self._groups.remove_member(self._user(), group, leaf_index)
+        return self._groups._remove_member(self._user(), group, leaf_index)  # pyright: ignore[reportPrivateUsage]
 
     def rotate_epoch(self, group: ManagedGroupState) -> EpochRotationResult:
-        return self._groups.rotate_epoch(self._user(), group)
+        return self._groups._rotate_epoch(self._user(), group)  # pyright: ignore[reportPrivateUsage]
 
     def _check_local_leaf(self, group: ManagedGroupState) -> None:
         if group.require_active_signing_key(group.own_leaf_index) != self.signing_public_key:
@@ -127,23 +126,23 @@ class ClientSecurity:
 
     def process_commit(self, group: ManagedGroupState, commit: SignedCommit) -> StagedCommit:
         self._check_local_leaf(group)
-        return _StagedCommit(group, self._groups.apply_commit(group, commit))
+        return _StagedCommit(group, self._groups._apply_commit(group, commit))  # pyright: ignore[reportPrivateUsage]
 
     def merge_commit(self, group: ManagedGroupState, staged_commit: StagedCommit) -> ManagedGroupState:
         self._check_local_leaf(group)
-        return staged_commit.consume(group)
+        return staged_commit._consume(group)  # pyright: ignore[reportPrivateUsage]
 
     def join_group(
         self, welcome: Welcome, private_key_package: PrivateKeyPackage, expected_inviter: TrustedIdentity,
     ) -> ManagedGroupState:
-        return self._welcomes.open_welcome(self._user(), private_key_package, welcome, expected_inviter)
+        return self._welcomes._open_welcome(self._user(), private_key_package, welcome, expected_inviter)  # pyright: ignore[reportPrivateUsage]
 
     def encrypt_message(self, group: ManagedGroupState, plaintext: str) -> EncryptedMessage:
-        state = group.copy_for_message()
-        return EncryptedMessage(self._messages.encrypt(self._user(), state, plaintext), state)
+        state = group._copy_for_message()  # pyright: ignore[reportPrivateUsage]
+        return EncryptedMessage(self._messages._encrypt(self._user(), state, plaintext), state)  # pyright: ignore[reportPrivateUsage]
 
     def decrypt_message(self, group: ManagedGroupState, envelope: ApplicationMessage) -> DecryptedMessage:
         self._check_local_leaf(group)
-        state = group.copy_for_message()
-        sender, plaintext = self._messages.decrypt_with_sender(state, envelope)
+        state = group._copy_for_message()  # pyright: ignore[reportPrivateUsage]
+        sender, plaintext = self._messages._decrypt_with_sender(state, envelope)  # pyright: ignore[reportPrivateUsage]
         return DecryptedMessage(sender, plaintext, state)

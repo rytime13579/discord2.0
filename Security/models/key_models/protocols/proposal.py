@@ -2,6 +2,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from ..key_package import PublicKeyPackage
 
+__all__ = ["Proposal", "UpdatePath", "UpdatePathNode", "_require_payload"]
+
 @dataclass
 class Proposal:
     """Describe one Add, Remove, or Rotate at a specific group epoch."""
@@ -14,32 +16,33 @@ class Proposal:
     target_leaf_index: int | None = None
 
     def __post_init__(self) -> None:
-        _ = self.require_payload()
+        _ = _require_payload(self)
 
-    def require_payload(self) -> PublicKeyPackage | int | None:
-        """Return the payload for this action or reject an invalid proposal."""
-        if self.action == "add":
-            if not isinstance(self.invitee, PublicKeyPackage):
-                raise ValueError("An Add proposal requires an invitee package.")
-            if self.target_leaf_index is not None:
-                raise ValueError("An Add proposal cannot carry a target leaf index.")
-            return self.invitee
 
-        if self.action == "remove":
-            if self.invitee is not None:
-                raise ValueError("A Remove proposal cannot carry an invitee package.")
-            target = self.target_leaf_index
-            # bool is an int subclass, but True and False are invalid indices here.
-            if type(target) is not int or target < 0:
-                raise ValueError("A Remove proposal requires a nonnegative leaf index.")
-            return target
+def _require_payload(proposal: Proposal) -> PublicKeyPackage | int | None:
+    """Return the payload for this action or reject an invalid proposal."""
+    if proposal.action == "add":
+        if not isinstance(proposal.invitee, PublicKeyPackage):
+            raise ValueError("An Add proposal requires an invitee package.")
+        if proposal.target_leaf_index is not None:
+            raise ValueError("An Add proposal cannot carry a target leaf index.")
+        return proposal.invitee
 
-        if self.action == "rotate":
-            if self.invitee is not None or self.target_leaf_index is not None:
-                raise ValueError("A Rotate proposal cannot carry a membership payload.")
-            return None
+    if proposal.action == "remove":
+        if proposal.invitee is not None:
+            raise ValueError("A Remove proposal cannot carry an invitee package.")
+        target = proposal.target_leaf_index
+        # bool is an int subclass, but True and False are invalid indices here.
+        if type(target) is not int or target < 0:
+            raise ValueError("A Remove proposal requires a nonnegative leaf index.")
+        return target
 
-        raise ValueError(f"Unknown proposal action: {self.action!r}.")
+    if proposal.action == "rotate":
+        if proposal.invitee is not None or proposal.target_leaf_index is not None:
+            raise ValueError("A Rotate proposal cannot carry a membership payload.")
+        return None
+
+    raise ValueError(f"Unknown proposal action: {proposal.action!r}.")
 
 
 @dataclass

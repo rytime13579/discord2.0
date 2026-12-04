@@ -2,8 +2,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from Security.models.key_models.key_package import PublicKeyPackage
-from Security.server import ServerSecurity
+from Security import PublicKeyPackage, ServerSecurity
 
 from Server.core.dependencies import CurrentIdentity
 from ..models import KeyPackage, User

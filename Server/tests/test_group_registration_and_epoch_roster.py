@@ -9,8 +9,8 @@ from httpx2 import Response
 from sqlalchemy import Engine, select, update
 from sqlalchemy.orm import Session
 
-from Security.models.user import User as ClientUser
 from Server.models import ChatGroup, EpochMember, GroupEpoch
+from .client_account import ClientAccount
 from .test_user_directory_and_key_packages import (
     alice as alice,
     auth,
@@ -85,7 +85,7 @@ def test_routes_and_authorization(client: TestClient) -> None:
 
 
 @pytest.mark.parametrize("engine", ["sqlite", "postgres"], indirect=True)
-def test_epoch_history_and_retries(client: TestClient, engine: Engine, bob: ClientUser) -> None:
+def test_epoch_history_and_retries(client: TestClient, engine: Engine, bob: ClientAccount) -> None:
     register(client, "alice")
     register(client, "bob")
     group = {
@@ -171,7 +171,7 @@ def race(operation: Callable[[int], Response]) -> list[Response]:
 @pytest.mark.parametrize("engine", ["postgres"], indirect=True)
 @pytest.mark.parametrize("identical", [True, False], ids=["identical", "conflicting"])
 def test_competing_writes(
-    client: TestClient, engine: Engine, identical: bool, bob: ClientUser
+    client: TestClient, engine: Engine, identical: bool, bob: ClientAccount
 ) -> None:
     register(client, "alice")
     register(client, "bob")

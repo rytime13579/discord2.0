@@ -1,13 +1,57 @@
 # Python Security API
 
-`ServerSecurity.verify_key_package(package, *, expected_user_id, expected_signing_key)`
-accepts a `PublicKeyPackage`, the exact user ID as a string, and the pinned
-Ed25519 public key as raw bytes. It delegates to the existing key-package
-verifier, including the existing signed bytes and X25519 key checks.
+Import the supported API from the package root.
 
-`Server/services/directory.py` converts the HTTP payload to a protocol object
-and maps a failed verification to `InvalidPackage`. Directory publication
-and `Server/services/invitation.py` both use that adapter.
+| Purpose | Exports |
+| --- | --- |
+| Client and server operations | `ClientSecurity`, `ServerSecurity` |
+| Identity and key packages | `TrustedIdentity`, `PublicKeyPackage`, `PrivateKeyPackage`, `GeneratedKeyPackage` |
+| Protocol envelopes | `ApplicationMessage`, `SignedCommit`, `Proposal`, `UpdatePath`, `UpdatePathNode`, `Welcome` |
+| Operation results | `AddMemberResult`, `RemoveMemberResult`, `EpochRotationResult`, `StagedCommit`, `EncryptedMessage`, `DecryptedMessage`, `MissingSenderGeneration` |
+| State and persistence | `ManagedGroupState`, `EpochSecrets`, `SenderRatchet`, `RatchetTree`, `TreeNode`, `encode_epoch_zero`, `decode_epoch_zero` |
+| Rotation limit shared with the server | `EPOCH_MESSAGE_LIMIT` |
+
+## Python client example
+
+The client backend constructs the fa?ade with the enrolled device identity.
+The chat service uses the returned envelope and ratchet state together.
+
+```python
+from Security import ClientSecurity
+
+security = ClientSecurity(profile.id, profile.display_name, signing_private_key)
+group = security.create_group(group_id, title)
+# After the membership flow establishes an epoch, send using its current state.
+outgoing = security.encrypt_message(current_group, "Hello")
+# Persist outgoing.state and outgoing.envelope together before delivery.
+```
+
+## FastAPI example
+
+The directory adapter constructs a `PublicKeyPackage` from the request.
+The directory and invitation services supply the expected user ID and
+pinned raw Ed25519 public key. The API layer maps an invalid package to
+its existing HTTP error.
+
+```python
+from Security import PublicKeyPackage, ServerSecurity
+
+package = PublicKeyPackage(
+    payload.package_id,
+    payload.credential,
+    payload.init_public_key,
+    payload.leaf_public_key,
+    payload.signing_public_key,
+    payload.signature,
+)
+if not ServerSecurity.verify_key_package(
+    package, expected_user_id=user_id, expected_signing_key=signing_key,
+):
+    raise InvalidPackage("Package failed identity or signature verification")
+```
+
+Registration challenge signature verification lives in
+`Server/services/registration.py`.
 
 ## Client operations and state ownership
 
@@ -40,19 +84,5 @@ property lets application storage checks validate the local leaf. The active
 client generates packages on acceptance and has no standalone replenishment
 caller.
 
-## Remaining callers before internalizing services
-
-| Current dependency | Remaining callers |
-| --- | --- |
-| `KeyPackageService` and `TrustedIdentity` | Both façades delegate verification. Within Security, `group_service.py` verifies packages and consumes private packages, and `welcome_service.py` takes a trusted inviter identity. |
-| `GroupService`, `TreeKeyService`, `WelcomeService`, and `MessageService` | `Security/client.py` delegates to these services. The client imports `TrustedIdentity` and `MissingSenderGeneration` through the façade module. |
-| Group state codecs and protocol models | `Client/backend/client_backend.py` and `Client/membership/membership_service.py` use the epoch-zero codec. `Client/membership/membership_codec.py`, `Client/networking/api_client.py`, `Client/storage/state_store.py`, and the client invitation and chat models import protocol and state types for HTTP and SQLite. `Server/services/directory.py` constructs `PublicKeyPackage`. Keep the existing encodings when moving those imports. |
-| `EPOCH_MESSAGE_LIMIT` | `Server/services/archive.py` and `Server/services/groups.py` use the shared seven-message limit for archive status, writes, and roster publication. |
-
-The Security lifecycle, rotation, state-codec, and server API tests still use
-the current services directly. The directory and invitation server tests use
-`KeyPackageService` to generate fixture packages. The normal client tests
-exercise the façade through the backend, membership worker, and chat paths.
-
-Registration challenge signature verification lives in
-`Server/services/registration.py`.
+The server's archive and group roster services use the same
+`EPOCH_MESSAGE_LIMIT` as the client state. The limit is seven messages.

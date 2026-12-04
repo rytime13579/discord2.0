@@ -10,8 +10,7 @@ from uuid import UUID
 
 import httpx
 
-from Security.models.key_models.key_package import PublicKeyPackage
-from Security.models.key_models.protocols.application_message import ApplicationMessage
+from Security import PublicKeyPackage, ApplicationMessage
 
 from ..models.messaging.chat import ArchiveEntry, ArchiveReceipt, ArchiveStatus
 from ..models.groups.group_summary import GroupSummary

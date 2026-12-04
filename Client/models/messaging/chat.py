@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from uuid import UUID
 
-from Security.models.key_models.protocols.application_message import ApplicationMessage
+from Security import ApplicationMessage
 
 
 @dataclass(frozen=True, slots=True)

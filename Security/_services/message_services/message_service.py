@@ -14,10 +14,12 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 from ...models.group_models.group_state import EpochSecrets, GroupState, SenderRatchet
 from ...models.group_models.managed_group_state import ManagedGroupState
 from ...models.key_models.protocols.application_message import ApplicationMessage
-from ...models.user import User
+from ...models._user import _User
+
+__all__ = ["_MessageService", "_RatchetStep", "MissingSenderGeneration"]
 
 
-# Serialize ratchet changes across MessageService instances in this process.
+# Serialize ratchet changes across _MessageService instances in this process.
 _RATCHET_LOCK = Lock()
 _MAX_GENERATION = (1 << 32) - 1
 _SIGNATURE_LABEL = b"6200 application signature v1/"
@@ -27,7 +29,7 @@ _SIGNATURE_LABEL = b"6200 application signature v1/"
 protect the current payload, while the next ratchet carries the chain secret and
 generation counter needed for the following message."""
 @dataclass(frozen=True, repr=False)
-class RatchetStep:
+class _RatchetStep:
     """Hold the material derived for one sender generation."""
 
     message_key: bytes
@@ -43,10 +45,10 @@ class MissingSenderGeneration(ValueError):
     """A valid sender header refers to a later generation."""
 
 
-class MessageService:
+class _MessageService:
     """Sign, encrypt, and receive in-order application messages."""
 
-    def advance_ratchet(self, ratchet: SenderRatchet) -> RatchetStep:
+    def _advance_ratchet(self, ratchet: SenderRatchet) -> _RatchetStep:
         """Derive and return the message key, base nonce and next sender ratchet from the supplied ratchet without advancing it in place."""
         generation = ratchet.next_generation
         if not 0 <= generation <= _MAX_GENERATION:
@@ -55,7 +57,7 @@ class MessageService:
         material = self._expand(
             ratchet.chain_secret, b"step/" + pack(">I", generation), 60
         )
-        return RatchetStep(
+        return _RatchetStep(
             message_key=material[:16],
             nonce=material[16:28],
             next_ratchet=SenderRatchet(
@@ -63,8 +65,8 @@ class MessageService:
             ),
         )
 
-    def encrypt(
-        self, sender: User, state: GroupState, plaintext: str,
+    def _encrypt(
+        self, sender: _User, state: GroupState, plaintext: str,
     ) -> ApplicationMessage:
         """Sign and encrypt the sender’s plaintext using its group state, advance its local ratchet, and return an application message."""
         state, secrets = self._require_state(state)
@@ -80,7 +82,7 @@ class MessageService:
             if state.rotation_due:
                 raise ValueError("Epoch rotation required before sending another message.")
             ratchet = self._ratchet(state, secrets, context, leaf_index)
-            step = self.advance_ratchet(ratchet)
+            step = self._advance_ratchet(ratchet)
 
             guard = token_bytes(12)
             metadata = pack(">II12s", leaf_index, ratchet.next_generation, guard)
@@ -103,10 +105,10 @@ class MessageService:
             state.set_sender_ratchet(leaf_index, step.next_ratchet)
             return message
 
-    def decrypt(self, state: GroupState, message: ApplicationMessage) -> str:
-        return self.decrypt_with_sender(state, message)[1]
+    def _decrypt(self, state: GroupState, message: ApplicationMessage) -> str:
+        return self._decrypt_with_sender(state, message)[1]
 
-    def decrypt_with_sender(
+    def _decrypt_with_sender(
         self, state: GroupState, message: ApplicationMessage,
     ) -> tuple[int, str]:
         """Use the recipient’s group state to decrypt and verify the application message, advance the sender’s receive ratchet, and return decoded text."""
@@ -121,13 +123,13 @@ class MessageService:
             return self._member_key(state, leaf), self._ratchet(state, secrets, context, leaf)
 
         with _RATCHET_LOCK:
-            leaf, plaintext, next_chain = self.open_envelope(
+            leaf, plaintext, next_chain = self._open_envelope(
                 message, state.transcript_hash, secrets.sender_data_secret, sender,
             )
             state.set_sender_ratchet(leaf, next_chain)
             return leaf, plaintext
 
-    def open_envelope(
+    def _open_envelope(
         self, message: ApplicationMessage, transcript_hash: bytes, sender_data_secret: bytes,
         sender: Callable[[int], tuple[bytes, SenderRatchet]],
     ) -> tuple[int, str, SenderRatchet]:
@@ -139,7 +141,7 @@ class MessageService:
         if generation < ratchet.next_generation:
             raise ValueError("Message is replayed or out of order.")
 
-        step = self.advance_ratchet(ratchet)
+        step = self._advance_ratchet(ratchet)
         nonce = self._nonce(step.nonce, guard)
         plaintext = self._open_payload(message, aad, public_key, step.message_key, nonce)
         return leaf, plaintext, step.next_ratchet
@@ -210,7 +212,7 @@ class MessageService:
     @staticmethod
     def _context(state: ManagedGroupState) -> bytes:
         """Return encoded context bytes binding the managed state’s group ID, epoch and transcript hash to application messages."""
-        return MessageService._application_context(state.group_id, state.epoch, state.transcript_hash)
+        return _MessageService._application_context(state.group_id, state.epoch, state.transcript_hash)
 
     @staticmethod
     def _application_context(group_id: str, epoch: int, transcript_hash: bytes) -> bytes:

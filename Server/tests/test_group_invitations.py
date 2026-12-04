@@ -11,14 +11,13 @@ from httpx2 import Response
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
-from Security.models.user import User as ClientUser
-from Security.services.group_services.key_services.key_package_service import KeyPackageService
 from Server.core.config import get_settings
 from Server.models import EpochMember, GroupEpoch, GroupInvitation, KeyPackage, PackageClaim
 from Server.schemas.invitation_response import InvitationResponse
 from Server.schemas.public_key_package import PublicKeyPackagePayload
 from Server.services import groups, invitation
 
+from .client_account import ClientAccount
 from .test_public_registration import SIGNUP, signed_request
 from .test_user_directory_and_key_packages import (
     alice as alice, auth, bob as bob, client as client, engine as engine, register_test_account,
@@ -43,9 +42,9 @@ def created(response: Response) -> UUID:
     return InvitationResponse.model_validate_json(response.content).invitation_id
 
 
-def package_for(account: ClientUser) -> dict[str, object]:
-    package, = KeyPackageService().generate_packages(account, account.user_id.encode(), 1)
-    return PublicKeyPackagePayload.model_validate(package, from_attributes=True).model_dump(mode="json")
+def package_for(account: ClientAccount) -> dict[str, object]:
+    package, = account.security().generate_key_packages()
+    return PublicKeyPackagePayload.model_validate(package.public_package, from_attributes=True).model_dump(mode="json")
 
 
 def accept(c: TestClient, target: UUID, package: dict[str, object], caller: str = "bob") -> Response:
@@ -57,7 +56,7 @@ def claim(c: TestClient, target: UUID, caller: str = "alice") -> Response:
     return c.post(f"{INBOX}/{target}/claim", headers=auth(caller))
 
 
-def claimed_invitation(c: TestClient, group: str, invitee: ClientUser) -> UUID:
+def claimed_invitation(c: TestClient, group: str, invitee: ClientAccount) -> UUID:
     target = created(invite(c, group, invitee.user_id))
     assert accept(c, target, package_for(invitee), invitee.user_id).status_code == 200
     assert claim(c, target).status_code == 200
@@ -86,7 +85,7 @@ def race(send: Callable[[], Response]) -> list[Response]:
         return [first.result(), second.result()]
 
 
-def test_end_to_end_invitation(client: TestClient, bob: ClientUser, engine: Engine) -> None:
+def test_end_to_end_invitation(client: TestClient, bob: ClientAccount, engine: Engine) -> None:
     new_group(client)
     target = created(invite(client))
     pending = client.get(INBOX, headers=auth("bob"), params={"direction": "incoming", "status": "pending"})
@@ -120,10 +119,10 @@ def test_end_to_end_invitation(client: TestClient, bob: ClientUser, engine: Engi
 
 
 def test_access_validation_and_legacy_claim_cutover(
-    client: TestClient, engine: Engine, alice: ClientUser, bob: ClientUser,
+    client: TestClient, engine: Engine, alice: ClientAccount, bob: ClientAccount,
 ) -> None:
     with Session(engine) as db:
-        register_test_account(db, ClientUser("charlie", "Charlie"))
+        register_test_account(db, ClientAccount("charlie", "Charlie"))
     new_group(client)
     assert invite(client, caller="bob").status_code == 403
     assert invite(client, invitee="missing").status_code == 404
@@ -162,7 +161,7 @@ def test_access_validation_and_legacy_claim_cutover(
         assert db.get_one(GroupInvitation, second).status == "pending"
 
 
-def test_concurrent_create_and_claim(client: TestClient, bob: ClientUser, engine: Engine) -> None:
+def test_concurrent_create_and_claim(client: TestClient, bob: ClientAccount, engine: Engine) -> None:
     new_group(client)
     responses = race(lambda: invite(client))
     assert sorted(response.status_code for response in responses) == [200, 201]
@@ -190,7 +189,7 @@ def make_stale(engine: Engine, target: UUID) -> None:
         row.created_at = row.expires_at - timedelta(hours=1)
 
 
-def test_decline_expiry_and_resume(client: TestClient, engine: Engine, bob: ClientUser) -> None:
+def test_decline_expiry_and_resume(client: TestClient, engine: Engine, bob: ClientAccount) -> None:
     new_group(client)
     target = created(invite(client))
     for _ in range(2):
@@ -223,8 +222,8 @@ def test_decline_expiry_and_resume(client: TestClient, engine: Engine, bob: Clie
     assert roster(client, 1, ["alice", "bob"], resumable).status_code == 200
 
 
-def test_epoch_conflicts_preserve_state(client: TestClient, engine: Engine, bob: ClientUser) -> None:
-    charlie = ClientUser("charlie", "Charlie")
+def test_epoch_conflicts_preserve_state(client: TestClient, engine: Engine, bob: ClientAccount) -> None:
+    charlie = ClientAccount("charlie", "Charlie")
     with Session(engine) as db:
         register_test_account(db, charlie)
     new_group(client)
@@ -252,7 +251,7 @@ def test_epoch_conflicts_preserve_state(client: TestClient, engine: Engine, bob:
 
 
 def test_failed_epoch_write_rolls_back(
-    client: TestClient, engine: Engine, bob: ClientUser, monkeypatch: pytest.MonkeyPatch,
+    client: TestClient, engine: Engine, bob: ClientAccount, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     new_group(client)
     target = claimed_invitation(client, "demo", bob)
@@ -292,7 +291,7 @@ def test_public_signup_can_participate(client: TestClient, monkeypatch: pytest.M
         assert client.post(SIGNUP, json={}).status_code == 404
         monkeypatch.setenv("SERVER_PUBLIC_SIGNUP_ENABLED", "true")
         get_settings.cache_clear()
-        charlie = ClientUser("charlie", "Charlie")
+        charlie = ClientAccount("charlie", "Charlie")
         payload = signed_request(client, charlie.signing_key, charlie.user_id)
         signup = client.post(SIGNUP, json=payload)
         assert signup.status_code == 201

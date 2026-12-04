@@ -8,12 +8,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
-from Security.models.user import User as ClientUser
 from Server.models import ChatGroup, Message
 from Server.schemas.archive_receipt import ArchiveReceipt
 from Server.schemas.membership_delivery import MembershipInboxItem
 from Server.schemas.transcript_entry import TranscriptEntry
 from pydantic import TypeAdapter
+from .client_account import ClientAccount
 from .test_user_directory_and_key_packages import (
     alice as alice, auth, bob as bob, client as client, engine as engine, register,
 )
@@ -66,7 +66,7 @@ def test_routes_authentication_and_validation(client: TestClient) -> None:
 
 
 @pytest.mark.parametrize("engine", ["sqlite", "postgres"], indirect=True)
-def test_upload_retries_preserve_bytes_and_counter(client: TestClient, engine: Engine, bob: ClientUser) -> None:
+def test_upload_retries_preserve_bytes_and_counter(client: TestClient, engine: Engine, bob: ClientAccount) -> None:
     setup_group(client)
     headers = auth("alice")
     path = f"{MESSAGES}/{FIRST}"
@@ -91,7 +91,7 @@ def test_upload_retries_preserve_bytes_and_counter(client: TestClient, engine: E
 
 
 @pytest.mark.parametrize("engine", ["sqlite", "postgres"], indirect=True)
-def test_current_and_historical_access_and_group_scope(client: TestClient, bob: ClientUser) -> None:
+def test_current_and_historical_access_and_group_scope(client: TestClient, bob: ClientAccount) -> None:
     setup_group(client)
     alice_headers, bob_headers = auth("alice"), auth("bob")
     second = uuid4()
@@ -157,7 +157,7 @@ def test_concurrent_allocations_and_identical_retries(client: TestClient, engine
 
 
 @pytest.mark.parametrize("engine", ["postgres"], indirect=True)
-def test_seventh_slot_race_and_atomic_rotation(client: TestClient, bob: ClientUser) -> None:
+def test_seventh_slot_race_and_atomic_rotation(client: TestClient, bob: ClientAccount) -> None:
     setup_group(client)
     invitation = claimed_invitation(client, "demo", bob)
     welcome = {"delivery_id": str(uuid4()), "recipient_user_id": "bob", "kind": "welcome", "payload": "eA=="}

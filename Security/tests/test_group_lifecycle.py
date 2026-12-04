@@ -3,22 +3,22 @@ from dataclasses import replace
 import pytest
 from cryptography.exceptions import InvalidSignature, InvalidTag
 
-from Security.models.user import User
-from Security.services.group_services.group_service import GroupService
-from Security.services.group_services.key_services.key_package_service import KeyPackageService
-from Security.services.group_services.key_services.tree_key_service import TreeKeyService
-from Security.services.message_services.message_service import MessageService, MissingSenderGeneration
+from Security.models._user import _User
+from Security._services.group_services.key_services.key_package_service import _generate_packages
+from Security._services.group_services.key_services.tree_key_service import _TreeKeyService
+from Security._services.message_services.message_service import MissingSenderGeneration
+
+from .protocol_services import ProtocolGroups, ProtocolMessages
 
 from .test_epoch_rotation import Chat, chat as chat, identity, managed, send
 
 
 def test_add_welcome_and_existing_member_commit() -> None:
-    packages = KeyPackageService()
-    groups = GroupService(packages, TreeKeyService())
-    messages = MessageService()
-    alice, bob, charlie = [User(name, name.title()) for name in ("alice", "bob", "charlie")]
+    groups = ProtocolGroups(_TreeKeyService())
+    messages = ProtocolMessages()
+    alice, bob, charlie = [_User(name, name.title()) for name in ("alice", "bob", "charlie")]
     founder = groups.create_group(alice, "Lifecycle")
-    bob_package, = packages.generate_packages(bob, identity(bob).credential, 1)
+    bob_package, = _generate_packages(bob, identity(bob).credential, 1)
     first = groups.add_member(alice, founder, bob_package, identity(bob))
     joined = groups.accept_welcome(bob, first.welcome, expected_inviter=identity(alice))
     assert joined.epoch == first.state.epoch == 1
@@ -28,7 +28,7 @@ def test_add_welcome_and_existing_member_commit() -> None:
     )
     assert messages.decrypt(joined, messages.encrypt(alice, first.state, "first epoch")) == "first epoch"
 
-    charlie_package, = packages.generate_packages(charlie, identity(charlie).credential, 1)
+    charlie_package, = _generate_packages(charlie, identity(charlie).credential, 1)
     second = groups.add_member(alice, first.state, charlie_package, identity(charlie))
     bob_state = groups.apply_commit(joined, second.commit)
     charlie_state = groups.accept_welcome(charlie, second.welcome, expected_inviter=identity(alice))
@@ -114,7 +114,7 @@ def test_exposed_identity_key_does_not_supply_group_secrets(chat: Chat) -> None:
     alice, bob, _ = members
     receiver = managed(bob, gid)
     packet = messages.encrypt(alice, managed(alice, gid), "private")
-    identity_only = User(bob.user_id, bob.display_name, bob.signing_key)
+    identity_only = _User(bob.user_id, bob.display_name, bob.signing_key)
     assert not identity_only.groups and not identity_only.private_packages
     no_group_secrets = replace(receiver, _epoch_secrets=None, _private_tree_keys={}, _sender_ratchets={})
     with pytest.raises(ValueError, match="initialized managed group"):

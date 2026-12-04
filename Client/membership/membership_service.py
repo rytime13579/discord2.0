@@ -5,9 +5,7 @@ from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 
-from Security.client import ClientSecurity, TrustedIdentity
-from Security.models.group_models.managed_group_state import ManagedGroupState
-from Security.services.group_services.group_service_helpers.group_state_codec import decode_epoch_zero
+from Security import ClientSecurity, TrustedIdentity, ManagedGroupState, decode_epoch_zero
 
 from ..identity.service import IdentityService
 from ..networking.api_client import ApiClient, ApiClientError

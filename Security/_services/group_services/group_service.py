@@ -9,43 +9,40 @@ from uuid import uuid4
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from Security.models.group_models.remove_member_result import RemoveMemberResult
-
 from ...models.group_models.add_member_result import AddMemberResult
 from ...models.group_models.epoch_rotation_result import EpochRotationResult
 from ...models.group_models.group_state import EpochSecrets
 from ...models.group_models.managed_group_state import ManagedGroupState
 from ...models.group_models.ratchet_tree import RatchetTree, TreeNode
+from ...models.group_models.remove_member_result import RemoveMemberResult
 from ...models.key_models.key_package import PublicKeyPackage
 from ...models.key_models.protocols.commit import Commit, SignedCommit
 from ...models.key_models.protocols.proposal import Proposal
 from ...models.key_models.protocols.welcome import Welcome
-from ...models.user import User
-from .group_service_helpers.commit_codec import CommitCodec
-from .group_service_helpers.epoch_key_schedule import EpochKeySchedule
-from .group_service_helpers.welcome_service import WelcomeService
-from .key_services.key_package_service import KeyPackageService, TrustedIdentity
-from .key_services.tree_key_service import TreeKeyService, TreeUpdateSecrets
+from ...models._user import _User
+from .group_service_helpers.commit_codec import _genesis_transcript_hash, _encode_context, _encode_body
+from .group_service_helpers.epoch_key_schedule import _derive_epoch_secrets, _derive_next_seed
+from .group_service_helpers.welcome_service import _WelcomeService
+from .key_services.key_package_service import TrustedIdentity, _verify_package, _consume_package
+from .key_services.tree_key_service import _TreeKeyService, _TreeUpdateSecrets
+
+
+__all__ = ["_GroupService"]
 
 
 """Coordinate group creation and membership changes. Creation stores the founder's
 initial state, and accepting a Welcome stores the invitee's state. Adding or
 removing a member returns a staged state for the committer and a signed Commit for
 other continuing members. Only the founder can remove a member."""
-class GroupService:
+class _GroupService:
     """Coordinate group creation and membership changes."""
 
-    def __init__(
-        self, key_packages: KeyPackageService, tree_keys: TreeKeyService
-    ) -> None:
-        """Configure the group service with the supplied key-package and tree-key services and return None."""
-        self._key_packages: KeyPackageService = key_packages
-        self._tree_keys: TreeKeyService = tree_keys
-        self._commit_codec: CommitCodec = CommitCodec()
-        self._welcomes: WelcomeService = WelcomeService()
+    def __init__(self, tree_keys: _TreeKeyService) -> None:
+        self._tree_keys: _TreeKeyService = tree_keys
+        self._welcomes: _WelcomeService = _WelcomeService()
 
-    def create_group(
-        self, creator: User, title: str, *, group_id: str | None = None,
+    def _create_group(
+        self, creator: _User, title: str, *, group_id: str | None = None,
     ) -> ManagedGroupState:
         """Create a group with the given title for the creator, store its epoch-zero state on the creator, and return that state."""
         if group_id is None:
@@ -64,16 +61,16 @@ class GroupService:
             own_leaf_index=0,
             ratchet_tree=tree,
             _private_tree_keys={0: leaf_key},
-            _epoch_secrets=EpochKeySchedule.derive_epoch_secrets(seed),
+            _epoch_secrets=_derive_epoch_secrets(seed),
             member_signing_keys=(signing_key,),
-            transcript_hash=self._commit_codec.genesis_transcript_hash(group_id, title, public_key, signing_key),
+            transcript_hash=_genesis_transcript_hash(group_id, title, public_key, signing_key),
         )
         creator.groups[group_id] = state
         return state
 
-    def add_member(
+    def _add_member(
         self,
-        committer: User,
+        committer: _User,
         state: ManagedGroupState,
         invitee: PublicKeyPackage,
         expected: TrustedIdentity,
@@ -83,12 +80,12 @@ class GroupService:
         signing_key = committer.signing_key
         if signing_key.public_key().public_bytes_raw() != state.member_signing_keys[sender]:
             raise ValueError("The committer does not own this group state.")
-        if not self._key_packages.verify_package(invitee, expected):
+        if not _verify_package(invitee, expected):
             raise ValueError("The invitee's key package failed verification.")
 
         tree = self._stage_add(state, invitee)
-        context = self._commit_codec.encode_context(state)
-        built = self._tree_keys.build_update(state, tree, context)
+        context = _encode_context(state)
+        built = self._tree_keys._build_update(state, tree, context)  # pyright: ignore[reportPrivateUsage]
 
         proposal = Proposal(state.group_id, state.epoch, sender, "add", invitee)
         commit = SignedCommit(
@@ -101,11 +98,11 @@ class GroupService:
             signature=b"",
         )
 
-        body = self._commit_codec.encode_body(context, commit, invitee)
-        seed = EpochKeySchedule.derive_next_seed(
+        body = _encode_body(context, commit, invitee)
+        seed = _derive_next_seed(
             self._init_secret(state), built.secrets.commit_secret, body
         )
-        secrets = EpochKeySchedule.derive_epoch_secrets(seed)
+        secrets = _derive_epoch_secrets(seed)
         tag = digest(secrets.confirmation_key, body, "sha256")
         commit = replace(
             commit,
@@ -116,11 +113,11 @@ class GroupService:
         next_state = self._finish(
             state, tree, commit, roster, built.secrets, secrets, body,
         )
-        welcome = self._welcomes.build_welcome(committer, invitee, next_state, seed)
+        welcome = self._welcomes._build_welcome(committer, invitee, next_state, seed)  # pyright: ignore[reportPrivateUsage]
         return AddMemberResult(commit, welcome, next_state)
 
-    def rotate_epoch(
-        self, committer: User, state: ManagedGroupState,
+    def _rotate_epoch(
+        self, committer: _User, state: ManagedGroupState,
     ) -> EpochRotationResult:
         """Stage a signed key refresh without changing the membership roster."""
         sender = state.own_leaf_index
@@ -133,8 +130,8 @@ class GroupService:
             raise ValueError("The epoch message limit has not been reached.")
 
         tree = deepcopy(state.ratchet_tree)
-        context = self._commit_codec.encode_context(state)
-        built = self._tree_keys.build_update(state, tree, context)
+        context = _encode_context(state)
+        built = self._tree_keys._build_update(state, tree, context)  # pyright: ignore[reportPrivateUsage]
         proposal = Proposal(state.group_id, state.epoch, sender, "rotate")
         commit = SignedCommit(
             group_id=state.group_id,
@@ -145,11 +142,11 @@ class GroupService:
             confirmation_tag=b"",
             signature=b"",
         )
-        body = self._commit_codec.encode_body(context, commit)
-        seed = EpochKeySchedule.derive_next_seed(
+        body = _encode_body(context, commit)
+        seed = _derive_next_seed(
             self._init_secret(state), built.secrets.commit_secret, body
         )
-        secrets = EpochKeySchedule.derive_epoch_secrets(seed)
+        secrets = _derive_epoch_secrets(seed)
         tag = digest(secrets.confirmation_key, body, "sha256")
         commit = replace(commit, confirmation_tag=tag,
                          signature=signing_key.sign(body + tag))
@@ -159,9 +156,9 @@ class GroupService:
         )
         return EpochRotationResult(commit=commit, state=next_state)
 
-    def remove_member(
+    def _remove_member(
         self,
-        committer: User,
+        committer: _User,
         state: ManagedGroupState,
         target_leaf_index: int,
     ) -> RemoveMemberResult:
@@ -176,8 +173,8 @@ class GroupService:
             raise ValueError("The committer does not own the founder's signing key.")
 
         tree, roster = self._stage_remove(state, target_leaf_index)
-        context = self._commit_codec.encode_context(state)
-        built = self._tree_keys.build_update(state, tree, context)
+        context = _encode_context(state)
+        built = self._tree_keys._build_update(state, tree, context)  # pyright: ignore[reportPrivateUsage]
 
         proposal = Proposal(
             group_id=state.group_id,
@@ -196,11 +193,11 @@ class GroupService:
             signature=b"",
         )
 
-        body = self._commit_codec.encode_body(context, commit)
-        seed = EpochKeySchedule.derive_next_seed(
+        body = _encode_body(context, commit)
+        seed = _derive_next_seed(
             self._init_secret(state), built.secrets.commit_secret, body
         )
-        secrets = EpochKeySchedule.derive_epoch_secrets(seed)
+        secrets = _derive_epoch_secrets(seed)
         tag = digest(secrets.confirmation_key, body, "sha256")
         commit = replace(
             commit,
@@ -228,12 +225,12 @@ class GroupService:
         _ = state.require_active_signing_key(target_leaf_index)
 
         tree = deepcopy(state.ratchet_tree)
-        tree.blank_leaf(target_leaf_index)
+        tree._blank_leaf(target_leaf_index)  # pyright: ignore[reportPrivateUsage]
         roster = list(state.member_signing_keys)
         roster[target_leaf_index] = None
         return tree, tuple(roster)
 
-    def apply_commit(
+    def _apply_commit(
         self,
         state: ManagedGroupState,
         commit: Commit,
@@ -253,9 +250,9 @@ class GroupService:
             raise ValueError("Expected exactly one membership proposal.")
         proposal = commit.proposals[0]
 
-        context = self._commit_codec.encode_context(state)
+        context = _encode_context(state)
         # The codec checks the proposal's group, epoch, sender, action, and payload.
-        body = self._commit_codec.encode_body(context, commit)
+        body = _encode_body(context, commit)
         verifier = Ed25519PublicKey.from_public_bytes(sender_key)
         verifier.verify(commit.signature, body + commit.confirmation_tag)
 
@@ -266,7 +263,7 @@ class GroupService:
                 raise ValueError("The Add proposal is missing its invitee.")
 
             identity = TrustedIdentity(invitee.credential, invitee.signing_public_key)
-            if not self._key_packages.verify_package(invitee, identity):
+            if not _verify_package(invitee, identity):
                 raise ValueError("Invalid key package in the Add proposal.")
 
             tree = self._stage_add(state, invitee)
@@ -295,26 +292,26 @@ class GroupService:
         else:
             raise ValueError(f"Unsupported membership action: {proposal.action!r}.")
 
-        update = self._tree_keys.process_updates(
+        update = self._tree_keys._process_updates(  # pyright: ignore[reportPrivateUsage]
             state, tree, sender, commit.update_path, context
         )
-        seed = EpochKeySchedule.derive_next_seed(
+        seed = _derive_next_seed(
             self._init_secret(state), update.commit_secret, body
         )
-        secrets = EpochKeySchedule.derive_epoch_secrets(seed)
+        secrets = _derive_epoch_secrets(seed)
         expected_tag = digest(secrets.confirmation_key, body, "sha256")
         if not compare_digest(commit.confirmation_tag, expected_tag):
             raise ValueError("Commit confirmation failed.")
 
         return self._finish(state, tree, commit, roster, update, secrets, body)
 
-    def accept_welcome(
-        self, user: User, welcome: Welcome, *, expected_inviter: TrustedIdentity
+    def _accept_welcome(
+        self, user: _User, welcome: Welcome, *, expected_inviter: TrustedIdentity
     ) -> ManagedGroupState:
         """Open the user’s Welcome with the expected inviter identity, consume the private package, and store and return the joined state."""
         package = user.private_packages[welcome.package_id]
-        state = self._welcomes.open_welcome(user, package, welcome, expected_inviter)
-        self._key_packages.consume_package(user, welcome.package_id)
+        state = self._welcomes._open_welcome(user, package, welcome, expected_inviter)  # pyright: ignore[reportPrivateUsage]
+        _consume_package(user, welcome.package_id)
         user.groups[state.group_id] = state
         return state
 
@@ -326,7 +323,7 @@ class GroupService:
             raise ValueError("This signing identity is already in the group.")
 
         tree = deepcopy(state.ratchet_tree)
-        _ = tree.insert_member(invitee)
+        _ = tree._insert_member(invitee)  # pyright: ignore[reportPrivateUsage]
         return tree
 
     def _finish(
@@ -335,7 +332,7 @@ class GroupService:
         tree: RatchetTree,
         commit: Commit,
         roster: tuple[bytes | None, ...],
-        update: TreeUpdateSecrets,
+        update: _TreeUpdateSecrets,
         secrets: EpochSecrets,
         body: bytes,
     ) -> ManagedGroupState:
@@ -382,4 +379,4 @@ class GroupService:
     @staticmethod
     def _init_secret(state: ManagedGroupState) -> bytes:
         """Return the current initialization secret from the supplied managed state."""
-        return state.require_init_secret()
+        return state._require_init_secret()  # pyright: ignore[reportPrivateUsage]

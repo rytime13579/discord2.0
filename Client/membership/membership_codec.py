@@ -6,13 +6,19 @@ from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from Security.models.group_models.group_state import EpochSecrets, SenderRatchet
-from Security.models.group_models.managed_group_state import ManagedGroupState
-from Security.models.group_models.ratchet_tree import RatchetTree, TreeNode
-from Security.models.key_models.key_package import PublicKeyPackage
-from Security.models.key_models.protocols.commit import SignedCommit
-from Security.models.key_models.protocols.proposal import Proposal, UpdatePath, UpdatePathNode
-from Security.models.key_models.protocols.welcome import Welcome
+from Security import (
+    EpochSecrets,
+    SenderRatchet,
+    ManagedGroupState,
+    RatchetTree,
+    TreeNode,
+    PublicKeyPackage,
+    SignedCommit,
+    Proposal,
+    UpdatePath,
+    UpdatePathNode,
+    Welcome,
+)
 
 from ..models.groups.membership import LeafRoster, MembershipArtifact, MembershipPublication
 

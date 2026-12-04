@@ -4,8 +4,7 @@ import pytest
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from Security.client import ClientSecurity, TrustedIdentity
-from Security.models.group_models.managed_group_state import ManagedGroupState
+from Security import ClientSecurity, TrustedIdentity, ManagedGroupState
 
 
 def device(user_id: str) -> ClientSecurity:

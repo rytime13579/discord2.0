@@ -17,12 +17,14 @@ from ....models.group_models.group_state import GroupState
 from ....models.group_models.ratchet_tree import RatchetTree, TreeNode
 from ....models.key_models.protocols.proposal import UpdatePath, UpdatePathNode
 
+__all__ = ["_TreeKeyService", "_TreeUpdateSecrets"]
+
 
 """Hold the private results of building or processing a tree update. The commit secret
 feeds the epoch key schedule, and the node-indexed private keys are installed in the
 member’s next local tree state."""
 @dataclass(repr=False)
-class TreeUpdateSecrets:
+class _TreeUpdateSecrets:
     """Hold the private results of building or processing a tree update."""
 
     commit_secret: bytes
@@ -33,25 +35,25 @@ class TreeUpdateSecrets:
 goes into the membership Commit, while the committer uses the secrets to construct
 its own next-epoch state."""
 @dataclass
-class BuiltUpdate:
+class _BuiltUpdate:
     """Pair a committer’s public update path with its local tree update secrets."""
 
     update_path: UpdatePath
-    secrets: TreeUpdateSecrets = field(repr=False)
+    secrets: _TreeUpdateSecrets = field(repr=False)
 
 
 """Build the committer’s update path and recover the corresponding secrets for
 continuing members. Each path node carries a new public key and encrypted path
 secrets for eligible sibling-subtree leaves. A recipient checks the path against its
 staged tree and derives the private keys it can hold."""
-class TreeKeyService:
+class _TreeKeyService:
     """Build and process update paths for the course project's ratchet tree."""
 
     def __init__(self) -> None:
         """Initialize the tree update encryption suite without arguments and return None."""
         self._hpke_suite: Suite = Suite(KEM.X25519, KDF.HKDF_SHA256, AEAD.AES_128_GCM)
 
-    def derive_path_secret(
+    def _derive_path_secret(
         self, 
         path_secret: 
         bytes
@@ -59,12 +61,12 @@ class TreeKeyService:
         """Return the next 32-byte path secret derived from the current path secret."""
         return self._expand(path_secret, b"path")
 
-    def build_update(
+    def _build_update(
         self, 
         state: GroupState, 
         next_tree: RatchetTree, 
         context: bytes
-    ) -> BuiltUpdate:
+    ) -> _BuiltUpdate:
         """Use the committer’s state, staged tree and context to return a public update path together with local private keys and the commit secret."""
         sender = next_tree.get_leaf(state.own_leaf_index)
         steps = self._path_steps(state, next_tree, state.own_leaf_index)
@@ -93,21 +95,21 @@ class TreeKeyService:
                     encrypted,
                 )
             )
-            secret = self.derive_path_secret(secret)
+            secret = self._derive_path_secret(secret)
 
-        return BuiltUpdate(
+        return _BuiltUpdate(
             UpdatePath(leaf_key.public_key().public_bytes_raw(), nodes),
-            TreeUpdateSecrets(self._expand(secret, b"commit"), private_keys),
+            _TreeUpdateSecrets(self._expand(secret, b"commit"), private_keys),
         )
 
-    def process_updates(
+    def _process_updates(
         self,
         state: GroupState,
         next_tree: RatchetTree,
         sender_leaf_index: int,
         path: UpdatePath,
         context: bytes,
-    ) -> TreeUpdateSecrets:
+    ) -> _TreeUpdateSecrets:
         """Check the sender’s leaf index and update path against the current state, staged tree and context, then return recovered private keys and the commit secret."""
         if sender_leaf_index == state.own_leaf_index:
             raise ValueError("Use build_update's result for the local commit.")
@@ -158,12 +160,12 @@ class TreeKeyService:
                     raise ValueError("Derived public key does not match the update.")
 
                 private_keys[parent.node_index] = node_key
-                secret = self.derive_path_secret(secret)
+                secret = self._derive_path_secret(secret)
 
         if secret is None:
             raise ValueError("The update path has no secret for this member.")
 
-        return TreeUpdateSecrets(self._expand(secret, b"commit"), private_keys)
+        return _TreeUpdateSecrets(self._expand(secret, b"commit"), private_keys)
 
     def _path_steps(
         self, 

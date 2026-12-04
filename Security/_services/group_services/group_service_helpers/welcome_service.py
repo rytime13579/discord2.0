@@ -12,9 +12,11 @@ from ....models.group_models.managed_group_state import ManagedGroupState
 from ....models.group_models.ratchet_tree import RatchetTree, TreeNode
 from ....models.key_models.key_package import PrivateKeyPackage, PublicKeyPackage
 from ....models.key_models.protocols.welcome import Welcome
-from ....models.user import User
+from ....models._user import _User
 from ..key_services.key_package_service import TrustedIdentity
-from .epoch_key_schedule import EpochKeySchedule
+from .epoch_key_schedule import _derive_epoch_secrets
+
+__all__ = ["_WelcomeService"]
 
 """Describe the signed group information carried inside a Welcome. The fields bind the
 invitation to a package, identify the inviter and invitee slots, and record the
@@ -39,16 +41,16 @@ class _WelcomeInfo(TypedDict):
 The inviter signs the group snapshot and encrypts it and the epoch seed for the
 invitee. The invitee checks the snapshot against the trusted inviter key and its own
 package before rebuilding the local group state."""
-class WelcomeService:
+class _WelcomeService:
     """Build and open authenticated invitations for the Add flow."""
 
     def __init__(self) -> None:
         """Initialize the invitation encryption suite without arguments and return None."""
         self._hpke: Suite = Suite(KEM.X25519, KDF.HKDF_SHA256, AEAD.AES_128_GCM)
 
-    def build_welcome(
+    def _build_welcome(
         self,
-        inviter: User,
+        inviter: _User,
         invitee: PublicKeyPackage,
         next_state: ManagedGroupState,
         seed: bytes,
@@ -94,9 +96,9 @@ class WelcomeService:
             ),
         )
 
-    def open_welcome(
+    def _open_welcome(
         self,
-        invitee: User,
+        invitee: _User,
         package: PrivateKeyPackage,
         welcome: Welcome,
         expected_inviter: TrustedIdentity,
@@ -178,7 +180,7 @@ class WelcomeService:
             _private_tree_keys={
                 tree.get_leaf(own_index).node_index: package.leaf_private_key
             },
-            _epoch_secrets=EpochKeySchedule.derive_epoch_secrets(seed),
+            _epoch_secrets=_derive_epoch_secrets(seed),
             member_signing_keys=signing_keys,
             transcript_hash=transcript,
         )
@@ -191,7 +193,7 @@ class WelcomeService:
         tree: RatchetTree = RatchetTree()
         for leaf in leaves:
             # insert_member() only reads the package's leaf public key.
-            _ = tree.insert_member(PublicKeyPackage("", b"", b"", leaf, b""))
+            _ = tree._insert_member(PublicKeyPackage("", b"", b"", leaf, b""))  # pyright: ignore[reportPrivateUsage]
 
         parents: dict[str, TreeNode] = {str(node.node_index): node for node in self._parents(tree)}
         if parents.keys() != parent_keys.keys():

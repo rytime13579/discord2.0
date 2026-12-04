@@ -16,9 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from Client.identity.service import IdentityService
 from Client.models.accounts.local_identity import LocalIdentity
 from Client.models.accounts.user_profile import UserProfile
-from Security.models.key_models.key_package import PublicKeyPackage
-from Security.models.user import User as ClientUser
-from Security.services.group_services.key_services.key_package_service import KeyPackageService
+from Security import PublicKeyPackage
 from Server.core import dependencies
 from Server.core.database import Base
 from Server.main import app
@@ -27,6 +25,8 @@ from Server.schemas.public_key_package import PublicKeyPackagePayload, encode_bi
 from Server.schemas.registration_challenge_request import RegistrationChallengeRequest
 from Server.schemas.registration_request import RegistrationRequest
 from Server.services import registration
+
+from .client_account import ClientAccount
 
 
 @pytest.fixture
@@ -73,20 +73,20 @@ def engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine]:
 
 
 @pytest.fixture
-def bob() -> ClientUser:
-    return ClientUser("bob", "Bob")
+def bob() -> ClientAccount:
+    return ClientAccount("bob", "Bob")
 
 
 @pytest.fixture
-def alice() -> ClientUser:
-    return ClientUser("alice", "Alice")
+def alice() -> ClientAccount:
+    return ClientAccount("alice", "Alice")
 
 
 @pytest.fixture
 def client(
     engine: Engine,
-    alice: ClientUser,
-    bob: ClientUser,
+    alice: ClientAccount,
+    bob: ClientAccount,
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[TestClient]:
     factory = sessionmaker(engine)
@@ -104,7 +104,7 @@ class _SQLiteRegistrationClock:
         return datetime.now(UTC).replace(tzinfo=None)
 
 
-def register_test_account(db: Session, account: ClientUser) -> None:
+def register_test_account(db: Session, account: ClientAccount) -> None:
     """Register a test-owned identity with the token expected by the route tests."""
     profile = UserProfile(account.user_id, account.display_name)
     identity = LocalIdentity(profile, account.signing_key.private_bytes_raw())
@@ -153,7 +153,7 @@ def publish(c: TestClient, package: PublicKeyPackage, owner: str = "bob") -> int
     ).status_code
 
 
-def test_discovery_and_access(client: TestClient, alice: ClientUser, bob: ClientUser) -> None:
+def test_discovery_and_access(client: TestClient, alice: ClientAccount, bob: ClientAccount) -> None:
     register(client, "bob")
     register(client, "alice")
     register(client, "bob", "wss://bob.local/chat")
@@ -170,7 +170,8 @@ def test_discovery_and_access(client: TestClient, alice: ClientUser, bob: Client
     body = {"display_name": "Bob", "websocket_url": "ws://bob.local"}
     assert client.put("/api/users/bob", headers=auth("alice"), json=body).status_code == 403
 
-    package, = KeyPackageService().generate_packages(bob, b"bob", 1)
+    generated, = bob.security().generate_key_packages()
+    package = generated.public_package
     assert publish(client, package, "alice") == 422
     data = PublicKeyPackagePayload.model_validate(package, from_attributes=True)
     path = "/api/users/bob/key-packages/" + package.package_id
@@ -188,8 +189,9 @@ def test_discovery_and_access(client: TestClient, alice: ClientUser, bob: Client
         ).status_code == 422
 
 
-def test_package_validation(client: TestClient, bob: ClientUser) -> None:
-    package, = KeyPackageService().generate_packages(bob, b"bob", 1)
+def test_package_validation(client: TestClient, bob: ClientAccount) -> None:
+    generated, = bob.security().generate_key_packages()
+    package = generated.public_package
     assert publish(client, package, "unregistered") == 401
 
     register(client, "bob")
@@ -205,8 +207,8 @@ def test_package_validation(client: TestClient, bob: ClientUser) -> None:
     ):
         assert client.put(path, headers=auth("bob"), json=body | change).status_code == 422
 
-    other, = KeyPackageService().generate_packages(ClientUser("bob", "Bob"), b"bob", 1)
-    assert publish(client, other) == 422
+    other, = ClientAccount("bob", "Bob").security().generate_key_packages()
+    assert publish(client, other.public_package) == 422
     rejected = client.put(path, headers=auth("bob"), json=body | {"signature": encode_binary(bytes(64))})
     assert rejected.status_code == 422
     assert rejected.json() == {"detail": "Package failed identity or signature verification"}
@@ -214,24 +216,27 @@ def test_package_validation(client: TestClient, bob: ClientUser) -> None:
 
 @pytest.mark.parametrize("engine", ["sqlite", "postgres"], indirect=True)
 def test_directory_round_trip_and_retries(
-    client: TestClient, alice: ClientUser, bob: ClientUser, engine: Engine
+    client: TestClient, alice: ClientAccount, bob: ClientAccount, engine: Engine
 ) -> None:
     register(client, "alice")
     register(client, "bob")
-    first, second = KeyPackageService().generate_packages(bob, b"bob", 2)
+    first_result, second_result = bob.security().generate_key_packages(2)
+    first, second = first_result.public_package, second_result.public_package
 
     assert publish(client, first) == publish(client, first) == 200
 
     assert publish(client, second) == 200
-    assert first.package_id in bob.private_packages
+    assert first_result.private_package.package_id == first.package_id
+    assert first_result.private_package.init_private_key.public_key().public_bytes_raw() == first.init_public_key
+    assert first_result.private_package.leaf_private_key.public_key().public_bytes_raw() == first.leaf_public_key
 
     changed = replace(second, package_id=first.package_id)
     assert publish(
         client, replace(changed, signature=bob.signing_key.sign(changed.serialize_unsigned()))
     ) == 409
 
-    other, = KeyPackageService().generate_packages(alice, b"alice", 1)
-    collision = replace(other, package_id=first.package_id)
+    other, = alice.security().generate_key_packages()
+    collision = replace(other.public_package, package_id=first.package_id)
     signed = replace(
         collision, signature=alice.signing_key.sign(collision.serialize_unsigned())
     )

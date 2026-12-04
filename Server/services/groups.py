@@ -2,7 +2,7 @@ from uuid import UUID
 
 from sqlalchemy import func, insert, select
 
-from Security.models.group_models.group_state import EPOCH_MESSAGE_LIMIT
+from Security import EPOCH_MESSAGE_LIMIT
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 

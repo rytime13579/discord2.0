@@ -39,15 +39,24 @@ python -m Client.client_runner --server-url http://127.0.0.1:8000 --websocket-ur
 
 See [client settings](Client/README.md) for separate hosts and [server administration](Server/README.md) for signup and protocol details.
 
+## Run the browser scaffold
+
+See the [BrowserClient guide](BrowserClient/README.md) for the React app and its build. The [desktop cutover inventory](BrowserClient/CUTOVER.md) tracks the work needed to move the current chat workflows.
+
 ## Run tests
 
 Install the development dependencies into the same Python environment. The runner starts a disposable PostgreSQL Compose project on a dynamically assigned loopback port and cleans up its resources afterward.
 
 ```sh
 python -m pip install -r requirements.txt -r Client/requirements.txt -r Server/requirements-dev.txt basedpyright
+npm ci --prefix SecurityTS
+npm ci --prefix BrowserClient
+npm exec --prefix BrowserClient -- playwright install chromium
 python run_all_tests.py
 ```
 
-Run just the client suite with `python -m Client.run_tests`. Run type checking with `python -m basedpyright --pythonpath <path-to-your-python>`.
+Use Node.js 22.18 or newer. The runner also runs the BrowserClient production browser tests, the standalone SecurityTS and Python interoperability suites, and the package type checks. See the [BrowserClient guide](BrowserClient/README.md#verify) to use an installed Chromium-based browser.
+
+Run just the desktop client suite with `python -m Client.run_tests`. Run Python type checking with `python -m basedpyright --pythonpath <path-to-your-python>`.
 
 See the [Python Security API](SecurityPY/README.md), the [TypeScript Security API](SecurityTS/README.md), and the [TypeScript parity checklist](SecurityTS/PARITY.md) for supported imports, verification commands, and protocol coverage.

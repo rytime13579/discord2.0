@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the repository's Python tests and type checks."""
+"""Run the repository's Python and web tests and type checks."""
 
 import os
 import subprocess
@@ -7,6 +7,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from secrets import token_hex
+from shutil import which
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -17,10 +18,10 @@ LOCAL_SUITES = ("tests", "Client/tests", "SecurityPY/tests")
 DATABASE_SUITES = ("Server/tests",)
 
 
-def check(label: str, command: Sequence[str], env: Mapping[str, str]) -> bool:
+def check(label: str, command: Sequence[str], env: Mapping[str, str], *, cwd: Path = ROOT) -> bool:
     print(f"Running {label}", flush=True)
     try:
-        status = subprocess.run(command, cwd=ROOT, env=env, check=False).returncode
+        status = subprocess.run(command, cwd=cwd, env=env, check=False).returncode
     except OSError as error:
         print(f"{label} could not run: {error}", file=sys.stderr, flush=True)
         return False
@@ -96,6 +97,27 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
         return passed and cleaned
 
 
+def run_web_suites(env: Mapping[str, str]) -> bool:
+    npm = which("npm.cmd" if os.name == "nt" else "npm")
+    if npm is None:
+        print("BLOCKED: BrowserClient and SecurityTS checks require npm on PATH.", file=sys.stderr, flush=True)
+        return False
+
+    web_env = dict(env, SECURITY_INTEROP_PYTHON=sys.executable)
+    browser = ROOT / "BrowserClient"
+    security = ROOT / "SecurityTS"
+    checks = (
+        ("BrowserClient production browser tests", (npm, "test"), browser),
+        ("BrowserClient TypeScript", (npm, "run", "typecheck"), browser),
+        ("SecurityTS tests", (npm, "test"), security),
+        ("SecurityTS Python interoperability", (npm, "run", "test:interop"), security),
+        ("SecurityTS TypeScript", (npm, "run", "typecheck"), security),
+        ("SecurityTS browser TypeScript", (npm, "run", "typecheck:browser"), security),
+    )
+    results = [check(label, command, web_env, cwd=directory) for label, command, directory in checks]
+    return all(results)
+
+
 def main() -> int:
     env = dict(os.environ, RUN_POSTGRES_TESTS="0")
     for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_PUBLIC_SIGNUP_ENABLED"):
@@ -103,6 +125,7 @@ def main() -> int:
     results = [
         check("runner, Client and SecurityPY tests", [*PYTEST, *LOCAL_SUITES], env),
         run_database_suites(env),
+        run_web_suites(env),
         check("repository-wide BasedPyright", [sys.executable, "-m", "basedpyright", "--pythonpath", sys.executable], env),
     ]
     return 0 if all(results) else 1

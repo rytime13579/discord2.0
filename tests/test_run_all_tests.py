@@ -7,27 +7,56 @@ import pytest
 import run_all_tests as runner
 
 
-def test_main_selects_all_suites_and_propagates_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    commands: list[tuple[str, ...]] = []
+@pytest.mark.parametrize(
+    "failure",
+    [None, "repository-wide BasedPyright", "BrowserClient production browser tests", "SecurityTS Python interoperability"],
+)
+def test_main_selects_all_suites_and_propagates_failure(
+    monkeypatch: pytest.MonkeyPatch, failure: str | None,
+) -> None:
+    commands: list[tuple[tuple[str, ...], Path]] = []
 
-    def check(label: str, command: Sequence[str], env: Mapping[str, str]) -> bool:
-        commands.append(tuple(command))
+    def check(label: str, command: Sequence[str], env: Mapping[str, str], *, cwd: Path = runner.ROOT) -> bool:
+        commands.append((tuple(command), cwd))
         assert env["RUN_POSTGRES_TESTS"] == "0"
         assert "SERVER_DATABASE_URL" not in env
-        return label != "repository-wide BasedPyright"
+        if cwd == runner.ROOT / "SecurityTS":
+            assert env["SECURITY_INTEROP_PYTHON"] == runner.PYTEST[0]
+        return label != failure
 
     def database_suites(env: Mapping[str, str]) -> bool:
         return check("PostgreSQL tests", [*runner.PYTEST, "Server/tests"], env)
 
+    def find_npm(_name: str) -> str:
+        return "npm"
+
     monkeypatch.setenv("SERVER_DATABASE_URL", "developer-db")
+    monkeypatch.setattr(runner, "which", find_npm)
     monkeypatch.setattr(runner, "check", check)
     monkeypatch.setattr(runner, "run_database_suites", database_suites)
-    assert runner.main() == 1
+    assert runner.main() == (0 if failure is None else 1)
     assert commands == [
-        (*runner.PYTEST, "tests", "Client/tests", "SecurityPY/tests"),
-        (*runner.PYTEST, "Server/tests"),
-        (runner.PYTEST[0], "-m", "basedpyright", "--pythonpath", runner.PYTEST[0]),
+        ((*runner.PYTEST, "tests", "Client/tests", "SecurityPY/tests"), runner.ROOT),
+        ((*runner.PYTEST, "Server/tests"), runner.ROOT),
+        (("npm", "test"), runner.ROOT / "BrowserClient"),
+        (("npm", "run", "typecheck"), runner.ROOT / "BrowserClient"),
+        (("npm", "test"), runner.ROOT / "SecurityTS"),
+        (("npm", "run", "test:interop"), runner.ROOT / "SecurityTS"),
+        (("npm", "run", "typecheck"), runner.ROOT / "SecurityTS"),
+        (("npm", "run", "typecheck:browser"), runner.ROOT / "SecurityTS"),
+        ((runner.PYTEST[0], "-m", "basedpyright", "--pythonpath", runner.PYTEST[0]), runner.ROOT),
     ]
+
+
+def test_missing_npm_reports_required_web_suites_blocked(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def find_npm(_name: str) -> None:
+        return None
+
+    monkeypatch.setattr(runner, "which", find_npm)
+    assert not runner.run_web_suites({})
+    assert "BLOCKED: BrowserClient and SecurityTS checks require npm on PATH." in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("failure", [None, "test", "startup", "cleanup"])

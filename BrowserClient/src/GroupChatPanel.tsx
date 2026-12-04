@@ -11,10 +11,11 @@ export function GroupChatPanel({ session }: { session: BrowserSession }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const actionRunning = useRef(false);
+  const { username, device_id: deviceId } = session;
 
   useEffect(() => {
     let mounted = true;
-    void GroupChat.open(session).then(async (service) => {
+    void GroupChat.open(username, deviceId).then(async (service) => {
       if (!mounted) return;
       setChat(service);
       const next = await service.sync();
@@ -23,7 +24,7 @@ export function GroupChatPanel({ session }: { session: BrowserSession }) {
       if (mounted) setError(problem instanceof Error ? problem.message : "Could not open chat.");
     });
     return () => { mounted = false; };
-  }, [session]);
+  }, [username, deviceId]);
 
   useEffect(() => {
     if (!chat) return;
@@ -83,6 +84,34 @@ export function GroupChatPanel({ session }: { session: BrowserSession }) {
       {error && <p role="alert">{error}</p>}
       <fieldset disabled={!chat || busy}>
         <button onClick={() => void perform(async () => {})}>Sync chat</button>
+        <section aria-label="Personal history">
+          <h3>Personal history</h3>
+          {view.personalHistory ? (
+            <>
+              <p>History key version {view.personalHistory.version}</p>
+              {view.personalHistory.error && <p role="alert">{view.personalHistory.error}</p>}
+              <button onClick={() => void perform((service) => service.rotateHistory())}>Rotate history key</button>
+              <ol aria-label="Saved messages">
+                {view.personalHistory.messages.map((message) => (
+                  <li key={message.group + "/" + message.id}>
+                    <strong>{message.title}</strong>{" "}<span>{message.text}</span>
+                  </li>
+                ))}
+              </ol>
+            </>
+          ) : (
+            <form onSubmit={(event) => {
+              event.preventDefault();
+              const form = event.currentTarget;
+              const passphrase = String(new FormData(form).get("history-passphrase"));
+              form.reset();
+              void perform((service) => service.unlockHistory(passphrase));
+            }}>
+              <label>History passphrase <input name="history-passphrase" type="password" minLength={12} required autoComplete="off" /></label>
+              <button>Unlock personal history</button>
+            </form>
+          )}
+        </section>
         <form onSubmit={(event) => submit(event, "group", (service, name) => service.create(name))}>
           <label>Group name <input name="group" required /></label>
           <button>Create group</button>

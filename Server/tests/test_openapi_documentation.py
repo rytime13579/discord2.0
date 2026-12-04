@@ -55,6 +55,13 @@ def test_swagger_and_openapi_contract() -> None:
         ("/api/browser/device", "post"), ("/api/browser/devices", "get"),
         ("/api/browser/devices/{device_id}", "delete"), ("/api/browser/signout", "post"),
     }
+    history_path = "/api/browser/history/{username}"
+    history = {
+        (history_path + "/backup", "get"): {"200", "401", "403", "404", "422"},
+        (history_path + "/backup", "put"): {"200", "401", "403", "409", "422"},
+        (history_path + "/entries", "get"): {"200", "401", "403", "422"},
+        (history_path + "/entries/{message_id}", "put"): {"204", "401", "403", "409", "422"},
+    }
     with TestClient(app) as client:
         docs = client.get("/docs")
         assert docs.status_code == 200 and "/openapi.json" in docs.text
@@ -63,7 +70,7 @@ def test_swagger_and_openapi_contract() -> None:
 
     paths = cast(dict[str, dict[str, Operation]], schema.json()["paths"])
     assert {(path, method) for path, item in paths.items() for method in item} == (
-        set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public} | browser
+        set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public} | browser | set(history)
     )
     for path, statuses in public.items():
         op = paths[path]["post"]
@@ -87,6 +94,11 @@ def test_swagger_and_openapi_contract() -> None:
             assert "security" not in op
         else:
             assert op["security"] == [{"APIKeyCookie": []}]
+    for (path, method), statuses in history.items():
+        op = paths[path][method]
+        assert op["tags"] == ["Personal history"]
+        assert op["security"] == [{"APIKeyCookie": []}]
+        assert statuses <= op["responses"].keys()
 
     for method, model in (("put", "ArchiveReceipt"), ("get", "ArchivedMessageResponse")):
         param = next(p["schema"] for p in paths[archive][method]["parameters"] if p["name"] == "message_ref")

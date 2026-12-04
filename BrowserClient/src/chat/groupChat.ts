@@ -1,7 +1,8 @@
 import { PrivateKeyPackage } from "discord2-security-ts";
 import type { ClientSecurity, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
 import { BrowserAuthError, loadDeviceSecurity, request } from "./browserAuth";
-import type { BrowserSession } from "./browserAuth";
+import { PersonalHistory } from "./personalHistory";
+import type { HistoryUpload, PersonalMessage } from "./personalHistory";
 import { restore, snapshot, withChatStore } from "./chatStore";
 import { base64, decodeCommit, decodePackage, decodeWelcome, encodeCommit, encodePackage, encodeWelcome, unbase64 } from "./membershipCodec";
 
@@ -48,6 +49,7 @@ interface History {
   epoch: number;
   index: number | null;
   failed?: true;
+  accountSync?: "pending" | "synced" | HistoryUpload;
 }
 interface Publication {
   next: ReturnType<typeof snapshot>;
@@ -85,6 +87,7 @@ interface ChatData {
 export interface ChatView {
   groups: { id: string; name: string; epoch: number | null; members: string[]; founder: boolean; history: History[] }[];
   invitations: Invitation[];
+  personalHistory?: { version: number; messages: readonly PersonalMessage[]; error: string };
 }
 
 const groups = "/api/groups/";
@@ -108,11 +111,33 @@ function validateRoster(state: ManagedGroupState, roster: Roster, deviceId: stri
 }
 
 export class GroupChat {
-  private constructor(private readonly deviceId: string, private readonly security: ClientSecurity) {}
+  private personalHistory?: PersonalHistory;
 
-  static async open(session: BrowserSession): Promise<GroupChat> {
-    if (!session.device_id) throw new Error("Enroll this browser before opening chat.");
-    return new GroupChat(session.device_id, await loadDeviceSecurity(session.username, session.device_id));
+  private constructor(
+    private readonly deviceId: string, private readonly account: string, private readonly security: ClientSecurity,
+  ) {}
+
+  static async open(account: string, deviceId: string | null): Promise<GroupChat> {
+    if (!deviceId) throw new Error("Enroll this browser before opening chat.");
+    return new GroupChat(deviceId, account, await loadDeviceSecurity(account, deviceId));
+  }
+
+  async unlockHistory(passphrase: string): Promise<void> {
+    await this.run(async () => {
+      this.personalHistory = await PersonalHistory.unlock(this.account, passphrase);
+    });
+  }
+
+  async rotateHistory(): Promise<void> {
+    await this.run(async () => {
+      if (!this.personalHistory) throw new Error("Unlock personal history first.");
+      try {
+        await this.personalHistory.rotate();
+      } catch (error) {
+        if (error instanceof BrowserAuthError && error.status === 409) await this.personalHistory.refresh();
+        throw error;
+      }
+    });
   }
 
   private run<T>(use: (data: ChatData, save: Save) => Promise<T>): Promise<T> {
@@ -199,6 +224,15 @@ export class GroupChat {
   sync(): Promise<ChatView> {
     return this.run(async (data, save) => {
       await this.syncData(data, save);
+      const personalHistory = this.personalHistory;
+      let historyError = "";
+      if (personalHistory) {
+        try {
+          await this.syncPersonalHistory(personalHistory, data, save);
+        } catch (error) {
+          historyError = error instanceof Error ? error.message : "Could not sync personal history.";
+        }
+      }
       return {
         groups: data.groups.map((group) => ({
           id: group.id, name: group.name, epoch: group.state?.epoch ?? null, members: nonempty(group.roster),
@@ -206,6 +240,9 @@ export class GroupChat {
           history: [...group.history].sort((a, b) => (a.index ?? Infinity) - (b.index ?? Infinity)),
         })),
         invitations: await request<Invitation[]>(invites),
+        ...(personalHistory ? {
+          personalHistory: { version: personalHistory.version, messages: personalHistory.messages, error: historyError },
+        } : {}),
       };
     });
   }
@@ -238,6 +275,7 @@ export class GroupChat {
     try {
       const receipt = await request<Receipt>(groupPath(group.id) + "/messages/" + id, "PUT", packet);
       entry.index = receipt.transcript_index;
+      entry.accountSync = "pending";
     } catch (error) {
       if (!(error instanceof BrowserAuthError)
           || !["epoch-closed", "epoch-full", "removal-required"].includes(error.archiveRejection ?? "")) throw error;
@@ -264,7 +302,7 @@ export class GroupChat {
       state = decoded.state;
       group.state = snapshot(state);
       group.history.push({ id: packet.message_id, sender, text: decoded.plaintext,
-        index: packet.transcript_index, epoch: packet.epoch });
+        index: packet.transcript_index, epoch: packet.epoch, accountSync: "pending" });
       await save();
     }
     return batch;
@@ -408,5 +446,24 @@ export class GroupChat {
     const deliveries = await request<InboxItem[]>(inbox);
     for (const item of deliveries.sort((a, b) => a.epoch - b.epoch)) await this.apply(data, item, save);
     for (const group of data.groups) await this.syncGroup(group, save);
+  }
+
+  private async syncPersonalHistory(history: PersonalHistory, data: ChatData, save: Save): Promise<void> {
+    await history.refresh();
+    for (const group of data.groups) {
+      for (const entry of group.history) {
+        if (entry.index === null || entry.accountSync === "synced") continue;
+        if (!entry.accountSync || entry.accountSync === "pending") {
+          entry.accountSync = await history.encrypt({
+            id: entry.id, group: group.id, title: group.name, sender: entry.sender, text: entry.text, index: entry.index,
+          });
+          await save();
+        }
+        await history.upload(entry.accountSync);
+        entry.accountSync = "synced";
+        await save();
+      }
+    }
+    await history.restore();
   }
 }

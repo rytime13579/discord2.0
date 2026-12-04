@@ -38,3 +38,21 @@ npm test
 On systems that already have Chromium or Edge installed, set `BROWSER_CLIENT_CHROMIUM_PATH` to its executable path to use it for the test run. `npm test` builds the production bundle and serves it on a dynamically assigned loopback port for the Playwright smoke tests. Run `python run_all_tests.py` from the repository root for all Python, PostgreSQL, TypeScript, browser, and interoperability checks. The runner also launches the built app against a disposable PostgreSQL-backed FastAPI process to test browser authentication, encrypted group chat, offline catch-up, and retention.
 
 See the [desktop client cutover inventory](CUTOVER.md) for the routes, persistence, and coverage that still rely on the Python client.
+
+## Personal history
+
+Open **Personal history** and enter a separate, strong history passphrase. The
+first unlock creates an encrypted key backup. Use the same passphrase on
+another enrolled browser to restore your saved messages. After a page reload
+or sign-out, enter the passphrase again to resume history sync.
+
+The browser keeps a pending personal copy with each confirmed local message
+and encrypts it before uploading. Messages collected while history is locked
+are queued for the next unlock. PostgreSQL stores the encrypted copies
+independently of their group delivery batches.
+
+**Rotate history key** updates the encrypted backup before the browser uses
+the new key. The backup retains older keys for earlier messages. An unlocked
+browser reads the latest backup as it syncs. Keep the history passphrase
+available for new browsers because the server only stores encrypted history
+and cannot recover the passphrase.

@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from . import browser_auth, groups, invitations, membership, messages, registrations, users
+from . import browser_auth, groups, invitations, membership, messages, personal_history, registrations, users
 
 router = APIRouter(prefix="/api")
 router.include_router(users.router, prefix="/users")
@@ -10,3 +10,4 @@ router.include_router(registrations.router)
 router.include_router(invitations.router)
 router.include_router(membership.router)
 router.include_router(browser_auth.router)
+router.include_router(personal_history.router)

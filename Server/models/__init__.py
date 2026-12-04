@@ -8,6 +8,7 @@ from .key_package import KeyPackage
 from .membership_delivery import MembershipDelivery
 from .message import Message
 from .package_claim import PackageClaim
+from .personal_history import HistoryBackup, HistoryEntry
 from .registration_challenge import RegistrationChallenge
 from .user import User
 
@@ -21,6 +22,8 @@ __all__ = [
     "ChatGroup",
     "EpochMember",
     "GroupEpoch",
+    "HistoryBackup",
+    "HistoryEntry",
     "KeyPackage",
     "MembershipDelivery",
     "Message",

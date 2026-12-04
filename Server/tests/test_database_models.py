@@ -15,6 +15,9 @@ from Server.core.database import Base
 
 
 COLUMNS = {
+    "history_backups": {"account_id": "UUID", "version": "BIGINT", "salt": "BYTEA", "ciphertext": "BYTEA"},
+    "history_entries": {"account_id": "UUID", "message_id": "TEXT", "sequence": "BIGINT",
+                        "key_version": "BIGINT", "ciphertext": "BYTEA"},
     "browser_accounts": {"account_id": "UUID", "username": "TEXT", "password_salt": "BYTEA", "password_hash": "BYTEA"},
     "browser_devices": {"device_id": "TEXT", "account_id": "UUID", "signing_public_key": "BYTEA",
                         "revoked_at": "TIMESTAMP WITH TIME ZONE"},
@@ -96,6 +99,8 @@ NULLABLE = {
 }
 
 PRIMARY_KEYS = {
+    "history_backups": ("account_id",),
+    "history_entries": ("account_id", "message_id"),
     "browser_accounts": ("account_id",),
     "browser_devices": ("device_id",),
     "browser_sessions": ("session_id",),
@@ -118,6 +123,8 @@ EPOCH_REFERENCE = (
 )
 
 FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
+    "history_backups": {(("account_id", "browser_accounts.account_id"),)},
+    "history_entries": {(("account_id", "history_backups.account_id"),)},
     "browser_accounts": set(),
     "browser_devices": {
         (("device_id", "users.user_id"),), (("account_id", "browser_accounts.account_id"),),
@@ -169,6 +176,8 @@ def test_all_models_use_shared_metadata() -> None:
         models.BrowserAccount,
         models.BrowserDevice,
         models.BrowserSession,
+        models.HistoryBackup,
+        models.HistoryEntry,
         models.User,
         models.KeyPackage,
         models.PackageClaim,
@@ -268,7 +277,7 @@ with patch("psycopg.connect", side_effect=AssertionError("Unexpected DB connecti
     import Server.models
     from Server.core.database import Base
 
-    assert len(Base.metadata.tables) == 14
+    assert len(Base.metadata.tables) == 16
     for table in Base.metadata.sorted_tables:
         assert "CREATE TABLE" in str(CreateTable(table).compile(dialect=dialect()))
 """

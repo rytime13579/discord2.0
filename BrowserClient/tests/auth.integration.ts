@@ -300,3 +300,118 @@ test("revoking an offline device releases retention and the founder removes it o
     await second.close();
   }
 });
+
+test("personal history retries encrypted uploads and restores both key versions after group pruning", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(90_000);
+  const first = await browser.newContext({ baseURL });
+  const second = await browser.newContext({ baseURL });
+  const fresh = await browser.newContext({ baseURL });
+  const passphrase = "separate test history passphrase";
+  const account = "history-restore";
+  const api = "/api/browser/history/" + account;
+  const entries = async (page: Page) => {
+    const response = await page.request.get(api + "/entries");
+    expect(response.status()).toBe(200);
+    return await response.json() as { key_version: number; ciphertext: string; message_id: string }[];
+  };
+  const saved = (page: Page) => page.getByRole("list", { name: "Saved messages" });
+  async function unlock(page: Page) {
+    await page.getByLabel("History passphrase").fill(passphrase);
+    await page.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(saved(page)).toBeAttached();
+  }
+  try {
+    let founder = await first.newPage();
+    const member = await second.newPage();
+    await authenticate(founder, account, true);
+    const device = await authenticate(member, account);
+    await joinPair(founder, member, device, "History test room");
+    const group = "/api/groups/" + await founder.getByLabel("Group", { exact: true }).inputValue();
+    await send(founder, "message saved while locked");
+    await expect(founder.getByText("message saved while locked", { exact: true })).toBeVisible();
+    expect(await entries(founder)).toEqual([]);
+    await unlock(founder);
+    await unlock(member);
+    await expect(saved(founder).getByText("message saved while locked", { exact: true })).toBeVisible();
+    await expect(member.getByText("History key version 1")).toBeVisible();
+
+    const duplicates: string[] = [];
+    await second.route("**" + api + "/entries/*", async (route) => {
+      if (route.request().method() === "PUT") duplicates.push(route.request().url());
+      await route.continue();
+    });
+    const uploads: { url: string; body: string | null }[] = [];
+    let interrupt = true;
+    await first.route("**" + api + "/entries/*", async (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      uploads.push({ url: route.request().url(), body: route.request().postData() });
+      if (uploads.length === 1) {
+        const accepted = await route.fetch();
+        expect(accepted.status()).toBe(204);
+      }
+      if (interrupt) return route.abort();
+      return route.continue();
+    });
+    await send(founder, "first private history message");
+    await expect(founder.getByRole("region", { name: "Personal history" }).getByRole("alert")).toBeVisible();
+    expect(uploads[0]?.body).not.toContain("first private history message");
+    expect(uploads[0]?.body).not.toContain(passphrase);
+    expect(await entries(founder)).toMatchObject([{ key_version: 1 }, { key_version: 1 }]);
+
+    await founder.close();
+    interrupt = false;
+    founder = await first.newPage();
+    await founder.goto("/");
+    await unlock(founder);
+    await expect(saved(founder).getByText("first private history message", { exact: true })).toBeVisible();
+    expect(uploads.at(-1)).toEqual(uploads[0]);
+
+    // The peer also receives and saves the message using the same account-scoped ID.
+    await sync(member);
+    await expect(saved(member).getByText("first private history message", { exact: true })).toHaveCount(1);
+    expect(duplicates).toContain(uploads[0]?.url);
+    expect(await entries(member)).toHaveLength(2);
+    for (const page of [founder, member]) {
+      const renewed = page.waitForResponse((response) => response.url().endsWith("/api/browser/session/renew"));
+      await page.getByRole("button", { name: "Renew session" }).click();
+      expect((await renewed).ok()).toBe(true);
+    }
+
+    // The unlocked member cannot see the replacement backup until the founder is closed.
+    await member.route("**" + api + "/backup", (route) => route.abort());
+    await founder.getByRole("button", { name: "Rotate history key" }).click();
+    await expect(founder.getByText("History key version 2")).toBeVisible();
+    await send(founder, "second private history message");
+    await expect(saved(founder).getByText("second private history message", { exact: true })).toBeVisible();
+    await founder.getByRole("button", { name: "Remove device" }).click();
+    await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+    await founder.close();
+    await expect(member.getByText("History key version 1")).toBeVisible();
+    await member.unroute("**" + api + "/backup");
+
+    await sync(member);
+    await expect(member.getByText("History key version 2")).toBeVisible();
+    await expect(member.getByText("Membership ended")).toBeVisible();
+    expect((await member.request.get(group + "/epochs/1/messages")).status()).toBe(410);
+    const ciphertexts = await entries(member);
+    expect(ciphertexts.map((entry) => entry.key_version)).toEqual([1, 1, 2]);
+    expect(JSON.stringify(ciphertexts)).not.toContain("private history message");
+
+    const restored = await fresh.newPage();
+    await authenticate(restored, account);
+    await restored.getByLabel("History passphrase").fill("incorrect history passphrase");
+    await restored.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(restored.getByText("Could not unlock the history backup with this passphrase.")).toBeVisible();
+    await unlock(restored);
+    await expect(saved(restored).getByRole("listitem")).toHaveCount(3);
+    await expect(saved(restored).getByText("message saved while locked", { exact: true })).toBeVisible();
+    await expect(saved(restored).getByText("first private history message", { exact: true })).toBeVisible();
+    await expect(saved(restored).getByText("second private history message", { exact: true })).toBeVisible();
+    await expect(restored.getByRole("list", { name: "Messages", exact: true })).toHaveCount(0);
+  } finally {
+    await first.close();
+    await second.close();
+    await fresh.close();
+  }
+});

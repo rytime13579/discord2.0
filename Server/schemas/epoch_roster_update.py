@@ -11,6 +11,7 @@ class EpochRosterUpdate(BaseModel):
     invitation_id: UUID | None = None
     membership: MembershipPublication | None = None
     previous_message_count: Annotated[int, Field(ge=0)] | None = None
+    rotation_token: UUID | None = None
 
     @field_validator("member_user_ids")
     @classmethod

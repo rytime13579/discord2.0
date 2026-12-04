@@ -5,6 +5,7 @@ import { base64, unbase64 } from "./membershipCodec";
 
 export interface BrowserSession {
   username: string;
+  account_id?: string;
   device_id: string | null;
   device_challenge: string;
 }
@@ -23,13 +24,14 @@ export class BrowserAuthError extends Error {
   }
 }
 
-export async function request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+export async function request<T>(path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch(path, {
     method,
     credentials: "same-origin",
     cache: "no-store",
     ...(method === "GET" ? {} : { headers: { "X-Chat-CSRF": "1", "Content-Type": "application/json" } }),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(signal === undefined ? {} : { signal }),
   });
   if (!response.ok) {
     const error: unknown = await response.json().catch(() => null);

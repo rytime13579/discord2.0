@@ -21,7 +21,7 @@ export function snapshot(state: ManagedGroupState) {
     version: 1, groupId: state.groupId, title: state.title, epoch: state.epoch, ownLeafIndex: state.ownLeafIndex,
     keys, leaves: leaves.length, ratchets, transcriptHash: state.transcriptHash,
     privateTreeKeys: state.privateTreeKeysSnapshot(), epochSecrets: state.epochSecrets,
-    memberSigningKeys: state.memberSigningKeys,
+    memberSigningKeys: state.memberSigningKeys, policy: state.policy,
   };
 }
 

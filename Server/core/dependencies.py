@@ -18,6 +18,7 @@ from .database import get_session_factory as get_session_factory
 class CurrentIdentity:
     user_id: str
     signing_public_key: bytes
+    is_browser: bool = False
 
 
 bearer = HTTPBearer(auto_error=False)
@@ -64,7 +65,7 @@ def get_current_identity(
                 if session is not None and session.device_id is not None:
                     device_user = db.get_one(User, session.device_id)
                     response.headers["Cache-Control"] = "no-store"
-                    return CurrentIdentity(device_user.user_id, device_user.signing_public_key)
+                    return CurrentIdentity(device_user.user_id, device_user.signing_public_key, is_browser=True)
         except SQLAlchemyError:
             raise HTTPException(503, "Authentication temporarily unavailable") from None
 

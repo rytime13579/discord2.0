@@ -8,7 +8,7 @@ Import the supported API from the package root.
 | Identity and key packages | `TrustedIdentity`, `PublicKeyPackage`, `PrivateKeyPackage`, `GeneratedKeyPackage` |
 | Protocol envelopes | `ApplicationMessage`, `SignedCommit`, `Proposal`, `UpdatePath`, `UpdatePathNode`, `Welcome` |
 | Operation results | `AddMemberResult`, `RemoveMemberResult`, `EpochRotationResult`, `StagedCommit`, `EncryptedMessage`, `DecryptedMessage`, `MissingSenderGeneration` |
-| State and persistence | `ManagedGroupState`, `EpochSecrets`, `SenderRatchet`, `RatchetTree`, `TreeNode`, `encode_epoch_zero`, `decode_epoch_zero` |
+| State and persistence | `ManagedGroupState`, `GroupPolicy`, `EpochSecrets`, `SenderRatchet`, `RatchetTree`, `TreeNode`, `encode_epoch_zero`, `decode_epoch_zero` |
 | Rotation limit shared with the server | `EPOCH_MESSAGE_LIMIT` |
 
 ## Python client example
@@ -58,11 +58,17 @@ Registration challenge signature verification lives in
 Construct `ClientSecurity` with the device's user ID, display name, and raw
 Ed25519 private key. `generate_key_packages` returns public and private pairs
 for the caller to persist separately. `create_group` binds the supplied
-group ID to the existing genesis transcript format. `join_group` opens a
-Welcome with the private package supplied by the application.
+group ID and equal-member policy to the genesis transcript. `join_group`
+opens a Welcome with the private package and the trusted identity of the
+device that signed the Add. Existing snapshots and Welcomes retain the
+legacy policy and transcript format.
 
-Add, remove, and rotate operations return a signed Commit and the founder's
-next state. Add also returns the Welcome. The application still stages the
+An active device in an equal-member group can Add, Remove a different
+device, or Rotate. Removing a device preserves the other leaf indices and
+excludes the removed leaf from new epoch keys. `verify_removal` authenticates
+a signed Remove addressed to the local leaf so it can retire its state.
+Add, Remove, and Rotate return the signed Commit and the committer's next
+state. Add also returns the Welcome. The application stages the
 serialized publication and next state in SQLite before publishing over HTTP.
 Continuing members drain the closed epoch before calling `process_commit`.
 `merge_commit` consumes that transition once and returns the next state if

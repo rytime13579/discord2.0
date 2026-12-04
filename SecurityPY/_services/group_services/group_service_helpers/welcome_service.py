@@ -2,16 +2,17 @@ from collections.abc import Iterator
 from hashlib import sha256
 from hmac import compare_digest
 from json import dumps, loads
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
 from cryptography.hazmat.primitives.hpke import AEAD, KDF, KEM, Suite
 
+from ....models.group_models.group_policy import GroupPolicy, require_policy
 from ....models.group_models.managed_group_state import ManagedGroupState
 from ....models.group_models.ratchet_tree import RatchetTree, TreeNode
 from ....models.key_models.key_package import PrivateKeyPackage, PublicKeyPackage
-from ....models.key_models.protocols.welcome import Welcome
+from ....models.key_models.protocols.welcome import Welcome, WelcomeContext
 from ....models._user import _User
 from ..key_services.key_package_service import TrustedIdentity
 from .epoch_key_schedule import _derive_epoch_secrets
@@ -36,6 +37,7 @@ class _WelcomeInfo(TypedDict):
     parents: dict[str, str]
     transcript_hash: str
     seed_hash: str
+    policy: NotRequired[GroupPolicy]
 
 """Construct and open the invitation that brings a new member into an existing group.
 The inviter signs the group snapshot and encrypts it and the epoch seed for the
@@ -58,7 +60,7 @@ class _WelcomeService:
         """Use the inviter, invitee package, staged group state and epoch seed to return an encrypted Welcome containing signed group information."""
         tree = next_state.ratchet_tree
         leaves = [leaf.public_key for leaf in tree.iter_leaves()]
-        self._validate_slots(next_state.member_signing_keys, leaves)
+        self._validate_slots(next_state.member_signing_keys, leaves, next_state.policy)
         leaf_count = len(leaves)
         body = self._encode({
             "package_id": invitee.package_id,
@@ -78,6 +80,7 @@ class _WelcomeService:
             },
             "transcript_hash": next_state.transcript_hash.hex(),
             "seed_hash": sha256(seed).hexdigest(),
+            **({"policy": next_state.policy} if next_state.policy == "equal-member" else {}),
         })
         recipient: X25519PublicKey = X25519PublicKey.from_public_bytes(invitee.init_public_key)
         signed_info = inviter.signing_key.sign(body) + body
@@ -102,6 +105,7 @@ class _WelcomeService:
         package: PrivateKeyPackage,
         welcome: Welcome,
         expected_inviter: TrustedIdentity,
+        expected: WelcomeContext | None = None,
     ) -> ManagedGroupState:
         """Use the invitee and private package to open the Welcome, verify its contents against the expected inviter, and return the reconstructed managed state."""
         if package.package_id != welcome.package_id:
@@ -120,6 +124,7 @@ class _WelcomeService:
         decoded = cast(object, loads(body))
         info = cast(_WelcomeInfo, decoded)
         fields = cast(dict[str, object], decoded)
+        policy = require_policy(fields.get("policy", "legacy"))
 
         if info["package_id"] != welcome.package_id:
             raise ValueError("Welcome package mismatch.")
@@ -139,7 +144,7 @@ class _WelcomeService:
         except (TypeError, ValueError) as exc:
             raise ValueError("Invalid key or transcript encoding in Welcome.") from exc
 
-        self._validate_slots(signing_keys, leaves)
+        self._validate_slots(signing_keys, leaves, policy)
 
         own_index = info["leaf_index"]
         sender = info["sender_leaf_index"]
@@ -157,6 +162,9 @@ class _WelcomeService:
             or signing_keys[sender] != expected_inviter.signing_public_key
             or signing_keys[own_index] != own_signing_key
             or leaves[own_index] != own_leaf_key
+            or (expected is not None and (info["group_id"], info["epoch"], own_index, sender) != (
+                expected.group_id, expected.epoch, expected.own_leaf_index, expected.sender_leaf_index,
+            ))
         ):
             raise ValueError("Welcome group state does not match the invite.")
 
@@ -183,6 +191,7 @@ class _WelcomeService:
             _epoch_secrets=_derive_epoch_secrets(seed),
             member_signing_keys=signing_keys,
             transcript_hash=transcript,
+            policy=policy,
         )
         return state
 
@@ -232,11 +241,12 @@ class _WelcomeService:
     def _validate_slots(
         signing_keys: tuple[bytes | None, ...],
         leaves: list[bytes],
+        policy: GroupPolicy,
     ) -> None:
         """Check the signing roster against the ordered leaf keys and return None on success or raise ValueError for inconsistent slots."""
         if not leaves or len(signing_keys) != len(leaves):
             raise ValueError("Welcome roster and tree must have the same nonzero size.")
-        if signing_keys[0] is None:
+        if policy == "legacy" and signing_keys[0] is None:
             raise ValueError("The founder's slot must be active.")
 
         seen: set[bytes] = set()

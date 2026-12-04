@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { ClientSecurity, ServerSecurity } from "discord2-security-ts";
 import type { StagedCommit } from "discord2-security-ts";
 import { concatBytes, utf8 } from "../src/internal/bytes.ts";
-import { InvalidAuthenticationTag, randomBytes } from "../src/internal/crypto.ts";
+import { InvalidAuthenticationTag, InvalidSignature, randomBytes } from "../src/internal/crypto.ts";
 import { replaceState } from "./protocolServices.ts";
 
 function device(userId: string): ClientSecurity {
@@ -26,6 +26,7 @@ async function joinedGroup() {
   const joined = await bob.joinGroup(added.welcome, package_.privatePackage, identity("alice", alice));
   assert.equal(genesis.epoch, 0);
   assert.equal(joined.groupId, genesis.groupId);
+  assert.equal(joined.policy, "equal-member");
   assert.deepEqual(joined.transcriptHash, added.state.transcriptHash);
   return { alice, aliceGroup: added.state, bob, bobGroup: joined };
 }
@@ -52,6 +53,59 @@ test("messages stage ratchets without advancing supplied state", async () => {
   const acknowledged = alice.decryptMessage(sent.state, reply.envelope);
   assert.deepEqual([acknowledged.senderLeafIndex, acknowledged.plaintext], [1, "reply"]);
   assert.equal(acknowledged.state.epochMessageCount, 2);
+});
+
+test("equal member adds, removes the creator and rotates", async () => {
+  const { alice, aliceGroup, bob, bobGroup } = await joinedGroup();
+  const charlie = device("charlie");
+  const [package_] = charlie.generateKeyPackages();
+  assert(package_);
+  const added = await bob.addMember(bobGroup, package_.publicPackage, identity("charlie", charlie));
+  assert.equal(added.commit.senderLeafIndex, 1);
+  const expected = { groupId: bobGroup.groupId, epoch: 2, senderLeafIndex: 1, ownLeafIndex: 2 };
+  await assert.rejects(charlie.joinGroup(added.welcome, package_.privatePackage, identity("alice", alice), expected), InvalidSignature);
+  await assert.rejects(charlie.joinGroup(added.welcome, package_.privatePackage, identity("bob", bob), {
+    ...expected, senderLeafIndex: 0,
+  }), /does not match the invite/);
+  const charlieGroup = await charlie.joinGroup(added.welcome, package_.privatePackage, identity("bob", bob), expected);
+  await assert.rejects(alice.processCommit(replaceState(aliceGroup, { policy: "legacy" }), added.commit), InvalidSignature);
+  const former = alice.mergeCommit(aliceGroup, await alice.processCommit(aliceGroup, added.commit));
+  assert.deepEqual(charlieGroup.transcriptHash, former.transcriptHash);
+
+  const removed = await bob.removeMember(added.state, 0);
+  alice.verifyRemoval(former, removed.commit);
+  assert.throws(() => alice.verifyRemoval(former, { ...removed.commit, signature: new Uint8Array(64) }), InvalidSignature);
+  await assert.rejects(alice.processCommit(former, removed.commit), /removed member/);
+  assert.throws(() => charlie.verifyRemoval(charlieGroup, removed.commit), /does not remove this device/);
+  let currentCharlie = charlie.mergeCommit(charlieGroup, await charlie.processCommit(charlieGroup, removed.commit));
+  let currentBob = removed.state;
+  assert.deepEqual([currentBob.ownLeafIndex, currentCharlie.ownLeafIndex], [1, 2]);
+  assert.deepEqual(currentBob.memberSigningKeys, [null, bob.signingPublicKey, charlie.signingPublicKey]);
+  assert(removed.commit.updatePath.nodes.every((node) => !node.encryptedPathSecrets.has(0)));
+  await assert.rejects(bob.removeMember(currentBob, 1), /own removal/);
+  await assert.rejects(bob.removeMember(currentBob, 0), /vacant/);
+
+  for (let count = 0; count < 7; count++) {
+    const sent = bob.encryptMessage(currentBob, String(count));
+    currentBob = sent.state;
+    currentCharlie = charlie.decryptMessage(currentCharlie, sent.envelope).state;
+    const oldSecrets = replaceState(former, { epoch: currentBob.epoch, transcriptHash: currentBob.transcriptHash });
+    assert.throws(() => alice.decryptMessage(oldSecrets, sent.envelope), InvalidAuthenticationTag);
+  }
+  const rotated = await charlie.rotateEpoch(currentCharlie);
+  assert.equal(rotated.commit.senderLeafIndex, 2);
+  await assert.rejects(bob.processCommit(currentBob, { ...rotated.commit, senderLeafIndex: 0 }), /vacant/);
+  const verified = bob.mergeCommit(currentBob, await bob.processCommit(currentBob, rotated.commit));
+  assert.deepEqual(verified.memberSigningKeys, currentBob.memberSigningKeys);
+  assert.deepEqual(verified.transcriptHash, rotated.state.transcriptHash);
+
+  const dana = device("dana");
+  const [danaPackage] = dana.generateKeyPackages();
+  assert(danaPackage);
+  const afterRemoval = await bob.addMember(verified, danaPackage.publicPackage, identity("dana", dana));
+  const danaGroup = await dana.joinGroup(afterRemoval.welcome, danaPackage.privatePackage, identity("bob", bob));
+  assert.equal(danaGroup.ownLeafIndex, 3);
+  assert.equal(danaGroup.memberSigningKeys[0], null);
 });
 
 test("merge commit requires current state and consumes transition once", async () => {
@@ -121,5 +175,5 @@ test("the public client pins local devices and returns fresh package pairs", asy
   assert.throws(() => alice.decryptMessage(bobGroup, sent.envelope), /does not belong to this device/);
   assert.throws(() => bob.encryptMessage(aliceGroup, "invalid sender"), /does not own/);
   assert.throws(() => bob.mergeCommit(bobGroup, Object.freeze({}) as StagedCommit), /Invalid staged Commit/);
-  await assert.rejects(alice.removeMember(bobGroup, 0), /Only the founder/);
+  await assert.rejects(alice.removeMember(bobGroup, 0), /does not own this group state/);
 });

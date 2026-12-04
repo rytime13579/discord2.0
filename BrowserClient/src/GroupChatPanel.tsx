@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { GroupChat } from "./chat/groupChat";
+import { GroupChat, GroupEpochPending } from "./chat/groupChat";
 import type { ChatView } from "./chat/groupChat";
+import { BrowserAuthError } from "./chat/browserAuth";
 import type { BrowserSession } from "./chat/browserAuth";
 import { HistoryRestore } from "./HistoryRestore";
 import { connectLiveUpdates } from "./chat/liveUpdates";
@@ -11,7 +12,7 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
   const [view, setView] = useState<ChatView>({ groups: [], invitations: [] });
   const [selected, select] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<string | GroupEpochPending>("");
   const actionRunning = useRef(false);
   const { username, device_id: deviceId, device_challenge: challenge } = session;
 
@@ -47,6 +48,23 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
     };
   }, [chat, deviceId, challenge, sessionEnded]);
 
+  useEffect(() => {
+    const retryAt = view.rotationRetryAt;
+    if (!chat || retryAt === undefined) return;
+    let mounted = true;
+    const timer = window.setTimeout(() => {
+      void chat.sync().then((next) => {
+        if (mounted) setView(next);
+      }).catch((problem: unknown) => {
+        if (mounted && problem instanceof BrowserAuthError && problem.status === 401) sessionEnded();
+      });
+    }, Math.max(0, retryAt - performance.now()));
+    return () => {
+      mounted = false;
+      window.clearTimeout(timer);
+    };
+  }, [chat, view.rotationRetryAt, sessionEnded]);
+
   async function perform(action: (service: GroupChat) => Promise<void>) {
     if (!chat || actionRunning.current) return;
     actionRunning.current = true;
@@ -56,7 +74,16 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
       await action(chat);
       setView(await chat.sync());
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "The chat request failed.");
+      setError(problem instanceof GroupEpochPending ? problem :
+        problem instanceof Error ? problem.message : "The chat request failed.");
+      if (problem instanceof BrowserAuthError && problem.status === 401) {
+        sessionEnded();
+      } else if (problem instanceof GroupEpochPending ||
+          (problem instanceof BrowserAuthError && problem.archiveRejection === "epoch-changed")) {
+        await chat.sync().then(setView, (failure: unknown) => {
+          if (failure instanceof BrowserAuthError && failure.status === 401) sessionEnded();
+        });
+      }
     } finally {
       actionRunning.current = false;
       setBusy(false);
@@ -74,7 +101,10 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
   }
 
   const group = view.groups.find((item) => item.id === selected) ?? view.groups[0];
-  const chatError = error || view.chatError;
+  const actionError = error instanceof GroupEpochPending
+    ? (group?.id === error.groupId && group.epoch === error.epoch ? error.message : "")
+    : error;
+  const chatError = actionError || view.chatError;
   return (
     <section aria-label="Chat">
       <h2>Groups</h2>
@@ -123,9 +153,13 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
         {view.invitations.some((item) => ["pending", "accepted", "claimed"].includes(item.status)) && (
           <ul aria-label="Invitations">
             {view.invitations.map((item) => {
-              if (item.status === "pending" && item.invitee_user_id === session.device_id) {
+              const isInvitee = item.invitee_account_id
+                ? item.invitee_account_id === session.account_id && item.inviter_user_id !== session.device_id
+                  && !view.groups.some((entry) => entry.id === item.group_id && entry.epoch !== null)
+                : item.invitee_user_id === session.device_id;
+              if (item.status === "pending" && isInvitee) {
                 return <li key={item.invitation_id}>{item.group_name}{" "}
-                  <button onClick={() => void perform((service) => service.accept(item.invitation_id))}>Accept invitation</button>
+                  <button onClick={() => void perform((service) => service.accept(item))}>Accept invitation</button>
                 </li>;
               }
               if (["accepted", "claimed"].includes(item.status) && item.inviter_user_id === session.device_id) {
@@ -164,11 +198,16 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
                 <button>Send</button>
               </form>
             )}
-            {group.founder && (
+            {group.canManage && (
               <>
-                <form onSubmit={(event) => submit(event, "device", (service, value) => service.invite(group.id, value))}>
-                  <label>Device ID <input name="device" required /></label>
-                  <button>Invite device</button>
+                <form onSubmit={(event) => submit(event, "target", (service, value) => service.invite(group.id, value, group.policy))}>
+                  {group.policy === "equal-member" ? (
+                    <label>Account to invite <select name="target" required defaultValue="">
+                      <option value="" disabled>Select an account</option>
+                      {view.accounts?.map((account) => <option key={account.account_id} value={account.account_id}>{account.username}</option>)}
+                    </select></label>
+                  ) : <label>Device ID <input name="target" required /></label>}
+                  <button>{group.policy === "equal-member" ? "Invite account" : "Invite device"}</button>
                 </form>
                 <ul aria-label="Group devices">
                   {group.members.filter((id) => id !== session.device_id).map((id) => (

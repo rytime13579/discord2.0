@@ -28,3 +28,6 @@ class MembershipInboxItem(MembershipDeliveryDraft):
     leaf_user_ids: list[str | None]
     invitation_id: UUID | None
     package_id: str | None
+    policy: str = "legacy"
+    committer_user_id: str | None = None
+    committer_signing_public_key_b64: Binary | None = None

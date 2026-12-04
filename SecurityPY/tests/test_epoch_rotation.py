@@ -167,8 +167,8 @@ def test_early_rotation_and_replay_do_not_advance(chat: Chat) -> None:
         _ = groups.apply_commit(managed(bob, gid), result.commit)
     assert bob.groups[gid].epoch_message_count == 6
     assert messages.decrypt(bob.groups[gid], seventh) == "seventh"
-    with pytest.raises(ValueError, match="Only the founder"):
-        _ = groups.rotate_epoch(bob, managed(bob, gid))
+    peer_rotation = groups.rotate_epoch(bob, managed(bob, gid))
+    assert groups.apply_commit(managed(alice, gid), peer_rotation.commit).transcript_hash == peer_rotation.state.transcript_hash
     bad = replace(result.commit, signature=b"\x00" * 64)
     with pytest.raises(InvalidSignature):
         _ = groups.apply_commit(managed(bob, gid), bad)

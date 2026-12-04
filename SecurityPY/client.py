@@ -8,12 +8,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .models.group_models.add_member_result import AddMemberResult
 from .models.group_models.epoch_rotation_result import EpochRotationResult
+from .models.group_models.group_policy import GroupPolicy
 from .models.group_models.managed_group_state import ManagedGroupState
 from .models.group_models.remove_member_result import RemoveMemberResult
 from .models.key_models.key_package import PrivateKeyPackage, PublicKeyPackage
 from .models.key_models.protocols.application_message import ApplicationMessage
 from .models.key_models.protocols.commit import SignedCommit
-from .models.key_models.protocols.welcome import Welcome
+from .models.key_models.protocols.welcome import Welcome, WelcomeContext
 from .models._user import _User
 from ._services.group_services.group_service import _GroupService
 from ._services.group_services.group_service_helpers.welcome_service import _WelcomeService
@@ -46,8 +47,8 @@ class DecryptedMessage:
     state: ManagedGroupState = field(repr=False)
 
 
-def _commit_base(group: ManagedGroupState) -> tuple[str, int, bytes, int, int]:
-    return group.group_id, group.epoch, group.transcript_hash, group.own_leaf_index, group.epoch_message_count
+def _commit_base(group: ManagedGroupState) -> tuple[str, int, bytes, int, int, GroupPolicy]:
+    return group.group_id, group.epoch, group.transcript_hash, group.own_leaf_index, group.epoch_message_count, group.policy
 
 
 @final
@@ -128,14 +129,20 @@ class ClientSecurity:
         self._check_local_leaf(group)
         return _StagedCommit(group, self._groups._apply_commit(group, commit))  # pyright: ignore[reportPrivateUsage]
 
+    def verify_removal(self, group: ManagedGroupState, commit: SignedCommit) -> None:
+        """Verify the signed removal of this device without deriving new epoch secrets."""
+        self._check_local_leaf(group)
+        self._groups._verify_removal(group, commit)  # pyright: ignore[reportPrivateUsage]
+
     def merge_commit(self, group: ManagedGroupState, staged_commit: StagedCommit) -> ManagedGroupState:
         self._check_local_leaf(group)
         return staged_commit._consume(group)  # pyright: ignore[reportPrivateUsage]
 
     def join_group(
         self, welcome: Welcome, private_key_package: PrivateKeyPackage, expected_inviter: TrustedIdentity,
+        *, expected: WelcomeContext | None = None,
     ) -> ManagedGroupState:
-        return self._welcomes._open_welcome(self._user(), private_key_package, welcome, expected_inviter)  # pyright: ignore[reportPrivateUsage]
+        return self._welcomes._open_welcome(self._user(), private_key_package, welcome, expected_inviter, expected)  # pyright: ignore[reportPrivateUsage]
 
     def encrypt_message(self, group: ManagedGroupState, plaintext: str) -> EncryptedMessage:
         state = group._copy_for_message()  # pyright: ignore[reportPrivateUsage]

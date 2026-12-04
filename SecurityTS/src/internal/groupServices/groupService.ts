@@ -6,6 +6,8 @@ import { requireInitSecret } from "../../models/groupModels/groupState.ts";
 import type { EpochSecrets } from "../../models/groupModels/groupState.ts";
 import { blankLeaf, copyTree, RatchetTree, treeNodes } from "../../models/groupModels/ratchetTree.ts";
 import type { AddMemberResult } from "../../models/groupModels/addMemberResult.ts";
+import { requireCommitter } from "../../models/groupModels/groupPolicy.ts";
+import type { GroupPolicy } from "../../models/groupModels/groupPolicy.ts";
 import type { RemoveMemberResult } from "../../models/groupModels/removeMemberResult.ts";
 import type { EpochRotationResult } from "../../models/groupModels/epochRotationResult.ts";
 import type { PublicKeyPackage } from "../../models/keyModels/keyPackage.ts";
@@ -32,7 +34,6 @@ function stageAdd(state: ManagedGroupState, invitee: PublicKeyPackage): RatchetT
 
 function stageRemove(state: ManagedGroupState, target: number): readonly [RatchetTree, (Bytes | null)[]] {
   if (!Number.isSafeInteger(target)) throw new Error("The removal target must be an integer leaf index.");
-  if (target === 0) throw new Error("The founder cannot remove itself.");
   state.requireActiveSigningKey(target);
   const tree = copyTree(state.ratchetTree);
   blankLeaf(tree, target);
@@ -59,6 +60,7 @@ function finish(
     groupId: state.groupId, title: state.title, epoch: state.epoch + 1, ownLeafIndex: state.ownLeafIndex,
     ratchetTree: tree, privateTreeKeys: keys, epochSecrets: secrets, memberSigningKeys: roster,
     transcriptHash: sha256(concatBytes(body, commit.confirmationTag)),
+    policy: state.policy,
   });
 }
 
@@ -67,7 +69,7 @@ export class GroupService {
   #treeKeys = new TreeKeyService();
   #welcomes = new WelcomeService();
 
-  createGroup(creator: User, title: string, groupId = globalThis.crypto.randomUUID().replaceAll("-", "")): ManagedGroupState {
+  createGroup(creator: User, title: string, groupId = globalThis.crypto.randomUUID().replaceAll("-", ""), policy: GroupPolicy = "equal-member"): ManagedGroupState {
     const leafKey = generateX25519PrivateKey();
     const leafPublicKey = x25519PublicKey(leafKey);
     const signingKey = creator.signingPublicKey;
@@ -76,16 +78,14 @@ export class GroupService {
     const state = new ManagedGroupState({
       groupId, title, epoch: 0, ownLeafIndex: 0, ratchetTree: tree, privateTreeKeys: new Map([[0, leafKey]]),
       epochSecrets: deriveEpochSecrets(randomBytes(32)), memberSigningKeys: [signingKey],
-      transcriptHash: genesisTranscriptHash(groupId, title, leafPublicKey, signingKey),
+      transcriptHash: genesisTranscriptHash(groupId, title, leafPublicKey, signingKey, policy), policy,
     });
     creator.groups.set(groupId, state);
     return state;
   }
 
   async addMember(user: User, state: ManagedGroupState, invitee: PublicKeyPackage, expected: TrustedIdentity): Promise<AddMemberResult> {
-    const sender = state.ownLeafIndex;
-    const signingKey = state.memberSigningKeys[sender];
-    if (!signingKey || !equalBytes(user.signingPublicKey, signingKey)) throw new Error("The committer does not own this group state.");
+    this.#requireLocalCommitter(user, state, "add");
     if (!verifyPackage(invitee, expected)) throw new Error("The invitee's key package failed verification.");
     const tree = stageAdd(state, invitee);
     const roster = [...state.memberSigningKeys, invitee.signingPublicKey];
@@ -95,7 +95,7 @@ export class GroupService {
   }
 
   async rotateEpoch(user: User, state: ManagedGroupState): Promise<EpochRotationResult> {
-    this.#requireFounder(user, state, "rotate the epoch");
+    this.#requireLocalCommitter(user, state, "rotate");
     if (!state.rotationDue) throw new Error("The epoch message limit has not been reached.");
     const { commit, state: updated } = await this.#buildCommit(
       user, state, copyTree(state.ratchetTree), state.memberSigningKeys, "rotate", null, null,
@@ -104,17 +104,18 @@ export class GroupService {
   }
 
   async removeMember(user: User, state: ManagedGroupState, target: number): Promise<RemoveMemberResult> {
-    this.#requireFounder(user, state, "remove members");
+    this.#requireLocalCommitter(user, state, "remove", target);
     const [tree, roster] = stageRemove(state, target);
     const { commit, state: updated } = await this.#buildCommit(user, state, tree, roster, "remove", null, target);
     return { commit, state: updated };
   }
 
-  #requireFounder(user: User, state: ManagedGroupState, action: string): void {
-    if (state.ownLeafIndex !== 0) throw new Error("Only the founder at leaf 0 may " + action + ".");
-    if (!equalBytes(user.signingPublicKey, state.requireActiveSigningKey(0))) {
-      throw new Error("The committer does not own the founder's signing key.");
+  #requireLocalCommitter(user: User, state: ManagedGroupState, action: string, target: number | null = null): void {
+    const sender = state.ownLeafIndex;
+    if (!equalBytes(user.signingPublicKey, state.requireActiveSigningKey(sender))) {
+      throw new Error("The committer does not own this group state.");
     }
+    requireCommitter(state.policy, sender, action, target);
   }
 
   async #buildCommit(
@@ -138,20 +139,35 @@ export class GroupService {
     return { commit, seed, state: finish(state, tree, commit, roster, built.secrets, secrets, body) };
   }
 
-  async applyCommit(state: ManagedGroupState, commit: Commit | SignedCommit): Promise<ManagedGroupState> {
+  #verifyRemoteCommit(state: ManagedGroupState, commit: Commit | SignedCommit, context: Bytes): Bytes {
     if (!("signature" in commit) || !(commit.signature instanceof Uint8Array)) throw new Error("Expected a signed Commit.");
     if (commit.groupId !== state.groupId || commit.epoch !== state.epoch) throw new Error("Commit group or epoch mismatch.");
     const sender = commit.senderLeafIndex;
     if (!Number.isSafeInteger(sender) || sender === state.ownLeafIndex) throw new Error("Invalid remote committer.");
     const senderKey = state.requireActiveSigningKey(sender);
-    if (commit.proposals.length !== 1) throw new Error("Expected exactly one membership proposal.");
-    const proposal = commit.proposals[0]!;
-    const context = encodeContext(state);
+    if (commit.confirmationTag.length !== 32) throw new Error("Invalid Commit confirmation tag.");
     const body = encodeBody(context, commit);
     if (!verifyEd25519(senderKey, commit.signature, concatBytes(body, commit.confirmationTag))) {
       throw new InvalidSignature("Invalid membership Commit signature.");
     }
+    const proposal = commit.proposals[0]!;
+    requireCommitter(state.policy, sender, proposal.action, proposal.targetLeafIndex);
+    return body;
+  }
 
+  verifyRemoval(state: ManagedGroupState, commit: SignedCommit): void {
+    this.#verifyRemoteCommit(state, commit, encodeContext(state));
+    const proposal = commit.proposals[0]!;
+    if (proposal.action !== "remove" || proposal.targetLeafIndex !== state.ownLeafIndex) {
+      throw new Error("The Commit does not remove this device.");
+    }
+  }
+
+  async applyCommit(state: ManagedGroupState, commit: Commit | SignedCommit): Promise<ManagedGroupState> {
+    const sender = commit.senderLeafIndex;
+    const context = encodeContext(state);
+    const body = this.#verifyRemoteCommit(state, commit, context);
+    const proposal = commit.proposals[0]!;
     let tree: RatchetTree;
     let roster: readonly (Bytes | null)[];
     if (proposal.action === "add") {
@@ -163,13 +179,11 @@ export class GroupService {
       tree = stageAdd(state, invitee);
       roster = [...state.memberSigningKeys, invitee.signingPublicKey];
     } else if (proposal.action === "remove") {
-      if (sender !== 0) throw new Error("Only the founder at leaf 0 may remove members.");
       const target = proposal.targetLeafIndex;
       if (target === null) throw new Error("The Remove proposal is missing its target.");
       if (target === state.ownLeafIndex) throw new Error("The removed member cannot advance to the next epoch.");
       [tree, roster] = stageRemove(state, target);
     } else if (proposal.action === "rotate") {
-      if (sender !== 0) throw new Error("Only the founder at leaf 0 may rotate the epoch.");
       if (!state.rotationDue) throw new Error("Process the remaining epoch messages before rotating.");
       tree = copyTree(state.ratchetTree);
       roster = state.memberSigningKeys;

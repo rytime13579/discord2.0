@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from Server.core.dependencies import CurrentIdentity, get_current_identity, get_db
 from ..schemas.epoch_roster_update import EpochRosterResponse, EpochRosterUpdate
 from ..schemas.group_registration import GroupRegistration, GroupResponse
+from ..schemas.rotation_turn import RotationReadiness, RotationTurn
 from ..services import groups
 
 router = APIRouter(tags=["Groups"], responses={401: {"description": "Missing or invalid bearer token"}})
@@ -33,6 +34,8 @@ def group_errors() -> Generator[None, None, None]:
         raise HTTPException(409, str(exc), headers={"X-Archive-Rejection": "removal-required"}) from exc
     except groups.PublicationUpgrade as exc:
         raise HTTPException(409, str(exc), headers={"X-Archive-Rejection": "publication-upgrade"}) from exc
+    except groups.RotationTurnLost as exc:
+        raise HTTPException(409, str(exc), headers={"X-Archive-Rejection": "rotation-turn"}) from exc
     except groups.InvalidRoster as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -49,6 +52,17 @@ def register(
     """Create an equal-member group using the caller's device identity and genesis leaf key."""
     with group_errors():
         return groups.register(db, group_id, caller.user_id, data)
+
+
+@router.post("/{group_id}/epochs/{epoch}/rotation", summary="Request a rotation turn after applying the full epoch",
+             responses={403: {"description": "An active equal-member browser is required"},
+                        404: {"description": "Unknown group"},
+                        409: {"description": "Epoch changed, has capacity, or needs revoked devices removed"}})
+def claim_rotation(group_id: GroupId, epoch: Epoch, data: RotationReadiness, caller: Caller, db: Database) -> RotationTurn:
+    if not caller.is_browser:
+        raise HTTPException(403, "Rotation turns are available to enrolled browsers")
+    with group_errors():
+        return groups.claim_rotation(db, group_id, epoch, caller.user_id, data.transcript_hash)
 
 
 @router.put("/{group_id}/epochs/{epoch}", summary="Publish a complete epoch roster",
@@ -71,5 +85,5 @@ def publish(
     with group_errors():
         return groups.publish(
             db, group_id, epoch, caller.user_id, data.member_user_ids, data.invitation_id, data.membership,
-            data.previous_message_count,
+            data.previous_message_count, coordinated_rotation=caller.is_browser, rotation_token=data.rotation_token,
         )

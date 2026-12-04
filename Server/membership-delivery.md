@@ -77,10 +77,29 @@ require current membership and membership in each returned epoch. An
 older archive with more than seven messages remains readable in its
 original transcript order. Rotation can proceed after draining all of them.
 
-An active device syncs the archive and stages one signed rotation after all
-seven accepted messages are accounted for. The identical leaf roster
-includes any vacant slots. All rotation deliveries carry the same signed
-Commit. The inbox and new epoch commit atomically.
+An equal-member browser verifies its active state and durably processes
+all seven accepted archive entries before posting its Base64
+`transcript_hash` to `/api/groups/{group_id}/epochs/{epoch}/rotation`.
+The path identifies the base epoch. PostgreSQL checks current membership,
+revocation, the transcript, and the accepted count under the group lock.
+
+The server ranks connected devices by their continuous authenticated
+WebSocket start time, then by device ID. Overlapping tabs count as one device.
+The oldest device has a three-second turn, even if it is still catching up.
+Losing authenticated presence or timing out advances the turn. A ready
+browser can rotate over HTTP when no eligible live connection can take
+the turn. The response supplies a `token` for the selected ready browser.
+A null token means the browser should check again after `retry_after_ms`.
+Presence changes also wake live
+clients through the existing WebSocket sync hint.
+
+Publish a signed Rotate with the returned UUID as `rotation_token`. The
+token applies to that browser and base epoch. A lost turn returns HTTP 409
+with `X-Archive-Rejection: rotation-turn`. Save the token with the staged
+publication so an exact retry can recover a committed rotation after a lost
+response. Use the identical leaf roster, including vacant slots. All rotation
+deliveries carry the same signed Commit. The inbox and new epoch commit
+atomically. Legacy groups use their existing founder rotation path.
 
 An Add, Remove, or rotation can win the next epoch. The first publication
 accepted under the group lock determines the transition. A conflicting

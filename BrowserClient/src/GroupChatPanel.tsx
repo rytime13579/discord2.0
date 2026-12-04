@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { GroupChat } from "./chat/groupChat";
+import { GroupChat, GroupEpochPending } from "./chat/groupChat";
 import type { ChatView } from "./chat/groupChat";
+import { BrowserAuthError } from "./chat/browserAuth";
 import type { BrowserSession } from "./chat/browserAuth";
 import { HistoryRestore } from "./HistoryRestore";
 import { connectLiveUpdates } from "./chat/liveUpdates";
@@ -11,7 +12,7 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
   const [view, setView] = useState<ChatView>({ groups: [], invitations: [] });
   const [selected, select] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<string | GroupEpochPending>("");
   const actionRunning = useRef(false);
   const { username, device_id: deviceId, device_challenge: challenge } = session;
 
@@ -47,6 +48,23 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
     };
   }, [chat, deviceId, challenge, sessionEnded]);
 
+  useEffect(() => {
+    const retryAt = view.rotationRetryAt;
+    if (!chat || retryAt === undefined) return;
+    let mounted = true;
+    const timer = window.setTimeout(() => {
+      void chat.sync().then((next) => {
+        if (mounted) setView(next);
+      }).catch((problem: unknown) => {
+        if (mounted && problem instanceof BrowserAuthError && problem.status === 401) sessionEnded();
+      });
+    }, Math.max(0, retryAt - performance.now()));
+    return () => {
+      mounted = false;
+      window.clearTimeout(timer);
+    };
+  }, [chat, view.rotationRetryAt, sessionEnded]);
+
   async function perform(action: (service: GroupChat) => Promise<void>) {
     if (!chat || actionRunning.current) return;
     actionRunning.current = true;
@@ -56,7 +74,16 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
       await action(chat);
       setView(await chat.sync());
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "The chat request failed.");
+      setError(problem instanceof GroupEpochPending ? problem :
+        problem instanceof Error ? problem.message : "The chat request failed.");
+      if (problem instanceof BrowserAuthError && problem.status === 401) {
+        sessionEnded();
+      } else if (problem instanceof GroupEpochPending ||
+          (problem instanceof BrowserAuthError && problem.archiveRejection === "epoch-changed")) {
+        await chat.sync().then(setView, (failure: unknown) => {
+          if (failure instanceof BrowserAuthError && failure.status === 401) sessionEnded();
+        });
+      }
     } finally {
       actionRunning.current = false;
       setBusy(false);
@@ -74,7 +101,10 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
   }
 
   const group = view.groups.find((item) => item.id === selected) ?? view.groups[0];
-  const chatError = error || view.chatError;
+  const actionError = error instanceof GroupEpochPending
+    ? (group?.id === error.groupId && group.epoch === error.epoch ? error.message : "")
+    : error;
+  const chatError = actionError || view.chatError;
   return (
     <section aria-label="Chat">
       <h2>Groups</h2>

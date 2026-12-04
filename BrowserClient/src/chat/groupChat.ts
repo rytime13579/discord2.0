@@ -1,4 +1,4 @@
-import { PrivateKeyPackage } from "discord2-security-ts";
+import { EPOCH_MESSAGE_LIMIT, PrivateKeyPackage } from "discord2-security-ts";
 import type { ClientSecurity, GroupPolicy, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
 import { BrowserAuthError, loadDeviceSecurity, request } from "./browserAuth";
 import { PersonalHistory } from "./personalHistory";
@@ -56,6 +56,7 @@ interface Publication {
     member_user_ids: string[];
     invitation_id: string | null;
     previous_message_count: number;
+    rotation_token?: string;
     membership: { leaf_user_ids: Roster; deliveries: Delivery[] };
   };
 }
@@ -97,12 +98,21 @@ export interface ChatView {
   invitations: Invitation[];
   accounts?: { account_id: string; username: string }[];
   chatError?: string;
+  rotationRetryAt?: number;
   personalHistory?: { version: number; messages: readonly PersonalMessage[]; error: string };
+}
+
+export class GroupEpochPending extends Error {
+  constructor(readonly groupId: string, readonly epoch: number) {
+    super("Waiting for the group epoch to advance.");
+  }
 }
 
 const groups = "/api/groups/";
 const invites = "/api/invitations";
 const inbox = "/api/membership-inbox";
+const rotationRequestTimeout = 5_000;
+const rotationRetryDelay = 500;
 const groupPath = (id: string) => groups + encodeURIComponent(id);
 const nonempty = (roster: Roster): string[] => roster.filter((id): id is string => id !== null);
 const initial = (): ChatData => ({ groups: [], applied: [], offers: new Map() });
@@ -124,6 +134,16 @@ function membershipConflict(error: unknown): boolean {
   return error instanceof BrowserAuthError && error.archiveRejection === "epoch-changed";
 }
 
+function equalEpochConflict(error: unknown): boolean {
+  return error instanceof BrowserAuthError
+    && ["epoch-changed", "rotation-turn", "removal-required"].includes(error.archiveRejection ?? "");
+}
+
+function transientRequestFailure(error: unknown): boolean {
+  if (error instanceof BrowserAuthError) return error.status >= 500;
+  return error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError");
+}
+
 function validateTransitionRoster(current: Roster, next: Roster, commit: SignedCommit): void {
   const proposal = commit.proposals[0];
   const expected = [...current];
@@ -143,6 +163,7 @@ export class GroupChat {
   private accounts: ChatView["accounts"];
   private activeSync: Promise<ChatView> | undefined;
   private syncAgain = false;
+  private rotationRetries = new Map<string, number>();
 
   private constructor(
     private readonly deviceId: string, private readonly account: string, private readonly security: ClientSecurity,
@@ -224,8 +245,7 @@ export class GroupChat {
 
   async enroll(invitation: Invitation): Promise<void> {
     await this.run(async (data, save) => {
-      const group = this.find(data, invitation.group_id);
-      const state = await this.prepareTransition(group, save);
+      const { group, state } = await this.prepareTransition(data, invitation.group_id, save);
       const claim = await request<{ key_package: ReturnType<typeof encodePackage>; invitee_user_id?: string }>(
         invites + "/" + invitation.invitation_id + "/claim", "POST",
       );
@@ -241,8 +261,7 @@ export class GroupChat {
 
   async remove(groupId: string, deviceId: string): Promise<void> {
     await this.run(async (data, save) => {
-      const group = this.find(data, groupId);
-      const state = await this.prepareTransition(group, save);
+      const { group, state } = await this.prepareTransition(data, groupId, save);
       await this.removeFromRoster(group, state, deviceId, save);
     });
   }
@@ -269,7 +288,7 @@ export class GroupChat {
     const saved = group.state;
     if (status.revoked_device_ids.length || status.active_epoch !== saved.epoch || status.accepted >= status.limit
         || (failed && saved.epoch <= failed.epoch)) {
-      throw new Error("Waiting for the group epoch to advance.");
+      throw new GroupEpochPending(group.id, saved.epoch);
     }
     const { envelope, state } = this.security.encryptMessage(restore(saved), text);
     const id = crypto.randomUUID();
@@ -320,6 +339,11 @@ export class GroupChat {
         }
       } catch (error) {
         if (error instanceof BrowserAuthError && error.status === 401) throw error;
+        if (transientRequestFailure(error)) {
+          for (const group of this.rotationRetries.keys()) this.deferRotation(group);
+        } else {
+          this.rotationRetries.clear();
+        }
         chatError = error instanceof Error ? error.message : "Could not sync group chat.";
       }
       const personalHistory = this.personalHistory;
@@ -331,6 +355,7 @@ export class GroupChat {
           historyError = error instanceof Error ? error.message : "Could not sync personal history.";
         }
       }
+      const rotationRetryAt = Math.min(...this.rotationRetries.values());
       return {
         groups: data.groups.map((group) => ({
           id: group.id, name: group.name, epoch: group.state?.epoch ?? null, members: nonempty(group.roster),
@@ -339,6 +364,7 @@ export class GroupChat {
         })),
         invitations: this.invitations,
         ...(this.accounts ? { accounts: this.accounts } : {}),
+        ...(Number.isFinite(rotationRetryAt) ? { rotationRetryAt } : {}),
         chatError,
         ...(personalHistory ? {
           personalHistory: { version: personalHistory.version, messages: personalHistory.messages, error: historyError },
@@ -428,12 +454,16 @@ export class GroupChat {
       && (group.state.policy === "equal-member" || group.state.ownLeafIndex === 0);
   }
 
-  private async prepareTransition(group: Group, save: Save): Promise<ManagedGroupState> {
+  private async prepareTransition(data: ChatData, groupId: string, save: Save) {
+    await this.syncMembership(data, save);
+    const group = this.find(data, groupId);
     if (!group.state || !this.canManage(group)) throw new Error("This device cannot advance the group epoch.");
-    await this.publish(group, save);
-    await this.flush(group, save);
-    await this.drain(group, save);
-    return restore(group.state);
+    const batch = await this.drain(group, save);
+    if (group.publication || batch.active_epoch !== group.state.epoch
+        || batch.accepted !== this.accepted(group, group.state.epoch)) {
+      throw new Error("Sync the current group epoch before changing membership.");
+    }
+    return { group, state: restore(group.state) };
   }
 
   private async removeFromRoster(group: Group, state: ManagedGroupState, deviceId: string, save: Save): Promise<void> {
@@ -444,8 +474,9 @@ export class GroupChat {
 
   private async stage(
     group: Group, next: ManagedGroupState, commit: SignedCommit, roster: Roster, save: Save,
-    addition?: { id: string; recipient: string; welcome: Welcome },
+    transition?: { id: string; recipient: string; welcome: Welcome } | { rotationToken: string },
   ): Promise<void> {
+    const addition = transition && "id" in transition ? transition : undefined;
     const rotation = commit.proposals[0]?.action === "rotate";
     const payload = encodeCommit(commit);
     const deliveries: Delivery[] = nonempty(group.roster).map((id) => ({
@@ -461,6 +492,7 @@ export class GroupChat {
       member_user_ids: nonempty(roster), invitation_id: addition?.id ?? null,
       previous_message_count: this.accepted(group, next.epoch - 1),
       membership: { leaf_user_ids: roster, deliveries },
+      ...(transition && "rotationToken" in transition ? { rotation_token: transition.rotationToken } : {}),
     } };
     await save();
     await this.publish(group, save);
@@ -469,19 +501,27 @@ export class GroupChat {
   private async publish(group: Group, save: Save): Promise<void> {
     const staged = group.publication;
     if (!staged) return;
+    const rotation = staged.next.policy === "equal-member"
+      && staged.body.membership.deliveries.some((delivery) => delivery.kind === "rotation");
     try {
-      await request(groupPath(group.id) + "/epochs/" + staged.next.epoch, "PUT", staged.body);
+      await request(groupPath(group.id) + "/epochs/" + staged.next.epoch, "PUT", staged.body,
+        rotation ? AbortSignal.timeout(rotationRequestTimeout) : undefined);
     } catch (error) {
       if (error instanceof BrowserAuthError
-          && ["epoch-changed", "removal-required", "publication-upgrade"].includes(error.archiveRejection ?? "")) {
+          && ["epoch-changed", "removal-required", "publication-upgrade", "rotation-turn"].includes(error.archiveRejection ?? "")) {
         group.publication = null;
         await save();
+      }
+      if (rotation && transientRequestFailure(error)) {
+        this.deferRotation(group.id);
+        return;
       }
       throw error;
     }
     group.roster = staged.body.membership.leaf_user_ids;
     group.state = staged.next;
     group.publication = null;
+    this.rotationRetries.delete(group.id);
     await save();
   }
 
@@ -552,23 +592,90 @@ export class GroupChat {
     if (data.pendingAcks?.delete(deliveryId)) await save();
   }
 
+  private deferRotation(groupId: string, delay = rotationRetryDelay): void {
+    this.rotationRetries.set(groupId, performance.now() + Math.max(100, Math.min(delay, 10_000)));
+  }
+
+  private rotationReady(group: Group, state: ManagedGroupState, batch: Batch): boolean {
+    validateRoster(state, group.roster, this.deviceId);
+    if (state.groupId !== group.id || !state.epochSecrets || state.transcriptHash.length !== 32
+        || base64(state.requireActiveSigningKey(state.ownLeafIndex)) !== base64(this.security.signingPublicKey)) {
+      throw new Error("The current group state does not match this device.");
+    }
+    if (batch.limit !== EPOCH_MESSAGE_LIMIT || batch.accepted !== EPOCH_MESSAGE_LIMIT || !state.rotationDue) return false;
+
+    const saved = new Map(group.history.filter((message) => message.epoch === state.epoch && message.index !== null)
+      .map((message) => [message.id, message.index]));
+    const archived = new Set<string>();
+    const archiveIndices = new Set<number>();
+    for (const message of batch.messages) {
+      if (!Number.isSafeInteger(message.transcript_index) || message.transcript_index < 1
+          || saved.get(message.message_id) !== message.transcript_index) return false;
+      archived.add(message.message_id);
+      archiveIndices.add(message.transcript_index);
+    }
+    // An archive response may repeat a delivery. Only distinct, locally applied receipts count.
+    return saved.size === EPOCH_MESSAGE_LIMIT && archived.size === EPOCH_MESSAGE_LIMIT
+      && archiveIndices.size === EPOCH_MESSAGE_LIMIT;
+  }
+
+  private async requestRotation(group: Group, state: ManagedGroupState): Promise<string | null> {
+    let turn: { token: string | null; retry_after_ms: number };
+    try {
+      turn = await request(groupPath(group.id) + "/epochs/" + state.epoch + "/rotation", "POST",
+        { transcript_hash: base64(state.transcriptHash) }, AbortSignal.timeout(rotationRequestTimeout));
+    } catch (error) {
+      if (!transientRequestFailure(error)) throw error;
+      this.deferRotation(group.id);
+      return null;
+    }
+    if (turn.token === null && Number.isSafeInteger(turn.retry_after_ms) && turn.retry_after_ms > 0) {
+      this.deferRotation(group.id, turn.retry_after_ms);
+      return null;
+    }
+    if (typeof turn.token !== "string" || !turn.token) throw new Error("Invalid rotation authorization.");
+    return turn.token;
+  }
+
   private async syncGroup(group: Group, save: Save): Promise<void> {
-    while (group.state) {
+    if (!group.state) this.rotationRetries.delete(group.id);
+    while (group.state && !group.publication) {
       const batch = await this.drain(group, save);
+      this.rotationRetries.delete(group.id);
       const state = restore(group.state);
-      if (!this.canManage(group) || state.epoch !== batch.active_epoch
-          || batch.accepted !== this.accepted(group, state.epoch)) return;
+      const equal = state.policy === "equal-member";
+      if (!this.canManage(group)) return;
+      if (state.epoch !== batch.active_epoch || batch.accepted !== this.accepted(group, state.epoch)) {
+        if (equal && (state.epoch < batch.active_epoch || batch.accepted === EPOCH_MESSAGE_LIMIT)) {
+          this.deferRotation(group.id);
+        }
+        return;
+      }
       const [revoked] = batch.revoked_device_ids;
       try {
         if (revoked) {
           await this.removeFromRoster(group, state, revoked, save);
         } else if (batch.accepted >= batch.limit) {
+          let rotationToken: string | null = null;
+          if (equal) {
+            if (!this.rotationReady(group, state, batch)) {
+              this.deferRotation(group.id);
+              return;
+            }
+            rotationToken = await this.requestRotation(group, state);
+            if (!rotationToken) return;
+          }
           const result = await this.security.rotateEpoch(state);
-          await this.stage(group, result.state, result.commit, group.roster, save);
+          await this.stage(group, result.state, result.commit, group.roster, save,
+            rotationToken ? { rotationToken } : undefined);
         } else {
           return;
         }
       } catch (error) {
+        if (equal && equalEpochConflict(error)) {
+          this.deferRotation(group.id);
+          return;
+        }
         if (!membershipConflict(error)) throw error;
         this.syncAgain = true;
         return;
@@ -576,19 +683,27 @@ export class GroupChat {
     }
   }
 
-  private async syncData(data: ChatData, save: Save): Promise<void> {
+  private async syncMembership(data: ChatData, save: Save): Promise<void> {
     for (const id of data.pendingAcks ?? []) await this.acknowledge(data, id, save);
     for (const group of data.groups) {
       await this.register(group, save);
       try {
         await this.publish(group, save);
       } catch (error) {
-        if (!membershipConflict(error)) throw error;
+        if (group.state?.policy === "equal-member" && equalEpochConflict(error)) {
+          this.deferRotation(group.id);
+        } else if (!membershipConflict(error)) {
+          throw error;
+        }
       }
       await this.flush(group, save);
     }
     const deliveries = await request<InboxItem[]>(inbox);
     for (const item of deliveries.sort((a, b) => a.epoch - b.epoch)) await this.apply(data, item, save);
+  }
+
+  private async syncData(data: ChatData, save: Save): Promise<void> {
+    await this.syncMembership(data, save);
     for (const group of data.groups) await this.syncGroup(group, save);
   }
 

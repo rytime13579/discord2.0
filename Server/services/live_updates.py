@@ -47,14 +47,18 @@ def notify_group(db: Session, group_id: str, epoch: int) -> None:
     notify_devices(db, *devices)
 
 
-def notify_revocation(db: Session, device_id: str) -> None:
+def notify_member_groups(db: Session, device_id: str) -> None:
     latest = select(func.max(GroupEpoch.epoch)).where(GroupEpoch.group_id == EpochMember.group_id).correlate(EpochMember)
     memberships = list(db.execute(select(EpochMember.group_id, EpochMember.epoch).where(
         EpochMember.user_id == device_id, EpochMember.epoch == latest.scalar_subquery(),
     )).tuples())
-    notify_devices(db, device_id)
     for group_id, epoch in memberships:
         notify_group(db, group_id, epoch)
+
+
+def notify_revocation(db: Session, device_id: str) -> None:
+    notify_devices(db, device_id)
+    notify_member_groups(db, device_id)
 
 
 @dataclass(eq=False)

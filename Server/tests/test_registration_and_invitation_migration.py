@@ -26,9 +26,12 @@ RETENTION = "0005_browser_delivery_retention"
 HISTORY = "0006_personal_history"
 PAIRING = "0007_history_pairing"
 POLICY = "0008_equal_member_policy"
-HEAD = "0009_account_invitations"
+INVITATIONS = "0009_account_invitations"
+PRESENCE = "0010_browser_presence"
+HEAD = "0011_epoch_rotation_turns"
 NEW_TABLES = {"registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
-              "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries", "history_pairings"}
+              "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries",
+              "history_pairings", "browser_live_connections", "epoch_rotation_turns"}
 
 
 def config(connection: Connection | None = None) -> Config:
@@ -81,7 +84,11 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
-    assert revision is not None and revision.down_revision == POLICY
+    assert revision is not None and revision.down_revision == PRESENCE
+    presence = scripts.get_revision(PRESENCE)
+    assert presence is not None and presence.down_revision == INVITATIONS
+    invitations = scripts.get_revision(INVITATIONS)
+    assert invitations is not None and invitations.down_revision == POLICY
     policy = scripts.get_revision(POLICY)
     assert policy is not None and policy.down_revision == PAIRING
     pairing = scripts.get_revision(PAIRING)
@@ -96,13 +103,14 @@ def test_revision_and_metadata() -> None:
     assert delivery is not None and delivery.down_revision == SIGNUP
     signup = scripts.get_revision(SIGNUP)
     assert signup is not None and signup.down_revision == INITIAL
-    assert len(Base.metadata.tables) == 17
+    assert len(Base.metadata.tables) == 19
     assert NEW_TABLES <= Base.metadata.tables.keys()
 
 
 @pytest.mark.parametrize(
-    "previous", [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY, PAIRING, POLICY],
-    ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history", "pairing", "policy"],
+    "previous", [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY, PAIRING, POLICY, INVITATIONS, PRESENCE],
+    ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history", "pairing", "policy",
+         "invitations", "presence"],
 )
 def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
     with migration_engine.begin() as conn:

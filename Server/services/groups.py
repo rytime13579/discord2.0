@@ -13,6 +13,8 @@ from ..models import MembershipDelivery, Message, User
 from ..schemas.epoch_roster_update import EpochRosterResponse
 from ..schemas.group_registration import GroupRegistration, GroupResponse
 from ..schemas.membership_delivery import MembershipPublication
+from ..schemas.rotation_turn import RotationTurn
+from . import epoch_rotation
 from .delivery_retention import device_is_revoked, lock_revocation, revoked_members
 from .live_updates import account_topic, notify, notify_devices
 
@@ -42,6 +44,10 @@ class RemovalRequired(Exception):
 
 
 class PublicationUpgrade(Exception):
+    pass
+
+
+class RotationTurnLost(Exception):
     pass
 
 
@@ -131,6 +137,26 @@ def register(db: Session, group_id: str, founder: str, data: GroupRegistration) 
         )
 
 
+def claim_rotation(db: Session, group_id: str, epoch: int, caller: str, transcript_hash: bytes) -> RotationTurn:
+    with db.begin():
+        lock_revocation(db)
+        group = db.get(ChatGroup, group_id, with_for_update=True)
+        if group is None:
+            raise UnknownGroup("Unknown group")
+        active = current_epoch(db, group_id)
+        if group.policy != "equal-member" or device_is_revoked(db, caller) or db.get(
+            EpochMember, (group_id, active, caller),
+        ) is None:
+            raise Forbidden("An active equal-member device is required for a rotation turn")
+        if active != epoch or db.get_one(GroupEpoch, (group_id, active)).transcript_hash != transcript_hash:
+            raise ArchiveChanged("Apply the current group state before requesting rotation")
+        if revoked_members(db, group_id, active):
+            raise RemovalRequired("Remove the revoked device before rotating the epoch")
+        if archived_count(db, group_id, active) != EPOCH_MESSAGE_LIMIT:
+            raise Conflict("Rotation requires seven accepted messages")
+        return epoch_rotation.request_turn(db, group_id, active, caller)
+
+
 def publish(
     db: Session,
     group_id: str,
@@ -140,6 +166,9 @@ def publish(
     invitation_id: UUID | None = None,
     membership: MembershipPublication | None = None,
     previous_message_count: int | None = None,
+    *,
+    coordinated_rotation: bool = False,
+    rotation_token: UUID | None = None,
 ) -> EpochRosterResponse:
     ordered = sorted(members)
 
@@ -240,10 +269,14 @@ def publish(
             if equal_member:
                 if membership is None:
                     raise InvalidRoster("A signed membership publication is required")
-                transcript_hash = _verify_equal_member_publication(
+                transcript_hash, action = _verify_equal_member_publication(
                     db, group, previous_epoch, caller, previous, previous_members, set(members),
                     invitation, membership,
                 )
+                if action == "rotate" and coordinated_rotation and not epoch_rotation.may_publish(
+                    db, group_id, previous_epoch, caller, rotation_token,
+                ):
+                    raise RotationTurnLost("The browser's rotation turn is unavailable")
                 store_epoch(
                     db, group_id, epoch, ordered, transcript_hash=transcript_hash, committer=caller,
                     message_count=previous_message_count,
@@ -264,6 +297,8 @@ def publish(
                     for account_id in (invitation.inviter_account_id, invitation.invitee_account_id)
                     if account_id is not None
                 ))
+            if equal_member:
+                epoch_rotation.clear_turn(db, group_id, previous_epoch)
             notify_devices(db, *previous_members, *added)
 
         return EpochRosterResponse(
@@ -277,7 +312,7 @@ def _verify_equal_member_publication(
     db: Session, group: ChatGroup, base_epoch: int, caller: str, previous: list[MembershipDelivery],
     old_members: set[str], members: set[str], invitation: GroupInvitation | None,
     publication: MembershipPublication,
-) -> bytes:
+) -> tuple[bytes, str]:
     publisher_payloads = [item.payload for item in publication.deliveries if item.recipient_user_id == caller]
     if len(publisher_payloads) != 1:
         raise InvalidRoster("Exactly one delivery is required for the publishing device")
@@ -321,7 +356,7 @@ def _verify_equal_member_publication(
         for item in publication.deliveries
     ):
         raise InvalidRoster("Deliveries do not match the signed Commit")
-    return transcript
+    return transcript, proposal.action
 
 
 def _verify_invited_package(

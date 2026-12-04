@@ -9,7 +9,19 @@ async function authenticate(page: Page, username: string, register = false) {
   if (register) await page.getByRole("button", { name: "Create account" }).click();
   await page.getByLabel("Username").fill(username);
   await page.getByLabel("Password").fill(password);
-  await page.getByRole("button", { name: register ? "Register" : "Sign in", exact: true }).click();
+  const submit = page.getByRole("button", { name: register ? "Register" : "Sign in", exact: true });
+  const authentication = page.waitForResponse((response) => response.request().method() === "POST"
+    && response.url().endsWith(register ? "/api/browser/signup" : "/api/browser/signin"));
+  await submit.click();
+  const response = await authentication;
+  if (response.status() === 429) {
+    // The HTTPS suite's browser contexts share a single proxy address and its rate limit.
+    const delay = Number(response.headers()["retry-after"]) * 1_000;
+    expect(delay).toBeGreaterThan(0);
+    test.setTimeout(test.info().timeout + delay);
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    await submit.click();
+  }
   await expect(page.getByRole("heading", { name: username })).toBeVisible();
   const device = page.locator("p code");
   await expect(device).toHaveText(/^browser-[a-f0-9]{32}$/);
@@ -137,6 +149,7 @@ async function savedGroup(page: Page, device: string, groupId: string) {
       return await new Promise<{
         generation: number | undefined; epoch: number | undefined;
         outbox: { id: string; packet: unknown } | null | undefined; pendingAcks: string[];
+        acceptedMessages: number;
       }>((resolve, reject) => {
         const read = db.transaction("chat").objectStore("chat").get(device);
         read.onerror = () => reject(read.error);
@@ -146,6 +159,7 @@ async function savedGroup(page: Page, device: string, groupId: string) {
               id: string;
               state: { epoch: number; ownLeafIndex: number; ratchets: [number, Uint8Array, number][] } | null;
               outbox: { id: string; packet: unknown } | null;
+              history: { epoch: number; index: number | null }[];
             }[];
             pendingAcks?: Set<string>;
           } | undefined;
@@ -154,6 +168,7 @@ async function savedGroup(page: Page, device: string, groupId: string) {
           resolve({
             generation: state?.ratchets.find(([leaf]) => leaf === state.ownLeafIndex)?.[2],
             epoch: state?.epoch, outbox: group?.outbox, pendingAcks: [...(data?.pendingAcks ?? [])],
+            acceptedMessages: group?.history.filter((entry) => entry.epoch === state?.epoch && entry.index !== null).length ?? 0,
           });
         };
       });
@@ -187,26 +202,207 @@ async function joinPair(founder: Page, member: Page, name: string) {
   await expect(member.getByText("Epoch 1", { exact: true })).toBeVisible();
 }
 
+function firstLiveSync(page: Page): Promise<void> {
+  return new Promise((resolve) => {
+    page.on("websocket", (socket) => {
+      if (!socket.url().endsWith("/api/browser/live")) return;
+      socket.on("framereceived", ({ payload }) => { if (payload === "sync") resolve(); });
+    });
+  });
+}
+
+function hold() {
+  let release = () => {};
+  const untilReleased = new Promise<void>((resolve) => { release = resolve; });
+  return { untilReleased, release };
+}
+
+async function sendBeforeRotation(page: Page) {
+  for (let index = 1; index <= 6; index++) {
+    const text = "before rotation " + index;
+    await send(page, text);
+    await expect(page.getByText(text, { exact: true })).toBeVisible();
+  }
+}
+
+async function expectEighthMessage(page: Page, group: string) {
+  await send(page, "message eight");
+  await expect(page.getByText("message eight", { exact: true })).toBeVisible();
+  const receipt = await page.request.get(group + "/messages/8");
+  expect(receipt.ok()).toBe(true);
+  expect(await receipt.json()).toMatchObject({ epoch: 2, transcript_index: 8 });
+}
+
+test("a ready member waits for the longest-connected browser, then rotates when it falls behind", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  const creatorContext = await browser.newContext({ baseURL });
+  const memberContext = await browser.newContext({ baseURL });
+  const lag = hold();
+  try {
+    const creator = await creatorContext.newPage();
+    const member = await memberContext.newPage();
+    const creatorLive = firstLiveSync(creator);
+    await authenticate(creator, "lagged-rotation", true);
+    await creatorLive;
+    const memberLive = firstLiveSync(member);
+    const memberId = await authenticate(member, "lagged-rotation");
+    await memberLive;
+    await joinPair(creator, member, "Lagged rotation");
+    const groupId = await creator.getByLabel("Group", { exact: true }).inputValue();
+    const group = "/api/groups/" + groupId;
+    await sendBeforeRotation(creator);
+    await expect(member.getByText("before rotation 6", { exact: true })).toBeVisible();
+
+    // Keep the oldest device authenticated and connected while it is missing message seven.
+    await creator.route("**" + group + "/epochs/1/messages", async (route) => {
+      const response = await route.fetch();
+      const batch = await response.json() as { accepted: number };
+      if (batch.accepted === 7) await lag.untilReleased;
+      await route.fulfill({ response });
+    });
+    await member.route("**" + group + "/epochs/1/rotation", async (route) => {
+      expect(await savedGroup(member, memberId, groupId)).toMatchObject({ epoch: 1, acceptedMessages: 7 });
+      await route.continue();
+    });
+    const waiting = member.waitForResponse((response) => response.url().endsWith(group + "/epochs/1/rotation"));
+    await send(member, "message seven");
+    const decision = await waiting;
+    expect(decision.ok()).toBe(true);
+    expect(await decision.json()).toMatchObject({ token: null, retry_after_ms: expect.any(Number) });
+    await expect(member.getByText("Epoch 2", { exact: true })).toBeVisible({ timeout: 15_000 });
+    lag.release();
+    await expect(creator.getByText("Epoch 2", { exact: true })).toBeVisible();
+    await expect(creator.getByText("message seven", { exact: true })).toHaveCount(1);
+    await expectEighthMessage(member, group);
+    await expect(creator.getByText("message eight", { exact: true })).toHaveCount(1);
+  } finally {
+    lag.release();
+    await Promise.all([creatorContext.close(), memberContext.close()]);
+  }
+});
+
+for (const winner of ["rotation", "removal"] as const) {
+  test(`a held rotation publication loses to a competing ${winner}`, async ({ browser, baseURL }) => {
+    if (!baseURL) throw new Error("Missing browser test URL.");
+    const creatorContext = await browser.newContext({ baseURL });
+    const memberContext = await browser.newContext({ baseURL });
+    const held = hold();
+    try {
+      const creator = await creatorContext.newPage();
+      const member = await memberContext.newPage();
+      const creatorLive = firstLiveSync(creator);
+      const account = `race-${winner}`;
+      const creatorId = await authenticate(creator, account, true);
+      await creatorLive;
+      const memberLive = firstLiveSync(member);
+      await authenticate(member, account);
+      await memberLive;
+      await joinPair(creator, member, `Race with ${winner}`);
+      const group = "/api/groups/" + await creator.getByLabel("Group", { exact: true }).inputValue();
+      await sendBeforeRotation(creator);
+
+      let interruptInbox = false;
+      let missedInbox = false;
+      await creator.route("**/api/membership-inbox", (route) => {
+        if (!interruptInbox || missedInbox) return route.continue();
+        missedInbox = true;
+        return route.abort();
+      });
+      await creator.route("**" + group + "/epochs/2", async (route) => {
+        await held.untilReleased;
+        await route.continue();
+      });
+      const staged = creator.waitForRequest((request) => request.method() === "PUT" && request.url().endsWith(group + "/epochs/2"));
+      await send(creator, "message seven");
+      expect((await staged).postDataJSON()).toMatchObject({ rotation_token: expect.any(String) });
+      const accepted = member.waitForResponse((response) =>
+        response.request().method() === "PUT" && response.url().endsWith(group + "/epochs/2") && response.ok());
+      if (winner === "removal") {
+        const row = member.getByRole("list", { name: "Group devices" }).getByRole("listitem").filter({ hasText: creatorId });
+        await row.getByRole("button", { name: "Remove device" }).click();
+      }
+      await accepted;
+      const conflict = creator.waitForResponse((response) => response.url().endsWith(group + "/epochs/2"));
+      interruptInbox = winner === "removal";
+      held.release();
+      const response = await conflict;
+      expect(response.status()).toBe(409);
+      expect(response.headers()["x-archive-rejection"]).toBe("epoch-changed");
+      await expect(member.getByText("Epoch 2", { exact: true })).toBeVisible();
+      await expect(creator.getByText(winner === "removal" ? "Membership ended" : "Epoch 2", { exact: true })).toBeVisible();
+      if (interruptInbox) expect(missedInbox).toBe(true);
+      await expectEighthMessage(member, group);
+    } finally {
+      held.release();
+      await Promise.all([creatorContext.close(), memberContext.close()]);
+    }
+  });
+}
+
+test("the first device back after everyone signs out drains seven messages and sends in the next epoch", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  const creatorContext = await browser.newContext({ baseURL });
+  const memberContext = await browser.newContext({ baseURL });
+  try {
+    const creator = await creatorContext.newPage();
+    const member = await memberContext.newPage();
+    await authenticate(creator, "offline-seven", true);
+    const memberId = await authenticate(member, "offline-seven");
+    await joinPair(creator, member, "Full offline epoch");
+    const group = "/api/groups/" + await creator.getByLabel("Group", { exact: true }).inputValue();
+    await member.getByRole("button", { name: "Sign out" }).click();
+    await expect(member.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+    await member.close();
+
+    await sendBeforeRotation(creator);
+    await creator.route("**" + group + "/epochs/2", (route) => route.abort());
+    const staged = creator.waitForRequest((request) => request.method() === "PUT" && request.url().endsWith(group + "/epochs/2"));
+    await send(creator, "message seven");
+    expect((await staged).postDataJSON()).toMatchObject({ rotation_token: expect.any(String) });
+    const closed = await creator.request.get(group + "/epochs/1/messages");
+    expect(closed.ok()).toBe(true);
+    expect(await closed.json()).toMatchObject({ active_epoch: 1, accepted: 7 });
+    await creator.getByRole("button", { name: "Sign out" }).click();
+    await expect(creator.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+    await creator.close();
+
+    const returning = await memberContext.newPage();
+    expect(await authenticate(returning, "offline-seven")).toBe(memberId);
+    await expect(returning.getByText("Epoch 2", { exact: true })).toBeVisible();
+    const history = returning.getByRole("list", { name: "Messages", exact: true }).getByRole("listitem");
+    await expect(history).toHaveCount(7);
+    await expect(history.nth(6)).toContainText("message seven");
+    await expectEighthMessage(returning, group);
+  } finally {
+    await Promise.all([creatorContext.close(), memberContext.close()]);
+  }
+});
+
 test("a continuing member enrolls a device, removes the creator and rotates the epoch", async ({ browser, baseURL }) => {
   if (!baseURL) throw new Error("Missing browser test URL.");
-  const contexts = await Promise.all([1, 2, 3].map(() => browser.newContext({ baseURL })));
+  const contexts = await Promise.all([1, 2, 3, 4].map(() => browser.newContext({ baseURL })));
   try {
     await Promise.all(contexts.map((context) => context.routeWebSocket("**/api/browser/live", () => {})));
-    const [creator, member, newcomer] = await Promise.all(contexts.map((context) => context.newPage())) as [Page, Page, Page];
+    const [creator, member, newcomer, sibling] = await Promise.all(contexts.map((context) => context.newPage())) as [Page, Page, Page, Page];
     const creatorId = await authenticate(creator, "equal-creator", true);
-    const memberId = await authenticate(member, "equal-member", true);
+    const memberId = await authenticate(member, "equal-creator");
     const newcomerId = await authenticate(newcomer, "equal-newcomer", true);
+    expect(await authenticate(sibling, "equal-newcomer")).not.toBe(newcomerId);
     await joinPair(creator, member, "Equal member room");
 
     await inviteAccount(member, newcomer);
-    await sync(newcomer);
+    await Promise.all([sync(newcomer), sync(sibling)]);
+    await expect(sibling.getByRole("button", { name: "Accept invitation" })).toBeVisible();
     await newcomer.getByRole("button", { name: "Accept invitation" }).click();
     await expect(newcomer.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
+    await sync(sibling);
+    await expect(sibling.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
     await sync(member);
     await member.getByRole("button", { name: "Enroll device" }).click();
     await expect(member.getByText("Epoch 2", { exact: true })).toBeVisible();
     await sync(newcomer);
     await expect(newcomer.getByText("Epoch 2", { exact: true })).toBeVisible();
+    expect(await (await sibling.request.get("/api/membership-inbox")).json()).toEqual([]);
 
     const creatorRow = member.getByRole("list", { name: "Group devices" })
       .getByRole("listitem").filter({ hasText: creatorId });

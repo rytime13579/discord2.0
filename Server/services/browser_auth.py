@@ -97,7 +97,8 @@ def _challenge(session: BrowserSession) -> bytes:
 
 
 def view(session: BrowserSession, username: str) -> BrowserSessionView:
-    return BrowserSessionView(username=username, device_id=session.device_id, device_challenge=encode_binary(_challenge(session)))
+    return BrowserSessionView(account_id=session.account_id, username=username, device_id=session.device_id,
+                              device_challenge=encode_binary(_challenge(session)))
 
 
 def enroll(db: Session, session: BrowserSession, proof: DeviceProof) -> tuple[BrowserSessionView, str | None]:

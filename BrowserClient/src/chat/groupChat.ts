@@ -1,5 +1,5 @@
 import { PrivateKeyPackage } from "discord2-security-ts";
-import type { ClientSecurity, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
+import type { ClientSecurity, GroupPolicy, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
 import { BrowserAuthError, loadDeviceSecurity, request } from "./browserAuth";
 import { PersonalHistory } from "./personalHistory";
 import type { HistoryUpload, PersonalMessage } from "./personalHistory";
@@ -16,10 +16,11 @@ interface Delivery {
 }
 interface InboxItem extends Delivery {
   group_id: string;
-  group_name: string;
   founder_user_id: string;
+  committer_user_id?: string;
   epoch: number;
   leaf_user_ids: Roster;
+  invitation_id: string | null;
   package_id: string | null;
 }
 interface Packet {
@@ -73,18 +74,28 @@ interface Invitation {
   group_id: string;
   group_name: string;
   inviter_user_id: string;
-  invitee_user_id: string;
+  invitee_user_id?: string | null;
+  invitee_account_id?: string | null;
+  inviter_signing_public_key_b64?: string;
+  policy?: GroupPolicy;
   status: "pending" | "accepted" | "claimed" | "completed" | "expired" | "declined";
 }
 interface ChatData {
   groups: Group[];
   applied: string[];
   pendingAcks?: Set<string>;
-  offers: Map<string, { public: ReturnType<typeof encodePackage>; init: Uint8Array; leaf: Uint8Array }>;
+  offers: Map<string, {
+    public: ReturnType<typeof encodePackage>;
+    init: Uint8Array;
+    leaf: Uint8Array;
+    inviter?: { groupId: string; deviceId: string; signingPublicKey: string };
+  }>;
 }
 export interface ChatView {
-  groups: { id: string; name: string; epoch: number | null; members: string[]; founder: boolean; history: History[] }[];
+  groups: { id: string; name: string; epoch: number | null; members: string[]; canManage: boolean;
+    policy: GroupPolicy | undefined; history: History[] }[];
   invitations: Invitation[];
+  accounts?: { account_id: string; username: string }[];
   chatError?: string;
   personalHistory?: { version: number; messages: readonly PersonalMessage[]; error: string };
 }
@@ -109,9 +120,27 @@ function validateRoster(state: ManagedGroupState, roster: Roster, deviceId: stri
   }
 }
 
+function membershipConflict(error: unknown): boolean {
+  return error instanceof BrowserAuthError && error.archiveRejection === "epoch-changed";
+}
+
+function validateTransitionRoster(current: Roster, next: Roster, commit: SignedCommit): void {
+  const proposal = commit.proposals[0];
+  const expected = [...current];
+  if (proposal?.action === "add" && proposal.invitee) {
+    expected.push(new TextDecoder("utf-8", { fatal: true }).decode(proposal.invitee.credential));
+  } else if (proposal?.action === "remove" && proposal.targetLeafIndex !== null) {
+    expected[proposal.targetLeafIndex] = null;
+  }
+  if (next.length !== expected.length || expected.some((device, index) => device !== next[index])) {
+    throw new Error("Membership roster does not match the signed Commit.");
+  }
+}
+
 export class GroupChat {
   private personalHistory?: PersonalHistory;
   private invitations: Invitation[] = [];
+  private accounts: ChatView["accounts"];
   private activeSync: Promise<ChatView> | undefined;
   private syncAgain = false;
 
@@ -168,17 +197,24 @@ export class GroupChat {
     });
   }
 
-  invite(groupId: string, deviceId: string): Promise<void> {
-    return request(groupPath(groupId) + "/invitations", "POST", { invitee_user_id: deviceId });
+  invite(groupId: string, target: string, policy: GroupPolicy | undefined): Promise<void> {
+    return request(groupPath(groupId) + "/invitations", "POST",
+      policy === "equal-member" ? { invitee_account_id: target } : { invitee_user_id: target });
   }
 
-  async accept(invitationId: string): Promise<void> {
+  async accept(invitation: Invitation): Promise<void> {
     await this.run(async (data, save) => {
+      const invitationId = invitation.invitation_id;
       let offer = data.offers.get(invitationId);
       if (!offer) {
         const [key] = this.security.generateKeyPackages();
         if (!key) throw new Error("Could not generate an invitation key package.");
         offer = { public: encodePackage(key.publicPackage), init: key.privatePackage.initPrivateKey, leaf: key.privatePackage.leafPrivateKey };
+        if (invitation.policy === "equal-member") {
+          if (!invitation.inviter_signing_public_key_b64) throw new Error("Missing invitation signing identity.");
+          offer.inviter = { groupId: invitation.group_id, deviceId: invitation.inviter_user_id,
+            signingPublicKey: invitation.inviter_signing_public_key_b64 };
+        }
         data.offers.set(invitationId, offer);
         await save();
       }
@@ -190,12 +226,16 @@ export class GroupChat {
     await this.run(async (data, save) => {
       const group = this.find(data, invitation.group_id);
       const state = await this.prepareTransition(group, save);
-      const { key_package } = await request<{ key_package: ReturnType<typeof encodePackage> }>(
+      const claim = await request<{ key_package: ReturnType<typeof encodePackage>; invitee_user_id?: string }>(
         invites + "/" + invitation.invitation_id + "/claim", "POST",
       );
-      const result = await this.security.addMember(state, decodePackage(key_package), await this.identity(invitation.invitee_user_id));
-      await this.stage(group, result.state, result.commit, [...group.roster, invitation.invitee_user_id], save,
-        { id: invitation.invitation_id, recipient: invitation.invitee_user_id, welcome: result.welcome });
+      const device = claim.invitee_user_id ?? invitation.invitee_user_id;
+      if (!device || (invitation.invitee_user_id && device !== invitation.invitee_user_id)) {
+        throw new Error("The claimed package does not match the accepting device.");
+      }
+      const result = await this.security.addMember(state, decodePackage(claim.key_package), await this.identity(device));
+      await this.stage(group, result.state, result.commit, [...group.roster, device], save,
+        { id: invitation.invitation_id, recipient: device, welcome: result.welcome });
     });
   }
 
@@ -229,7 +269,7 @@ export class GroupChat {
     const saved = group.state;
     if (status.revoked_device_ids.length || status.active_epoch !== saved.epoch || status.accepted >= status.limit
         || (failed && saved.epoch <= failed.epoch)) {
-      throw new Error("Waiting for the group founder to advance the epoch.");
+      throw new Error("Waiting for the group epoch to advance.");
     }
     const { envelope, state } = this.security.encryptMessage(restore(saved), text);
     const id = crypto.randomUUID();
@@ -275,6 +315,9 @@ export class GroupChat {
       try {
         await this.syncData(data, save);
         this.invitations = await request<Invitation[]>(invites);
+        if (data.groups.some((group) => group.state?.policy === "equal-member")) {
+          this.accounts = await request<ChatView["accounts"]>("/api/browser/accounts");
+        }
       } catch (error) {
         if (error instanceof BrowserAuthError && error.status === 401) throw error;
         chatError = error instanceof Error ? error.message : "Could not sync group chat.";
@@ -291,10 +334,11 @@ export class GroupChat {
       return {
         groups: data.groups.map((group) => ({
           id: group.id, name: group.name, epoch: group.state?.epoch ?? null, members: nonempty(group.roster),
-          founder: group.roster[0] === this.deviceId && group.state !== null,
+          canManage: this.canManage(group), policy: group.state?.policy,
           history: [...group.history].sort((a, b) => (a.index ?? Infinity) - (b.index ?? Infinity)),
         })),
         invitations: this.invitations,
+        ...(this.accounts ? { accounts: this.accounts } : {}),
         chatError,
         ...(personalHistory ? {
           personalHistory: { version: personalHistory.version, messages: personalHistory.messages, error: historyError },
@@ -318,7 +362,14 @@ export class GroupChat {
 
   private async register(group: Group, save: Save): Promise<void> {
     if (group.registered) return;
-    await request(groupPath(group.id), "PUT", { group_name: group.name });
+    if (!group.state) throw new Error("Missing initial group state.");
+    const state = restore(group.state);
+    await request(groupPath(group.id), "PUT", {
+      group_name: group.name,
+      ...(state.policy === "equal-member" ? {
+        policy: state.policy, founder_leaf_public_key: base64(state.ratchetTree.getLeaf(0).publicKey),
+      } : {}),
+    });
     group.registered = true;
     await save();
   }
@@ -372,8 +423,13 @@ export class GroupChat {
     return group.history.filter((item) => item.epoch === epoch && item.index !== null).length;
   }
 
+  private canManage(group: Group): boolean {
+    return group.state !== null && group.roster[group.state.ownLeafIndex] === this.deviceId
+      && (group.state.policy === "equal-member" || group.state.ownLeafIndex === 0);
+  }
+
   private async prepareTransition(group: Group, save: Save): Promise<ManagedGroupState> {
-    if (!group.state || group.roster[0] !== this.deviceId) throw new Error("Only the group founder can advance the epoch.");
+    if (!group.state || !this.canManage(group)) throw new Error("This device cannot advance the group epoch.");
     await this.publish(group, save);
     await this.flush(group, save);
     await this.drain(group, save);
@@ -395,7 +451,7 @@ export class GroupChat {
     const deliveries: Delivery[] = nonempty(group.roster).map((id) => ({
       delivery_id: crypto.randomUUID(), recipient_user_id: id,
       kind: !roster.includes(id) ? "removed" : rotation ? "rotation" : "commit",
-      payload: roster.includes(id) ? payload : "",
+      payload: roster.includes(id) || next.policy === "equal-member" ? payload : "",
     }));
     if (addition) {
       deliveries.push({ delivery_id: crypto.randomUUID(), recipient_user_id: addition.recipient,
@@ -436,31 +492,49 @@ export class GroupChat {
         const offer = [...data.offers.entries()].find(([, candidate]) => candidate.public.package_id === item.package_id);
         if (!offer || group?.state) return;
         const [invitation, key] = offer;
+        const inviter = key.inviter;
+        const publisher = item.committer_user_id ?? item.founder_user_id;
+        if (inviter && (item.invitation_id !== invitation || item.group_id !== inviter.groupId || publisher !== inviter.deviceId)) {
+          throw new Error("Welcome does not match the accepted invitation.");
+        }
+        const identity = inviter ? {
+          credential: new TextEncoder().encode(inviter.deviceId), signingPublicKey: unbase64(inviter.signingPublicKey),
+        } : await this.identity(publisher);
         const joined = await this.security.joinGroup(decodeWelcome(item.payload),
-          new PrivateKeyPackage(key.public.package_id, key.init, key.leaf), await this.identity(item.founder_user_id));
-        if (joined.groupId !== item.group_id || joined.epoch !== item.epoch) throw new Error("Welcome has unexpected scope.");
+          new PrivateKeyPackage(key.public.package_id, key.init, key.leaf), identity, {
+            groupId: item.group_id, epoch: item.epoch, ownLeafIndex: item.leaf_user_ids.indexOf(this.deviceId),
+            senderLeafIndex: item.leaf_user_ids.indexOf(publisher),
+          });
+        if (joined.policy !== (inviter ? "equal-member" : "legacy")) {
+          throw new Error("Welcome does not match the invitation policy.");
+        }
         validateRoster(joined, item.leaf_user_ids, this.deviceId);
-        const joinedGroup = newGroup(item.group_id, item.group_name, joined, item.leaf_user_ids, true);
+        const joinedGroup = newGroup(joined.groupId, joined.title, joined, item.leaf_user_ids, true);
         if (group) joinedGroup.history = group.history;
         data.groups = data.groups.filter((entry) => entry !== group).concat(joinedGroup);
         data.offers.delete(invitation);
       } else {
         const saved = group?.state;
         if (!group || !saved) return;
-        if (item.epoch <= saved.epoch && group.roster[0] === this.deviceId
-            && (item.kind === "commit" || item.kind === "rotation")) {
-          // The founder's publication is already applied in the local durable snapshot.
+        if (item.epoch <= saved.epoch && (item.kind === "commit" || item.kind === "rotation")) {
+          // This transition is already in the local durable snapshot.
         } else {
           if (item.epoch !== saved.epoch + 1) return;
           const batch = await this.drain(group, save);
           if (batch.active_epoch < item.epoch || batch.accepted !== this.accepted(group, saved.epoch)) return;
+          const current = restore(group.state!);
           if (item.kind === "removed") {
+            if (current.policy === "equal-member") {
+              const commit = decodeCommit(item.payload);
+              this.security.verifyRemoval(current, commit);
+              validateTransitionRoster(group.roster, item.leaf_user_ids, commit);
+            }
             group.state = null;
           } else {
-            const current = restore(group.state!);
             const commit = decodeCommit(item.payload);
             const updated = this.security.mergeCommit(current, await this.security.processCommit(current, commit));
             validateRoster(updated, item.leaf_user_ids, this.deviceId);
+            validateTransitionRoster(group.roster, item.leaf_user_ids, commit);
             group.state = snapshot(updated);
           }
           group.roster = item.leaf_user_ids;
@@ -482,15 +556,21 @@ export class GroupChat {
     while (group.state) {
       const batch = await this.drain(group, save);
       const state = restore(group.state);
-      if (group.roster[0] !== this.deviceId || state.epoch !== batch.active_epoch
+      if (!this.canManage(group) || state.epoch !== batch.active_epoch
           || batch.accepted !== this.accepted(group, state.epoch)) return;
       const [revoked] = batch.revoked_device_ids;
-      if (revoked) {
-        await this.removeFromRoster(group, state, revoked, save);
-      } else if (batch.accepted >= batch.limit) {
-        const result = await this.security.rotateEpoch(state);
-        await this.stage(group, result.state, result.commit, group.roster, save);
-      } else {
+      try {
+        if (revoked) {
+          await this.removeFromRoster(group, state, revoked, save);
+        } else if (batch.accepted >= batch.limit) {
+          const result = await this.security.rotateEpoch(state);
+          await this.stage(group, result.state, result.commit, group.roster, save);
+        } else {
+          return;
+        }
+      } catch (error) {
+        if (!membershipConflict(error)) throw error;
+        this.syncAgain = true;
         return;
       }
     }
@@ -500,7 +580,11 @@ export class GroupChat {
     for (const id of data.pendingAcks ?? []) await this.acknowledge(data, id, save);
     for (const group of data.groups) {
       await this.register(group, save);
-      await this.publish(group, save);
+      try {
+        await this.publish(group, save);
+      } catch (error) {
+        if (!membershipConflict(error)) throw error;
+      }
       await this.flush(group, save);
     }
     const deliveries = await request<InboxItem[]>(inbox);

@@ -1,32 +1,39 @@
 from hashlib import sha256
 from json import dumps
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from ....models.group_models.group_policy import GroupPolicy, require_committer, require_policy
 from ....models.group_models.managed_group_state import ManagedGroupState
 from ....models.key_models.key_package import PublicKeyPackage
-from ....models.key_models.protocols.commit import Commit
+from ....models.key_models.protocols.commit import Commit, SignedCommit
 from ....models.key_models.protocols.proposal import _require_payload
 
 __all__ = ["_genesis_transcript_hash", "_encode_context", "_encode_body"]
 
 
 def _genesis_transcript_hash(
-    group_id: str, title: str, leaf_public_key: bytes, signing_public_key: bytes
+    group_id: str, title: str, leaf_public_key: bytes, signing_public_key: bytes, policy: GroupPolicy = "legacy",
 ) -> bytes:
     """Hash the canonical founder state at the start of the transcript."""
-    genesis = _encode([
-        "6200 genesis v1", group_id, title, leaf_public_key.hex(), signing_public_key.hex(),
-    ])
+    fields = [group_id, title, leaf_public_key.hex(), signing_public_key.hex()]
+    if require_policy(policy) == "equal-member":
+        genesis = _encode(["6200 genesis v2", *fields, policy])
+    else:
+        genesis = _encode(["6200 genesis v1", *fields])
     return sha256(genesis).digest()
 
 
 def _encode_context(state: ManagedGroupState) -> bytes:
     """Return canonical context bytes for the managed state’s group ID, epoch and prior transcript hash."""
-    return _encode([
-        "6200 commit v1",
-        state.group_id,
-        state.epoch,
-        state.transcript_hash.hex(),
-    ])
+    return encode_commit_context(state.group_id, state.epoch, state.transcript_hash, state.policy)
+
+
+def encode_commit_context(group_id: str, epoch: int, transcript_hash: bytes, policy: GroupPolicy) -> bytes:
+    fields = [group_id, epoch, transcript_hash.hex()]
+    if require_policy(policy) == "equal-member":
+        return _encode(["6200 commit v2", *fields, policy])
+    return _encode(["6200 commit v1", *fields])
 
 
 def _encode_body(
@@ -81,6 +88,17 @@ def _encode_body(
         path.leaf_public_key.hex(),
         nodes,
     ])
+
+
+def verify_commit_signature(context: bytes, commit: SignedCommit, signing_key: bytes, policy: GroupPolicy) -> bytes:
+    """Verify the signed action and return the canonical body used by the epoch key schedule."""
+    if type(commit.sender_leaf_index) is not int or commit.sender_leaf_index < 0 or len(commit.confirmation_tag) != 32:
+        raise ValueError("Invalid Commit sender or confirmation tag.")
+    body = _encode_body(context, commit)
+    Ed25519PublicKey.from_public_bytes(signing_key).verify(commit.signature, body + commit.confirmation_tag)
+    proposal = commit.proposals[0]
+    require_committer(policy, commit.sender_leaf_index, proposal.action, proposal.target_leaf_index)
+    return body
 
 
 def _encode(value: object) -> bytes:

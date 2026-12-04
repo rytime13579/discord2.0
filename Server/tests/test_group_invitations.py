@@ -18,6 +18,7 @@ from Server.schemas.public_key_package import PublicKeyPackagePayload
 from Server.services import groups, invitation
 
 from .client_account import ClientAccount
+from .legacy_groups import seed_legacy_group
 from .test_public_registration import SIGNUP, signed_request
 from .test_user_directory_and_key_packages import (
     alice as alice, auth, bob as bob, client as client, engine as engine, register_test_account,
@@ -28,6 +29,7 @@ INBOX = "/api/invitations"
 
 
 def new_group(c: TestClient, group: str = "demo") -> None:
+    seed_legacy_group(group, "alice", group)
     response = c.put(f"/api/groups/{group}", headers=auth("alice"), json={"group_name": group})
     assert response.status_code == 200
 
@@ -257,8 +259,12 @@ def test_failed_epoch_write_rolls_back(
     target = claimed_invitation(client, "demo", bob)
     store_epoch = groups.store_epoch
 
-    def fail_after_write(db: Session, group_id: str, epoch: int, members: list[str]) -> None:
-        store_epoch(db, group_id, epoch, members)
+    def fail_after_write(
+        db: Session, group_id: str, epoch: int, members: list[str], *,
+        transcript_hash: bytes | None = None, committer: str | None = None, message_count: int | None = None,
+    ) -> None:
+        store_epoch(db, group_id, epoch, members, transcript_hash=transcript_hash,
+                    committer=committer, message_count=message_count)
         raise groups.Conflict("Simulated write failure")
 
     monkeypatch.setattr(groups, "store_epoch", fail_after_write)

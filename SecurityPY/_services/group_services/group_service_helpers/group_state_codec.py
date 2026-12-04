@@ -7,12 +7,12 @@ from typing import cast
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
+from ....models.group_models.group_policy import GroupPolicy
 from ....models.group_models.group_state import EpochSecrets
 from ....models.group_models.managed_group_state import ManagedGroupState
 from ....models.group_models.ratchet_tree import RatchetTree
 from .commit_codec import _genesis_transcript_hash
 
-_VERSION = 1
 _BINARY_SIZE = 32
 _FIELDS = frozenset({
     "version", "group_id", "title", "epoch", "own_leaf_index", "leaf_private_key",
@@ -66,15 +66,16 @@ def _check_scope(epoch: object, own_leaf_index: object) -> None:
 
 
 def _check_genesis(
-    group_id: str, title: str, leaf_public_key: bytes, signing_public_key: bytes, transcript_hash: bytes
+    group_id: str, title: str, leaf_public_key: bytes, signing_public_key: bytes, transcript_hash: bytes,
+    policy: GroupPolicy,
 ) -> None:
-    expected = _genesis_transcript_hash(group_id, title, leaf_public_key, signing_public_key)
+    expected = _genesis_transcript_hash(group_id, title, leaf_public_key, signing_public_key, policy)
     if not compare_digest(_fixed_bytes(transcript_hash), expected):
         raise ValueError("Epoch-zero genesis transcript hash mismatch.")
 
 
 def encode_epoch_zero(state: ManagedGroupState) -> bytes:
-    """Encode an unused founder state as version-1 UTF-8 JSON."""
+    """Encode an unused founder state as UTF-8 JSON."""
     _check_scope(state.epoch, state.own_leaf_index)
     # The epoch message count is derived from these entries, even if it is currently zero.
     if state._has_sender_ratchets():  # pyright: ignore[reportPrivateUsage]
@@ -103,10 +104,10 @@ def encode_epoch_zero(state: ManagedGroupState) -> bytes:
     if len(state.member_signing_keys) != 1:
         raise ValueError("Epoch-zero snapshots require a single founder signing key.")
     signing_key = _fixed_bytes(state.require_active_signing_key(0))
-    _check_genesis(state.group_id, state.title, leaf.public_key, signing_key, state.transcript_hash)
+    _check_genesis(state.group_id, state.title, leaf.public_key, signing_key, state.transcript_hash, state.policy)
 
     document = {
-        "version": _VERSION,
+        "version": 2 if state.policy == "equal-member" else 1,
         "group_id": state.group_id,
         "title": state.title,
         "epoch": state.epoch,
@@ -121,12 +122,13 @@ def encode_epoch_zero(state: ManagedGroupState) -> bytes:
         },
         "founder_signing_public_key": _encode_binary(signing_key),
         "transcript_hash": _encode_binary(state.transcript_hash),
+        **({"policy": state.policy} if state.policy == "equal-member" else {}),
     }
     return dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def decode_epoch_zero(snapshot: bytes, expected_signing_public_key: bytes) -> ManagedGroupState:
-    """Restore a founder's version-1 snapshot for the supplied account signing key."""
+    """Restore a founder's snapshot for the supplied account signing key."""
     try:
         parsed = cast(object, loads(snapshot.decode("utf-8"), object_pairs_hook=_unique_object))
     except (ValueError, RecursionError):
@@ -143,9 +145,16 @@ def _restore_epoch_zero(parsed: object, expected_signing_public_key: bytes) -> M
     version = values.get("version")
     if type(version) is not int:
         raise ValueError("Missing or invalid epoch-zero snapshot version.")
-    if version != _VERSION:
+    policy: GroupPolicy = "legacy"
+    if version == 1:
+        document = _fields(values, _FIELDS)
+    elif version == 2:
+        document = _fields(values, _FIELDS | {"policy"})
+        if document["policy"] != "equal-member":
+            raise ValueError("Unsupported group policy for epoch-zero snapshot.")
+        policy = "equal-member"
+    else:
         raise ValueError("Unsupported epoch-zero snapshot version.")
-    document = _fields(values, _FIELDS)
     _check_scope(document["epoch"], document["own_leaf_index"])
     group_id, title = document["group_id"], document["title"]
     if not isinstance(group_id, str) or not isinstance(title, str):
@@ -157,7 +166,7 @@ def _restore_epoch_zero(parsed: object, expected_signing_public_key: bytes) -> M
     private_key = X25519PrivateKey.from_private_bytes(_decode_binary(document["leaf_private_key"]))
     leaf_public_key = private_key.public_key().public_bytes_raw()
     transcript_hash = _decode_binary(document["transcript_hash"])
-    _check_genesis(group_id, title, leaf_public_key, signing_key, transcript_hash)
+    _check_genesis(group_id, title, leaf_public_key, signing_key, transcript_hash, policy)
 
     saved = _fields(document["epoch_secrets"], _SECRET_FIELDS)
     secrets = EpochSecrets(
@@ -179,4 +188,5 @@ def _restore_epoch_zero(parsed: object, expected_signing_public_key: bytes) -> M
         _epoch_secrets=secrets,
         member_signing_keys=(signing_key,),
         transcript_hash=transcript_hash,
+        policy=policy,
     )

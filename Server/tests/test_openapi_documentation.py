@@ -36,10 +36,10 @@ def test_swagger_and_openapi_contract() -> None:
     }
     invitations = {
         (group + "/invitations", "post"): ("201", {200, 403, 404, 409, 422, 429}),
-        ("/api/invitations", "get"): ("200", {422}),
-        ("/api/invitations/{invitation_id}", "get"): ("200", {404, 422}),
-        ("/api/invitations/{invitation_id}/decision", "put"): ("200", {404, 409, 422}),
-        ("/api/invitations/{invitation_id}/claim", "post"): ("200", {404, 409, 422}),
+        ("/api/invitations", "get"): ("200", {403, 422}),
+        ("/api/invitations/{invitation_id}", "get"): ("200", {403, 404, 422}),
+        ("/api/invitations/{invitation_id}/decision", "put"): ("200", {403, 404, 409, 422}),
+        ("/api/invitations/{invitation_id}/claim", "post"): ("200", {403, 404, 409, 422}),
     }
     membership = {
         ("/api/membership-inbox", "get"): ("Membership", "200", {403}),
@@ -54,6 +54,7 @@ def test_swagger_and_openapi_contract() -> None:
         ("/api/browser/session", "get"), ("/api/browser/session/renew", "post"),
         ("/api/browser/device", "post"), ("/api/browser/devices", "get"),
         ("/api/browser/devices/{device_id}", "delete"), ("/api/browser/signout", "post"),
+        ("/api/browser/accounts", "get"),
     }
     history_path = "/api/browser/history/{username}"
     history = {

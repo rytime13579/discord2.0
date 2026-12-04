@@ -39,23 +39,23 @@ def group_errors() -> Generator[None, None, None]:
 
 @router.put("/{group_id}", summary="Register a group at epoch zero",
             responses={403: {"description": "Register the caller first"},
-                        409: {"description": "Group ID has a different founder or name"}})
+                        409: {"description": "Group ID has different genesis details"}})
 def register(
     group_id: GroupId,
     data: GroupRegistration,
     caller: Caller,
     db: Database,
 ) -> GroupResponse:
-    """The caller becomes the founder. Retrying the same ID and name returns the current epoch."""
+    """Create an equal-member group using the caller's device identity and genesis leaf key."""
     with group_errors():
-        return groups.register(db, group_id, data.group_name, caller.user_id)
+        return groups.register(db, group_id, caller.user_id, data)
 
 
 @router.put("/{group_id}/epochs/{epoch}", summary="Publish a complete epoch roster",
-            responses={403: {"description": "Only the founder can publish"},
+            responses={403: {"description": "The current group policy does not authorize the caller"},
                         404: {"description": "Unknown group"},
                         409: {"description": "Skipped epoch, conflicting roster, or missing or mismatched invitation"},
-                        422: {"description": "Invalid epoch, unknown or duplicate member, or missing founder"}})
+                        422: {"description": "Invalid signed commit, epoch, or roster transition"}})
 def publish(
     group_id: GroupId,
     epoch: Epoch,
@@ -63,7 +63,7 @@ def publish(
     caller: Caller,
     db: Database,
 ) -> EpochRosterResponse:
-    """Publish consecutive epochs with all member IDs, including the founder.
+    """Publish a signed transition under the group's authorization policy.
 
     Include the claimed invitation ID when adding a member. Rotation and removal need no
     invitation. Retry with the original roster and invitation ID.

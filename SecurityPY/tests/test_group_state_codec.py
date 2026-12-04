@@ -42,6 +42,7 @@ def test_round_trip_preserves_exact_founder_state(founder: tuple[_User, ManagedG
 
     assert (restored.group_id, restored.title) == (original.group_id, _TITLE)
     assert (restored.epoch, restored.own_leaf_index) == (0, 0)
+    assert restored.policy == original.policy == "equal-member"
     assert restored.member_signing_keys == original.member_signing_keys == (_signing_key(user),)
     assert restored.transcript_hash == original.transcript_hash
     assert not restored._has_sender_ratchets()  # pyright: ignore[reportPrivateUsage]
@@ -69,13 +70,22 @@ def test_round_trip_preserves_exact_founder_state(founder: tuple[_User, ManagedG
     assert restored_secrets.membership_key == saved_secrets.membership_key
     assert encode_epoch_zero(restored) == snapshot
 
-    # Recreate the pre-codec genesis bytes independently, including JSON escaping.
-    previous_genesis = dumps(
-        ["6200 genesis v1", original.group_id, _TITLE, original_leaf.public_key.hex(), _signing_key(user).hex()],
+    # Recreate the genesis bytes independently, including JSON escaping and policy.
+    expected_genesis = dumps(
+        ["6200 genesis v2", original.group_id, _TITLE, original_leaf.public_key.hex(), _signing_key(user).hex(), "equal-member"],
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
-    assert restored.transcript_hash == sha256(previous_genesis).digest()
+    assert restored.transcript_hash == sha256(expected_genesis).digest()
+
+
+def test_snapshot_cannot_downgrade_policy(founder: tuple[_User, ManagedGroupState]) -> None:
+    user, state = founder
+    document = _document(state)
+    del document["policy"]
+    document["version"] = 1
+    with pytest.raises(ValueError, match="genesis transcript hash mismatch"):
+        _ = decode_epoch_zero(dumps(document).encode(), _signing_key(user))
 
 
 def test_restored_founder_can_add_first_member(founder: tuple[_User, ManagedGroupState]) -> None:
@@ -165,7 +175,8 @@ def test_encode_rejects_inconsistent_founder_state(founder: tuple[_User, Managed
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("version", 2, "Unsupported"),
+        ("version", 3, "Unsupported"),
+        ("policy", "legacy", "Unsupported group policy"),
         ("version", True, "invalid epoch-zero snapshot version"),
         ("epoch", 1, "founder at leaf 0 in epoch 0"),
         ("epoch", False, "founder at leaf 0 in epoch 0"),

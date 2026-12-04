@@ -1,4 +1,5 @@
 from typing import Annotated, ClassVar
+from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, field_validator
 
@@ -28,6 +29,7 @@ class DeviceProof(BaseModel):
 
 
 class BrowserSessionView(BaseModel):
+    account_id: UUID
     username: str
     device_id: str | None
     device_challenge: str
@@ -36,3 +38,8 @@ class BrowserSessionView(BaseModel):
 class BrowserDeviceView(BaseModel):
     device_id: str
     revoked: bool
+
+
+class BrowserAccountView(BaseModel):
+    account_id: UUID
+    username: str

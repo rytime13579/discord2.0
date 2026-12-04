@@ -1,9 +1,12 @@
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 from uuid import uuid4
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 from sqlalchemy import Engine, select, update
@@ -14,7 +17,7 @@ from SecurityPY.tests.membership_wire import encode_commit, encode_welcome
 from Server.core import dependencies
 from Server.core.config import get_settings
 from Server.main import app
-from Server.models import BrowserAccount, BrowserDevice, BrowserSession, EpochMember
+from Server.models import BrowserAccount, BrowserDevice, BrowserSession, EpochMember, GroupInvitation, KeyPackage
 from Server.models.api_credential import digest_api_token
 from Server.routes import browser_auth as routes
 from Server.routes.registrations import PeerRateLimit
@@ -47,8 +50,8 @@ def browser_settings(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterato
         get_settings.cache_clear()
 
 
-def auth(c: TestClient, operation: str) -> BrowserSessionView:
-    response = c.post("/api/browser/" + operation, headers=HEADERS, json=ACCOUNT)
+def auth(c: TestClient, operation: str, account: dict[str, str] = ACCOUNT) -> BrowserSessionView:
+    response = c.post("/api/browser/" + operation, headers=HEADERS, json=account)
     assert response.status_code == (201 if operation == "signup" else 200), response.text
     assert response.headers["Cache-Control"] == "no-store"
     assert response.cookies.get(COOKIE)
@@ -164,6 +167,86 @@ def test_device_binding_and_revocation_are_account_scoped(monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize("engine", ["postgres"], indirect=True)
+def test_account_invitation_acceptance_binds_one_browser(engine: Engine) -> None:
+    with (TestClient(app, base_url=ORIGIN) as issuer,
+          TestClient(app, base_url=ORIGIN) as first,
+          TestClient(app, base_url=ORIGIN) as second):
+        issuer_session = auth(issuer, "signup", ACCOUNT | {"username": "inviter"})
+        issuer_key = Ed25519PrivateKey.generate()
+        issuer_id = bind(issuer, issuer_key, issuer_session)
+        first_session = auth(first, "signup")
+        second_session = auth(second, "signin")
+        assert second_session.account_id == first_session.account_id
+        clients = (first, second)
+        keys = [Ed25519PrivateKey.generate() for _ in clients]
+        device_ids = [bind(client, key, session) for client, key, session in
+                      zip(clients, keys, (first_session, second_session), strict=True)]
+        accounts = issuer.get("/api/browser/accounts")
+        assert accounts.status_code == 200
+        assert accounts.json() == [
+            {"account_id": str(issuer_session.account_id), "username": "inviter"},
+            {"account_id": str(first_session.account_id), "username": ACCOUNT["username"]},
+        ]
+
+        group = "/api/groups/account-invitation"
+        assert issuer.put(group, headers=HEADERS, json={
+            "group_name": "Account invitation", "policy": "equal-member",
+            "founder_leaf_public_key": encode_binary(X25519PrivateKey.generate().public_key().public_bytes_raw()),
+        }).status_code == 200
+        address = {"invitee_account_id": str(first_session.account_id)}
+        assert first.post(group + "/invitations", headers=HEADERS, json=address).status_code == 403
+        assert issuer.post(group + "/invitations", headers=HEADERS,
+                           json=address | {"invitee_user_id": device_ids[0]}).status_code == 422
+        invited = issuer.post(group + "/invitations", headers=HEADERS, json=address)
+        assert invited.status_code == 201, invited.text
+        details = InvitationResponse.model_validate_json(invited.content)
+        assert details.invitee_user_id is None
+        assert details.inviter_user_id == issuer_id
+        assert details.inviter_account_id == issuer_session.account_id
+        assert details.invitee_account_id == first_session.account_id
+        assert details.inviter_signing_public_key_b64 == encode_binary(issuer_key.public_key().public_bytes_raw())
+        assert details.policy == "equal-member"
+        assert issuer.post(group + "/invitations", headers=HEADERS, json=address).json() == invited.json()
+        for client in clients:
+            assert client.get("/api/invitations", params={"direction": "incoming"}).json() == [invited.json()]
+
+        package_bodies: list[dict[str, object]] = []
+        for user_id, key in zip(device_ids, keys, strict=True):
+            peer = ClientSecurity(user_id, "Invited device", key.private_bytes_raw())
+            package, = peer.generate_key_packages()
+            public = PublicKeyPackagePayload.model_validate(package.public_package, from_attributes=True)
+            package_bodies.append({"decision": "accept", "key_package": public.model_dump(mode="json")})
+        path = f"/api/invitations/{details.invitation_id}"
+        assert issuer.put(path + "/decision", headers=HEADERS, json=package_bodies[0]).status_code == 404
+        assert first.put(path + "/decision", headers=HEADERS, json=package_bodies[1]).status_code == 422
+
+        gate = Barrier(2)
+
+        def accept(index: int) -> int:
+            _ = gate.wait(timeout=5)
+            return clients[index].put(path + "/decision", headers=HEADERS, json=package_bodies[index]).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(accept, range(2)))
+        assert sorted(results) == [200, 409]
+        winner = results.index(200)
+        assert clients[winner].put(path + "/decision", headers=HEADERS, json=package_bodies[winner]).status_code == 200
+        assert clients[1 - winner].put(path + "/decision", headers=HEADERS, json=package_bodies[winner]).status_code == 409
+        claimed = issuer.post(path + "/claim", headers=HEADERS)
+        assert claimed.status_code == 200
+        assert claimed.json()["invitee_user_id"] == device_ids[winner]
+        assert claimed.json()["key_package"] == package_bodies[winner]["key_package"]
+        with Session(engine) as db:
+            row = db.get_one(GroupInvitation, details.invitation_id)
+            assert row.invitee_user_id == db.scalars(select(KeyPackage)).one().owner_user_id == device_ids[winner]
+
+        assert clients[1 - winner].delete(f"/api/browser/devices/{device_ids[winner]}", headers=HEADERS).status_code == 204
+        assert issuer.post(path + "/claim", headers=HEADERS).status_code == 409
+        assert clients[winner].put(path + "/decision", headers=HEADERS, json=package_bodies[winner]).status_code == 401
+        assert issuer.post(group + "/invitations", headers=HEADERS, json=address).status_code == 201
+
+
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
 def test_same_account_devices_have_distinct_packages_leaves_and_delivery(engine: Engine) -> None:
     with TestClient(app, base_url=ORIGIN) as first, TestClient(app, base_url=ORIGIN) as second:
         keys = [Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()]
@@ -186,7 +269,11 @@ def test_same_account_devices_have_distinct_packages_leaves_and_delivery(engine:
         assert publish(second, bob, alice_public) == 422
         group = "/api/groups/browser-group"
         assert first.put(group, json={"group_name": "Browser group"}).status_code == 403
-        assert first.put(group, headers=HEADERS, json={"group_name": "Browser group"}).status_code == 200
+        state = founder.create_group("browser-group", "Browser group")
+        assert first.put(group, headers=HEADERS, json={
+            "group_name": "Browser group", "policy": "equal-member",
+            "founder_leaf_public_key": encode_binary(state.ratchet_tree.get_leaf(0).public_key),
+        }).status_code == 200
         invitation = first.post(group + "/invitations", headers=HEADERS, json={"invitee_user_id": bob})
         assert invitation.status_code == 201
         invitation_id = str(InvitationResponse.model_validate_json(invitation.content).invitation_id)
@@ -199,7 +286,6 @@ def test_same_account_devices_have_distinct_packages_leaves_and_delivery(engine:
                           json={"decision": "accept", "key_package": invitation_public.model_dump(mode="json")}).status_code == 200
         assert first.post(path + "/claim", headers=HEADERS).status_code == 200
 
-        state = founder.create_group("browser-group", "Browser group")
         add = founder.add_member(state, invitation_package.public_package, TrustedIdentity(bob.encode(), peer.signing_public_key))
         joined = peer.join_group(add.welcome, invitation_package.private_package, TrustedIdentity(alice.encode(), founder.signing_public_key))
         assert add.state.own_leaf_index == 0 and joined.own_leaf_index == 1

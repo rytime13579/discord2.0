@@ -1,45 +1,47 @@
 # Durable membership delivery
 
-All three endpoints require the account's bearer token.
+These endpoints authenticate a device through a browser session or a bearer credential.
 
-## Publish an Add or Remove
+## Group policy and publication
 
-The founder sends `PUT /api/groups/{group_id}/epochs/{epoch}` with
-`member_user_ids` for the next consecutive epoch. An Add also supplies the
-claimed `invitation_id`. For durable delivery, include:
+Create a group with `PUT /api/groups/{group_id}`. Send `group_name`,
+`policy` set to `equal-member`, and the creator's initial public leaf key
+as Base64 in `founder_leaf_public_key`. The policy is part of the
+authenticated group transcript and Welcome. Existing groups keep their
+recorded policy and verification format. The creator ID remains historical
+metadata after the creator's device leaves.
 
-```json
-{
-  "member_user_ids": ["alice", "bob"],
-  "invitation_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
-  "membership": {
-    "leaf_user_ids": ["alice", "bob"],
-    "deliveries": [
-      {
-        "delivery_id": "199efcec-c3e2-4533-8567-fde4f74a3dbe",
-        "recipient_user_id": "bob",
-        "kind": "welcome",
-        "payload": "<standard Base64 of the encrypted Welcome artifact>"
-      }
-    ]
-  }
-}
-```
+An active, unrevoked device in an equal-member group can publish an Add,
+Remove, or Rotate to `PUT /api/groups/{group_id}/epochs/{epoch}`. The path
+names the next epoch. Supply `member_user_ids`, `previous_message_count`,
+and `membership` with the full `leaf_user_ids` array and durable
+`deliveries`. Include the claimed `invitation_id` for an Add. An account
+invitation can be accepted once by an eligible enrolled browser. Acceptance
+records that browser and its signed key package together. The issuing device
+publishes the Add, and the accepting browser uses its signing key to verify
+the Welcome.
 
-A durable publication adds or removes one member. Leaf zero is the founder.
-An Add appends a leaf. A Remove leaves a null slot and omits the invitation
-ID. Continuing members other than the founder each receive a `commit`.
-The joining member receives a `welcome`. The removed member receives a
-`removed` notice with an empty payload. The server enforces these recipient
-sets. Clients verify and apply the signed Commit or encrypted Welcome with
-`SecurityPY`. Private snapshots and unencrypted epoch secrets stay in SQLite.
+An Add appends a leaf. A Remove leaves a null slot and keeps every continuing
+device at its existing index. A device can remove a different device,
+including the creator's. Removal excludes the target from new epoch key
+material. Rotation preserves the leaf array. Each base-epoch device
+receives a delivery containing the same signed Commit, with kind `commit`,
+`removed`, or `rotation` as appropriate. An added device receives a
+`welcome` bound to its key package. The server validates the publisher,
+signature, group, base epoch, action, and roster change before accepting
+an equal-member publication. Clients independently verify the protocol
+artifacts before applying them.
+
+Any active member can change who receives future messages. Membership
+removal operates on individual device leaves. Account-wide removal,
+self-removal, and closing a group through removal of its last leaf are
+outside this protocol.
 
 The roster, deliveries, and invitation completion commit together. Repeating
 the same request returns the saved epoch even after recipients have
-acknowledged it. Reusing an epoch with different contents or reusing a
-delivery ID for another publication returns 409. Legacy roster-only updates remain available before a group publishes durable
-deliveries. At the archive limit, a same-roster publication requires durable
-rotation delivery. For older roster-only epochs, the server reconstructs
+acknowledged it. Competing publication requests receive HTTP 409.
+Historical legacy groups retain their existing roster-only and durable
+publication formats. For older roster-only epochs, the server reconstructs
 leaf positions from the recorded membership transitions.
 
 ## Replay and acknowledge
@@ -49,6 +51,7 @@ recipient in group and epoch order. Each entry includes the delivery's ID,
 recipient, kind, and Base64 payload, plus `group_id`, `group_name`,
 `founder_user_id`, `epoch`, `leaf_user_ids`, and nullable
 `invitation_id` and `package_id`. The package ID is present for a Welcome.
+Equal-member inbox entries identify the authenticated `committer_user_id`.
 
 Clients defer deliveries with missing prerequisites. Once a client saves
 the applied state and delivery receipt in one local transaction,
@@ -74,19 +77,16 @@ require current membership and membership in each returned epoch. An
 older archive with more than seven messages remains readable in its
 original transcript order. Rotation can proceed after draining all of them.
 
-The founder syncs the archive and stages one signed rotation once all
-accepted entries are accounted for. Publish it through the existing epoch
-endpoint. Supply the identical leaf roster, including any vacant slots,
-and one `rotation` delivery per continuing member other than the founder.
-A solo founder includes a delivery to itself so the publication can be
-replayed and verified after a lost response. All rotation deliveries carry
-the same signed Commit. The inbox and new epoch commit atomically.
+An active device syncs the archive and stages one signed rotation after all
+seven accepted messages are accounted for. The identical leaf roster
+includes any vacant slots. All rotation deliveries carry the same signed
+Commit. The inbox and new epoch commit atomically.
 
 An Add, Remove, or rotation can win the next epoch. The first publication
 accepted under the group lock determines the transition. A conflicting
 publication for that epoch receives 409. A client with a staged operation
 replays it before attempting another transition. A member waiting for the
-founder keeps its pending send and can retry once the founder syncs.
+epoch to advance keeps its pending send and can retry once it syncs.
 
 ## Client catch-up and outbox recovery
 
@@ -110,23 +110,24 @@ SQLite upgrades to schema version 6 on open.
 
 ## Browser delivery retention
 
-Browser-founded publications include the founder's copy of the signed Commit
-and the count of messages the founder drained. PostgreSQL checks the count under
+Browser publications include the publisher's copy of the signed Commit
+and the count of messages the publisher drained. PostgreSQL checks the count under
 the lock used for uploads. `GET /api/groups/{group_id}/epochs/{epoch}/messages`
 returns the accepted count and the ordered encrypted envelopes in a single
 snapshot. Access follows the requested epoch's roster. A removed member can
-finish its last entitled epoch and gets an empty removal payload for the
-transition. A newly enrolled device begins at its Welcome.
+finish its last entitled epoch. Equal-member groups send it the authenticated
+Remove Commit. Legacy groups send an empty removal notice. A newly enrolled
+device begins at its Welcome.
 
 Each device acknowledges its membership deliveries in epoch order after
 persisting its updated state in IndexedDB. The closing delivery records which
 devices have advanced. The prior epoch's recorded roster determines who must
-acknowledge, including the founder. The server prunes the batch's envelopes and
+acknowledge. The server prunes the batch's envelopes and
 Commit payloads after all eligible members have acknowledged. It keeps IDs,
 ordering metadata, and digests so exact upload and publication retries still
 succeed. A pruned batch returns HTTP 410 to an entitled caller.
 
 Sign-out and session expiry leave retention eligibility intact. Explicit
 revocation releases the device's obligations and pauses uploads until a
-founder-issued Remove Commit excludes the device. The archive's retention
+Remove Commit from an authorized device excludes the revoked leaf. The archive's retention
 policy leaves personal history in the client's local database.

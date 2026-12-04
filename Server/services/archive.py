@@ -34,11 +34,14 @@ class ArchivePruned(Exception):
 
 def status(db: Session, group_id: str, caller: str, epoch: int | None) -> ArchiveStatus:
     with db.begin():
+        lock_revocation(db)
         if db.get(ChatGroup, group_id, with_for_update={"read": True}) is None:
             raise ArchiveNotFound("Unknown group")
         active = current_epoch(db, group_id)
         selected = active if epoch is None else epoch
-        if any(db.get(EpochMember, (group_id, item, caller)) is None for item in {active, selected}):
+        if device_is_revoked(db, caller) or any(
+            db.get(EpochMember, (group_id, item, caller)) is None for item in {active, selected}
+        ):
             raise Forbidden("Current and requested epoch membership is required")
         return ArchiveStatus(
             group_id=group_id, active_epoch=active, epoch=selected,
@@ -112,9 +115,10 @@ def batch(db: Session, group_id: str, caller: str, epoch: int) -> ArchiveBatch:
 
 def readable_messages(db: Session, group_id: str, caller: str):
     # A shared lock keeps the current roster stable until the read completes.
+    lock_revocation(db)
     if db.get(ChatGroup, group_id, with_for_update={"read": True}) is None:
         raise ArchiveNotFound("Unknown group")
-    if db.get(EpochMember, (group_id, current_epoch(db, group_id), caller)) is None:
+    if device_is_revoked(db, caller) or db.get(EpochMember, (group_id, current_epoch(db, group_id), caller)) is None:
         raise Forbidden("Current group membership is required")
 
     epochs = select(EpochMember.epoch).where(

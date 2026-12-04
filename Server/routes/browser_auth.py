@@ -10,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from ..core.config import get_settings
 from ..core.dependencies import browser_cookie
 from ..models import BrowserAccount, BrowserDevice
-from ..schemas.browser_identity import BrowserDeviceView, BrowserSessionView, Credentials, DeviceProof
+from ..schemas.browser_identity import BrowserAccountView, BrowserDeviceView, BrowserSessionView, Credentials, DeviceProof
 from ..services import browser_auth
 from ..services.live_updates import notify_devices
 from .groups import Database
@@ -121,6 +121,16 @@ def devices(db: Database, token: Cookie) -> list[BrowserDeviceView]:
         rows = db.scalars(select(BrowserDevice).where(BrowserDevice.account_id == session.account_id)
                           .order_by(BrowserDevice.device_id))
         return [BrowserDeviceView(device_id=device.device_id, revoked=device.revoked_at is not None) for device in rows]
+
+
+@router.get("/accounts")
+def accounts(db: Database, token: Cookie) -> list[BrowserAccountView]:
+    with db.begin():
+        session = browser_auth.require_session(db, token)
+        if session.device_id is None:
+            raise HTTPException(403, "Enroll the browser before looking up invitees")
+        accounts = db.scalars(select(BrowserAccount).order_by(BrowserAccount.username))
+        return [BrowserAccountView(account_id=account.account_id, username=account.username) for account in accounts]
 
 
 @router.delete("/devices/{device_id}", status_code=204)

@@ -14,6 +14,7 @@ from Server.schemas.membership_delivery import MembershipInboxItem
 from Server.schemas.transcript_entry import TranscriptEntry
 from pydantic import TypeAdapter
 from .client_account import ClientAccount
+from .legacy_groups import seed_legacy_group
 from .test_user_directory_and_key_packages import (
     alice as alice, auth, bob as bob, client as client, engine as engine, register,
 )
@@ -35,7 +36,7 @@ def packet(epoch: int = 0) -> dict[str, str | int]:
 def setup_group(c: TestClient) -> None:
     register(c, "alice")
     register(c, "bob")
-    assert c.put(GROUP, headers=auth("alice"), json={"group_name": "Chat"}).status_code == 200
+    seed_legacy_group("demo", "alice", "Chat")
 
 
 def publish(c: TestClient, epoch: int, members: list[str], invitation_id: UUID | None = None) -> None:
@@ -109,7 +110,7 @@ def test_current_and_historical_access_and_group_scope(client: TestClient, bob: 
     ]
 
     other = "/api/groups/other"
-    assert client.put(other, headers=bob_headers, json={"group_name": "Other"}).status_code == 200
+    seed_legacy_group("other", "bob", "Other")
     assert client.get(other + "/messages/1", headers=bob_headers).status_code == 404
     assert client.put(f"{other}/messages/{FIRST}", headers=bob_headers, json=packet(1)).status_code == 404
     publish(client, 2, ["alice"])

@@ -5,6 +5,7 @@ import { base64, unbase64 } from "./membershipCodec";
 
 export interface BrowserSession {
   username: string;
+  account_id?: string;
   device_id: string | null;
   device_challenge: string;
 }

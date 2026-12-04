@@ -14,6 +14,7 @@ from .groups import Caller, Database, GroupId
 router = APIRouter(tags=["Invitations"], responses={401: {"description": "Missing or invalid bearer token"}})
 NOT_FOUND: dict[int | str, dict[str, object]] = {404: {"description": "Invitation unavailable to caller"}}
 NOT_APPROVED: dict[int | str, dict[str, object]] = {409: {"description": "Invitation lacks an approved package or has a conflicting state"}}
+FORBIDDEN: dict[int | str, dict[str, object]] = {403: {"description": "Caller is not eligible to manage this invitation"}}
 
 
 @contextmanager
@@ -33,13 +34,13 @@ def invitation_errors() -> Generator[None, None, None]:
 
 
 @router.post(
-    "/groups/{group_id}/invitations", status_code=201, summary="Invite a user to your group",
+    "/groups/{group_id}/invitations", status_code=201, summary="Invite an account or user to a group",
     response_model_exclude_none=True,
     responses={
         200: {"model": InvitationResponse, "description": "Existing active invitation"},
-        403: {"description": "Only the founder can invite"},
+        403: {"description": "Caller cannot invite under the current group policy"},
         404: {"description": "Group or invitee unavailable"},
-        409: {"description": "Invitee already belongs to the group"},
+        409: {"description": "Invitee already belongs to the group or has a competing invitation"},
         429: {"description": "Invitation creation limit reached"},
     },
 )
@@ -47,23 +48,24 @@ def create(
     group_id: GroupId, data: InvitationCreateRequest, caller: Caller, db: Database, response: Response,
 ) -> InvitationResponse:
     with invitation_errors():
-        details, created = invitation.create(db, group_id, caller.user_id, data.invitee_user_id)
+        details, created = invitation.create(db, group_id, caller.user_id, data)
         if not created:
             response.status_code = 200
         return details
 
 
-@router.get("/invitations", summary="List your invitations", response_model_exclude_none=True)
+@router.get("/invitations", summary="List your invitations", response_model_exclude_none=True, responses=FORBIDDEN)
 def list_for(
     caller: Caller, db: Database, direction: InvitationDirection | None = None,
     status: InvitationStatus | None = None,
 ) -> list[InvitationResponse]:
-    return invitation.list_for(db, caller.user_id, direction, status)
+    with invitation_errors():
+        return invitation.list_for(db, caller.user_id, direction, status)
 
 
 @router.get(
     "/invitations/{invitation_id}", summary="Read an invitation",
-    response_model_exclude_none=True, responses=NOT_FOUND,
+    response_model_exclude_none=True, responses=NOT_FOUND | FORBIDDEN,
 )
 def get(invitation_id: UUID, caller: Caller, db: Database) -> InvitationResponse:
     with invitation_errors():
@@ -73,7 +75,7 @@ def get(invitation_id: UUID, caller: Caller, db: Database) -> InvitationResponse
 @router.put(
     "/invitations/{invitation_id}/decision", summary="Accept or decline an invitation",
     response_model_exclude_none=True,
-    responses=NOT_FOUND | NOT_APPROVED | {422: {"description": "Invalid decision or signed package"}},
+    responses=NOT_FOUND | NOT_APPROVED | FORBIDDEN | {422: {"description": "Invalid decision or signed package"}},
 )
 def decide(
     invitation_id: UUID, data: InvitationDecisionRequest, caller: Caller, db: Database,
@@ -84,7 +86,7 @@ def decide(
 
 @router.post(
     "/invitations/{invitation_id}/claim", summary="Claim the approved key package",
-    responses=NOT_FOUND | NOT_APPROVED,
+    response_model_exclude_none=True, responses=NOT_FOUND | NOT_APPROVED | FORBIDDEN,
 )
 def claim(invitation_id: UUID, caller: Caller, db: Database) -> InvitationClaimResponse:
     with invitation_errors():

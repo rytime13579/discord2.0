@@ -50,12 +50,16 @@ COLUMNS = {
         "group_id": "TEXT",
         "group_name": "TEXT",
         "founder_user_id": "TEXT",
+        "policy": "TEXT",
         "next_transcript_index": "BIGINT",
     },
     "group_epochs": {
         "group_id": "TEXT",
         "epoch": "BIGINT",
         "delivery_pruned": "BOOLEAN",
+        "transcript_hash": "BYTEA",
+        "committer_user_id": "TEXT",
+        "previous_message_count": "BIGINT",
     },
     "epoch_members": {
         "group_id": "TEXT",
@@ -86,6 +90,7 @@ COLUMNS = {
     },
     "group_invitations": {
         "invitation_id": "UUID", "group_id": "TEXT", "inviter_user_id": "TEXT",
+        "inviter_account_id": "UUID", "invitee_account_id": "UUID",
         "invitee_user_id": "TEXT", "status": "TEXT", "package_id": "TEXT",
         "created_at": "TIMESTAMP WITH TIME ZONE", "expires_at": "TIMESTAMP WITH TIME ZONE",
         "claimed_at": "TIMESTAMP WITH TIME ZONE", "joined_epoch": "BIGINT",
@@ -93,13 +98,16 @@ COLUMNS = {
 }
 
 NULLABLE = {
+    "group_epochs": {"transcript_hash", "committer_user_id", "previous_message_count"},
     "history_pairings": {"approver_session", "response_key", "ciphertext"},
     "browser_devices": {"revoked_at"},
     "browser_sessions": {"device_id"},
     "messages": {"payload_digest"},
     "membership_deliveries": {"invitation_id", "payload_digest"},
     "registration_challenges": {"consumed_at"},
-    "group_invitations": {"package_id", "claimed_at", "joined_epoch"},
+    "group_invitations": {
+        "package_id", "claimed_at", "joined_epoch", "invitee_user_id", "inviter_account_id", "invitee_account_id",
+    },
 }
 
 PRIMARY_KEYS = {
@@ -152,6 +160,7 @@ FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
     },
     "group_epochs": {
         (("group_id", "chat_groups.group_id"),),
+        (("committer_user_id", "users.user_id"),),
     },
     "epoch_members": {
         EPOCH_REFERENCE,
@@ -169,6 +178,10 @@ FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
         (("group_id", "chat_groups.group_id"),),
         (("inviter_user_id", "users.user_id"),),
         (("invitee_user_id", "users.user_id"),),
+        (("inviter_account_id", "browser_accounts.account_id"),),
+        (("invitee_account_id", "browser_accounts.account_id"),),
+        (("inviter_account_id", "browser_devices.account_id"), ("inviter_user_id", "browser_devices.device_id")),
+        (("invitee_account_id", "browser_devices.account_id"), ("invitee_user_id", "browser_devices.device_id")),
         (("package_id", "key_packages.package_id"),),
         (("group_id", "group_epochs.group_id"), ("joined_epoch", "group_epochs.epoch")),
     },

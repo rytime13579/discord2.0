@@ -123,9 +123,13 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
         {view.invitations.some((item) => ["pending", "accepted", "claimed"].includes(item.status)) && (
           <ul aria-label="Invitations">
             {view.invitations.map((item) => {
-              if (item.status === "pending" && item.invitee_user_id === session.device_id) {
+              const isInvitee = item.invitee_account_id
+                ? item.invitee_account_id === session.account_id && item.inviter_user_id !== session.device_id
+                  && !view.groups.some((entry) => entry.id === item.group_id && entry.epoch !== null)
+                : item.invitee_user_id === session.device_id;
+              if (item.status === "pending" && isInvitee) {
                 return <li key={item.invitation_id}>{item.group_name}{" "}
-                  <button onClick={() => void perform((service) => service.accept(item.invitation_id))}>Accept invitation</button>
+                  <button onClick={() => void perform((service) => service.accept(item))}>Accept invitation</button>
                 </li>;
               }
               if (["accepted", "claimed"].includes(item.status) && item.inviter_user_id === session.device_id) {
@@ -164,11 +168,16 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
                 <button>Send</button>
               </form>
             )}
-            {group.founder && (
+            {group.canManage && (
               <>
-                <form onSubmit={(event) => submit(event, "device", (service, value) => service.invite(group.id, value))}>
-                  <label>Device ID <input name="device" required /></label>
-                  <button>Invite device</button>
+                <form onSubmit={(event) => submit(event, "target", (service, value) => service.invite(group.id, value, group.policy))}>
+                  {group.policy === "equal-member" ? (
+                    <label>Account to invite <select name="target" required defaultValue="">
+                      <option value="" disabled>Select an account</option>
+                      {view.accounts?.map((account) => <option key={account.account_id} value={account.account_id}>{account.username}</option>)}
+                    </select></label>
+                  ) : <label>Device ID <input name="target" required /></label>}
+                  <button>{group.policy === "equal-member" ? "Invite account" : "Invite device"}</button>
                 </form>
                 <ul aria-label="Group devices">
                   {group.members.filter((id) => id !== session.device_id).map((id) => (

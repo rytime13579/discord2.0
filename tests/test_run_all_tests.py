@@ -59,7 +59,16 @@ def test_missing_npm_reports_required_web_suites_blocked(
     assert "BLOCKED: BrowserClient and SecurityTS checks require npm on PATH." in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("failure", [None, "test", "startup", "cleanup"])
+def test_live_browser_runner_rejects_a_non_test_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    from BrowserClient.tests.serve_auth import main
+
+    monkeypatch.setenv("RUN_POSTGRES_TESTS", "1")
+    monkeypatch.setenv("SERVER_MIGRATION_TEST_URL", "postgresql+psycopg://unused/chat_demo")
+    with pytest.raises(RuntimeError, match="disposable migration test database"):
+        _ = main()
+
+
+@pytest.mark.parametrize("failure", [None, "test", "browser", "startup", "cleanup"])
 def test_database_readiness_and_cleanup(
     monkeypatch: pytest.MonkeyPatch, failure: str | None,
 ) -> None:
@@ -99,6 +108,11 @@ def test_database_readiness_and_cleanup(
         return ""
 
     def check(_label: str, command: Sequence[str], env: Mapping[str, str]) -> bool:
+        if tuple(command) == runner.BROWSER_AUTH_SUITE:
+            assert env["RUN_POSTGRES_TESTS"] == "1"
+            assert env["SERVER_MIGRATION_TEST_URL"].endswith("@127.0.0.1:45123/chat_demo_migration_test")
+            phases.append("browser")
+            return failure != "browser"
         assert tuple(command[-1:]) == runner.DATABASE_SUITES
         if env["RUN_POSTGRES_TESTS"] == "1":
             assert env["SERVER_DATABASE_URL"].endswith("@127.0.0.1:45123/chat_demo")
@@ -116,7 +130,7 @@ def test_database_readiness_and_cleanup(
     assert len(set(project_names)) == 1
     assert all(not path.exists() for path in temp_paths)
     assert phases == (["startup", "cleanup", "fallback"] if failure == "startup"
-                      else ["startup", "port", "database", "test", "cleanup"])
+                      else ["startup", "port", "database", "test", "browser", "cleanup"])
 
 
 def test_missing_docker_reports_required_live_suites_blocked(

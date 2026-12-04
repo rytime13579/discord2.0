@@ -1,0 +1,40 @@
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import DateTime, ForeignKey, ForeignKeyConstraint, LargeBinary, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.schema import Constraint
+
+from Server.core.database import Base
+
+
+class BrowserAccount(Base):
+    __tablename__: str = "browser_accounts"
+
+    account_id: Mapped[UUID] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(Text, unique=True)
+    password_salt: Mapped[bytes] = mapped_column(LargeBinary)
+    password_hash: Mapped[bytes] = mapped_column(LargeBinary)
+
+
+class BrowserDevice(Base):
+    __tablename__: str = "browser_devices"
+    __table_args__: tuple[Constraint, ...] = (UniqueConstraint("account_id", "device_id"),)
+
+    device_id: Mapped[str] = mapped_column(Text, ForeignKey("users.user_id"), primary_key=True)
+    account_id: Mapped[UUID] = mapped_column(ForeignKey("browser_accounts.account_id"), index=True)
+    signing_public_key: Mapped[bytes] = mapped_column(LargeBinary, unique=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BrowserSession(Base):
+    __tablename__: str = "browser_sessions"
+    __table_args__: tuple[Constraint, ...] = (
+        ForeignKeyConstraint(("account_id", "device_id"), ("browser_devices.account_id", "browser_devices.device_id")),
+    )
+
+    session_id: Mapped[UUID] = mapped_column(primary_key=True)
+    token_digest: Mapped[bytes] = mapped_column(LargeBinary, unique=True)
+    account_id: Mapped[UUID] = mapped_column(ForeignKey("browser_accounts.account_id"), index=True)
+    device_id: Mapped[str | None] = mapped_column(Text, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

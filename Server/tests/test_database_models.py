@@ -15,6 +15,11 @@ from Server.core.database import Base
 
 
 COLUMNS = {
+    "browser_accounts": {"account_id": "UUID", "username": "TEXT", "password_salt": "BYTEA", "password_hash": "BYTEA"},
+    "browser_devices": {"device_id": "TEXT", "account_id": "UUID", "signing_public_key": "BYTEA",
+                        "revoked_at": "TIMESTAMP WITH TIME ZONE"},
+    "browser_sessions": {"session_id": "UUID", "token_digest": "BYTEA", "account_id": "UUID",
+                         "device_id": "TEXT", "expires_at": "TIMESTAMP WITH TIME ZONE"},
     "users": {
         "user_id": "TEXT",
         "display_name": "TEXT",
@@ -80,12 +85,17 @@ COLUMNS = {
 }
 
 NULLABLE = {
+    "browser_devices": {"revoked_at"},
+    "browser_sessions": {"device_id"},
     "membership_deliveries": {"invitation_id"},
     "registration_challenges": {"consumed_at"},
     "group_invitations": {"package_id", "claimed_at", "joined_epoch"},
 }
 
 PRIMARY_KEYS = {
+    "browser_accounts": ("account_id",),
+    "browser_devices": ("device_id",),
+    "browser_sessions": ("session_id",),
     "users": ("user_id",),
     "key_packages": ("package_id",),
     "package_claims": ("package_id",),
@@ -105,6 +115,14 @@ EPOCH_REFERENCE = (
 )
 
 FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
+    "browser_accounts": set(),
+    "browser_devices": {
+        (("device_id", "users.user_id"),), (("account_id", "browser_accounts.account_id"),),
+    },
+    "browser_sessions": {
+        (("account_id", "browser_accounts.account_id"),),
+        (("account_id", "browser_devices.account_id"), ("device_id", "browser_devices.device_id")),
+    },
     "users": set(),
     "key_packages": {
         (("owner_user_id", "users.user_id"),),
@@ -145,6 +163,9 @@ def test_all_models_use_shared_metadata() -> None:
     assert set(Base.metadata.tables) == set(COLUMNS)
 
     classes = (
+        models.BrowserAccount,
+        models.BrowserDevice,
+        models.BrowserSession,
         models.User,
         models.KeyPackage,
         models.PackageClaim,
@@ -244,7 +265,7 @@ with patch("psycopg.connect", side_effect=AssertionError("Unexpected DB connecti
     import Server.models
     from Server.core.database import Base
 
-    assert len(Base.metadata.tables) == 11
+    assert len(Base.metadata.tables) == 14
     for table in Base.metadata.sorted_tables:
         assert "CREATE TABLE" in str(CreateTable(table).compile(dialect=dialect()))
 """

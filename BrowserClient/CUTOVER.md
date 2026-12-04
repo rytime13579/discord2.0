@@ -2,6 +2,10 @@
 
 The Python desktop startup path is `python -m Client.client_runner`. It creates a `ClientBackend` around the HTTP API client, identity service, and SQLite store, then connects it to Tkinter and to an inbound peer WebSocket listener. FastAPI routes and the PostgreSQL migrations have no production dependency on `Client/`. Public key-package verification stays with `SecurityPY.ServerSecurity`.
 
+Browser password accounts now enroll separate device principals through `/api/browser`. The existing protocol fields named `user_id` continue to name one signing identity. Browser sessions reach these routes only after binding to a device, so membership leaves, invitation package credentials, and inbox acknowledgements remain per device even when two devices share a login. Existing signed desktop registration and bearer credentials retain their original identifiers.
+
+Enrollment publishes a device's directory package. Accepting an invitation still requires a fresh package reserved to that invitation. A browser account with multiple devices can add them as separate group leaves through the ordinary per-device invitation flow.
+
 ## API and synchronization
 
 | Client area | Current contract | Before cutover |

@@ -47,6 +47,12 @@ def test_swagger_and_openapi_contract() -> None:
         "/api/registration-challenges": {"201", "404", "422", "429"},
         "/api/registrations": {"201", "404", "409", "422", "429"},
     }
+    browser = {
+        ("/api/browser/signup", "post"), ("/api/browser/signin", "post"),
+        ("/api/browser/session", "get"), ("/api/browser/session/renew", "post"),
+        ("/api/browser/device", "post"), ("/api/browser/devices", "get"),
+        ("/api/browser/devices/{device_id}", "delete"), ("/api/browser/signout", "post"),
+    }
     with TestClient(app) as client:
         docs = client.get("/docs")
         assert docs.status_code == 200 and "/openapi.json" in docs.text
@@ -55,7 +61,7 @@ def test_swagger_and_openapi_contract() -> None:
 
     paths = cast(dict[str, dict[str, Operation]], schema.json()["paths"])
     assert {(path, method) for path, item in paths.items() for method in item} == (
-        set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public}
+        set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public} | browser
     )
     for path, statuses in public.items():
         op = paths[path]["post"]
@@ -69,8 +75,16 @@ def test_swagger_and_openapi_contract() -> None:
         op = paths[path][method]
         assert op["tags"] == [tag]
         schemes = {name for option in op["security"] for name in option}
-        assert schemes == {"HTTPBearer"}
+        assert schemes == {"HTTPBearer", "APIKeyCookie"}
         assert ({code, "401"} | {str(error) for error in errors}) <= op["responses"].keys()
+
+    for path, method in browser:
+        op = paths[path][method]
+        assert op["tags"] == ["Browser"]
+        if path.endswith(("/signup", "/signin")):
+            assert "security" not in op
+        else:
+            assert op["security"] == [{"APIKeyCookie": []}]
 
     for method, model in (("put", "ArchiveReceipt"), ("get", "ArchivedMessageResponse")):
         param = next(p["schema"] for p in paths[archive][method]["parameters"] if p["name"] == "message_ref")

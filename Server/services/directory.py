@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from SecurityPY import PublicKeyPackage, ServerSecurity
 
 from Server.core.dependencies import CurrentIdentity
-from ..models import KeyPackage, User
+from ..models import BrowserDevice, KeyPackage, User
 from ..schemas.public_key_package import PublicKeyPackagePayload
 from ..schemas.user_registration import UserRegistration
 from ..schemas.user_response import UserResponse
@@ -38,7 +38,8 @@ def update_profile(
 
 
 def discover(db: Session) -> list[UserResponse]:
-    rows = db.scalars(select(User).order_by(User.user_id))
+    revoked = select(BrowserDevice.device_id).where(BrowserDevice.revoked_at.is_not(None))
+    rows = db.scalars(select(User).where(User.user_id.not_in(revoked)).order_by(User.user_id))
     return [UserResponse.model_validate(row, from_attributes=True) for row in rows]
 
 

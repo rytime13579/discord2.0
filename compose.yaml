@@ -6,6 +6,8 @@ x-server: &server
   environment:
     SERVER_DATABASE_URL: postgresql+psycopg://chat_demo_app:${CHAT_APP_PASSWORD:?Set a URL-safe application password}@db:5432/chat_demo
     SERVER_PUBLIC_SIGNUP_ENABLED: ${SERVER_PUBLIC_SIGNUP_ENABLED:-false}
+    SERVER_BROWSER_ORIGIN: ${SERVER_BROWSER_ORIGIN:-}
+    SERVER_BROWSER_SESSION_SECONDS: ${SERVER_BROWSER_SESSION_SECONDS:-604800}
 
 services:
   db:

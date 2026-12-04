@@ -20,8 +20,10 @@ from Server.models import ApiCredential, ChatGroup, GroupEpoch, GroupInvitation,
 
 INITIAL = "0001_initial_schema"
 SIGNUP = "0002_registration_invites"
-HEAD = "0003_membership_deliveries"
-NEW_TABLES = {"registration_challenges", "api_credentials", "group_invitations", "membership_deliveries"}
+DELIVERY = "0003_membership_deliveries"
+HEAD = "0004_browser_identity"
+NEW_TABLES = {"registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
+              "browser_accounts", "browser_devices", "browser_sessions"}
 
 
 def config(connection: Connection | None = None) -> Config:
@@ -74,14 +76,16 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
-    assert revision is not None and revision.down_revision == SIGNUP
+    assert revision is not None and revision.down_revision == DELIVERY
+    delivery = scripts.get_revision(DELIVERY)
+    assert delivery is not None and delivery.down_revision == SIGNUP
     signup = scripts.get_revision(SIGNUP)
     assert signup is not None and signup.down_revision == INITIAL
-    assert len(Base.metadata.tables) == 11
+    assert len(Base.metadata.tables) == 14
     assert NEW_TABLES <= Base.metadata.tables.keys()
 
 
-@pytest.mark.parametrize("previous", [None, INITIAL, SIGNUP], ids=["fresh", "initial", "signup"])
+@pytest.mark.parametrize("previous", [None, INITIAL, SIGNUP, DELIVERY], ids=["fresh", "initial", "signup", "delivery"])
 def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
     with migration_engine.begin() as conn:
         cfg = config(conn)

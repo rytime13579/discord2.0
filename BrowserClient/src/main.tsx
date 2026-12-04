@@ -1,4 +1,5 @@
 import { createRoot } from "react-dom/client";
+import { Account } from "./Account";
 import { browserSecurityAvailable } from "./chat/chatService";
 import "./styles.css";
 
@@ -14,5 +15,6 @@ createRoot(container).render(
         ? "Browser encryption is ready."
         : "Browser encryption is unavailable."}
     </p>
+    {securityAvailable && <Account />}
   </main>,
 );

@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
-from ..models import ChatGroup, EpochMember, GroupInvitation, KeyPackage, User
+from ..models import BrowserDevice, ChatGroup, EpochMember, GroupInvitation, KeyPackage, User
 from ..schemas.invitation_claim_response import InvitationClaimResponse
 from ..schemas.invitation_decision_request import InvitationDecisionRequest
 from ..schemas.invitation_response import InvitationDirection, InvitationResponse, InvitationStatus
@@ -60,7 +60,8 @@ def create(
             raise Unavailable("Group or invitee unavailable")
         if group.founder_user_id != caller:
             raise Forbidden("Only the founder can create an invitation")
-        if db.get(User, invitee) is None:
+        device = db.get(BrowserDevice, invitee)
+        if db.get(User, invitee) is None or (device is not None and device.revoked_at is not None):
             raise Unavailable("Group or invitee unavailable")
         if db.get(EpochMember, (group_id, current_epoch(db, group_id), invitee)) is not None:
             raise Conflict("Invitee already belongs to the group")

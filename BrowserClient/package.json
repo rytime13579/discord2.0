@@ -12,9 +12,11 @@
     "preview": "vite preview",
     "pretest": "npm run build",
     "test": "playwright test",
+    "test:auth": "playwright test --config playwright.auth.config.ts",
     "typecheck": "tsc --noEmit --pretty false"
   },
   "dependencies": {
+    "@noble/curves": "2.0.1",
     "discord2-security-ts": "file:../SecurityTS",
     "react": "19.3.1",
     "react-dom": "19.3.1"

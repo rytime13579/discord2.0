@@ -1,8 +1,8 @@
 # BrowserClient
 
-This React and TypeScript scaffold renders the Group Chat entry point and checks that its bundled SecurityTS API can generate and verify a signed key package in the browser. The check uses a temporary identity and stores no account data. The headless entry point for future chat work is [chatService.ts](src/chat/chatService.ts).
+The browser client supports password accounts and device enrollment. It keeps each account's signing seed and private key package in IndexedDB. The headless security entry point is [chatService.ts](src/chat/chatService.ts).
 
-## Run the scaffold
+## Run the browser client
 
 Use Node.js 22.18 or newer. From `BrowserClient/`, run:
 
@@ -11,7 +11,11 @@ npm ci
 npm run dev
 ```
 
-Open the loopback URL printed by Vite. Browser encryption requires a secure context such as loopback or HTTPS. The scaffold works without a running FastAPI server. The existing Python client still handles enrollment and chat.
+Start FastAPI and its database from the repository root with `docker compose up --build -d --wait`. Set `SERVER_BROWSER_ORIGIN=http://127.0.0.1:5173` in the Compose environment and enable `SERVER_PUBLIC_SIGNUP_ENABLED` to create accounts. Open `http://127.0.0.1:5173`. Vite proxies the browser's same-origin `/api` requests to FastAPI on port 8000. For a different local API address, set `BROWSER_CLIENT_API_URL` when starting Vite.
+
+Use HTTPS and a same-origin API proxy when hosting the browser build on a network. Set `SERVER_BROWSER_ORIGIN` to the exact public origin. Browser sessions use a host-only Secure cookie and expire after seven days by default. Set `SERVER_BROWSER_SESSION_SECONDS` on FastAPI to choose a shorter lifetime.
+
+Use a separate browser profile to enroll a second device for the same account. Signing out clears the session and preserves the local device key for the next sign-in. Revoking a device blocks its sessions and its key from enrolling again. If the device already belongs to a group, the founder must also publish a Remove Commit to exclude it from later epoch secrets.
 
 In PowerShell environments that block script execution, use `npm.cmd` and `npx.cmd` for the commands below.
 
@@ -27,6 +31,6 @@ npx tsc --noEmit --pretty false
 npm test
 ```
 
-On systems that already have Chromium or Edge installed, set `BROWSER_CLIENT_CHROMIUM_PATH` to its executable path to use it for the test run. `npm test` builds the production bundle and serves it on a dynamically assigned loopback port for the Playwright smoke tests. Run `python run_all_tests.py` from the repository root for all Python, PostgreSQL, TypeScript, browser, and interoperability checks.
+On systems that already have Chromium or Edge installed, set `BROWSER_CLIENT_CHROMIUM_PATH` to its executable path to use it for the test run. `npm test` builds the production bundle and serves it on a dynamically assigned loopback port for the Playwright smoke tests. Run `python run_all_tests.py` from the repository root for all Python, PostgreSQL, TypeScript, browser, and interoperability checks. The root runner also launches the built app against a disposable PostgreSQL-backed FastAPI process to test browser signup, reload, expiration, sign-out, and revocation.
 
 See the [desktop client cutover inventory](CUTOVER.md) for the routes, persistence, and coverage that still rely on the Python client.

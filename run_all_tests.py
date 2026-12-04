@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent
 PYTEST = (sys.executable, "-m", "pytest", "-q", "-ra")
 LOCAL_SUITES = ("tests", "Client/tests", "SecurityPY/tests")
 DATABASE_SUITES = ("Server/tests",)
+BROWSER_AUTH_SUITE = (sys.executable, "-m", "BrowserClient.tests.serve_auth")
 
 
 def check(label: str, command: Sequence[str], env: Mapping[str, str], *, cwd: Path = ROOT) -> bool:
@@ -84,7 +85,10 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
             app_url = f"postgresql+psycopg://chat_demo_app:{docker_env['CHAT_APP_PASSWORD']}@{address}"
             live_env = dict(env, RUN_POSTGRES_TESTS="1", SERVER_DATABASE_URL=f"{app_url}/chat_demo",
                             SERVER_MIGRATION_TEST_URL=f"{app_url}/chat_demo_migration_test")
-            passed = check("Server tests with PostgreSQL", [*PYTEST, *DATABASE_SUITES], live_env)
+            passed = all([
+                check("Server tests with PostgreSQL", [*PYTEST, *DATABASE_SUITES], live_env),
+                check("BrowserClient authentication with PostgreSQL", BROWSER_AUTH_SUITE, live_env),
+            ])
         finally:
             if started:
                 try:
@@ -93,6 +97,7 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
                     print(f"Cleanup failed for the test project {project}: {error}", file=sys.stderr, flush=True)
                     cleaned = False
         if blocked:
+            print("BLOCKED: BrowserClient authentication tests require the PostgreSQL test database.", file=sys.stderr)
             _ = check("Server tests without PostgreSQL", [*PYTEST, *DATABASE_SUITES], env)
         return passed and cleaned
 
@@ -120,7 +125,8 @@ def run_web_suites(env: Mapping[str, str]) -> bool:
 
 def main() -> int:
     env = dict(os.environ, RUN_POSTGRES_TESTS="0")
-    for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_PUBLIC_SIGNUP_ENABLED"):
+    for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_PUBLIC_SIGNUP_ENABLED",
+                "SERVER_BROWSER_ORIGIN", "SERVER_BROWSER_SESSION_SECONDS"):
         _ = env.pop(key, None)
     results = [
         check("runner, Client and SecurityPY tests", [*PYTEST, *LOCAL_SUITES], env),

@@ -39,9 +39,9 @@ python -m Client.client_runner --server-url http://127.0.0.1:8000 --websocket-ur
 
 See [client settings](Client/README.md) for separate hosts and [server administration](Server/README.md) for signup and protocol details.
 
-## Run the browser scaffold
+## Run the browser client
 
-See the [BrowserClient guide](BrowserClient/README.md) for the React app and its build. The [desktop cutover inventory](BrowserClient/CUTOVER.md) tracks the work needed to move the current chat workflows.
+See the [BrowserClient guide](BrowserClient/README.md) for password accounts, device enrollment, and browser startup. The [desktop cutover inventory](BrowserClient/CUTOVER.md) tracks the remaining chat workflows.
 
 ## Run tests
 

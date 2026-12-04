@@ -16,6 +16,12 @@ test.afterAll(async () => {
   await server?.close();
 });
 
+test.beforeEach(async ({ page }) => {
+  await page.route("**/api/browser/session", (route) => route.fulfill({
+    status: 401, json: { detail: "Browser session expired or invalid" },
+  }));
+});
+
 test("the production React entry point loads the public SecurityTS package", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));

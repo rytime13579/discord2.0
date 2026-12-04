@@ -6,7 +6,7 @@ from SecurityPY import EPOCH_MESSAGE_LIMIT
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from ..models import ChatGroup, EpochMember, GroupEpoch, GroupInvitation, MembershipDelivery, Message, User
+from ..models import BrowserDevice, ChatGroup, EpochMember, GroupEpoch, GroupInvitation, MembershipDelivery, Message, User
 from ..schemas.epoch_roster_update import EpochRosterResponse
 from ..schemas.group_registration import GroupResponse
 from ..schemas.membership_delivery import MembershipPublication
@@ -136,6 +136,10 @@ def publish(
 
             invitation = None
             if added:
+                if db.scalar(select(BrowserDevice.device_id).where(
+                    BrowserDevice.device_id.in_(added), BrowserDevice.revoked_at.is_not(None),
+                )) is not None:
+                    raise InvalidRoster("Cannot add a revoked device")
                 if invitation_id is None:
                     raise Conflict("Adding a member requires a claimed invitation")
                 # Operations needing both locks always acquire the group first.

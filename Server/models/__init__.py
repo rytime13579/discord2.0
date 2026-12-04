@@ -1,4 +1,5 @@
 from .api_credential import ApiCredential
+from .browser_identity import BrowserAccount, BrowserDevice, BrowserSession
 from .chat_group import ChatGroup
 from .epoch_member import EpochMember
 from .group_epoch import GroupEpoch
@@ -12,6 +13,9 @@ from .user import User
 
 __all__ = [
     "ApiCredential",
+    "BrowserAccount",
+    "BrowserDevice",
+    "BrowserSession",
     "GroupInvitation",
     "RegistrationChallenge",
     "ChatGroup",

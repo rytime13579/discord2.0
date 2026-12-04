@@ -22,7 +22,7 @@ Search for a username in **Discover users** and choose **Send request**. The rec
 
 **Devices** shows the browser and operating system when available, with **Current device** beside the browser you're using. Add or edit a label to distinguish similar browsers. Clear the input and save to remove a label. Existing device IDs remain available for group invitations and device management.
 
-`Account.tsx` mounts `People.tsx` and the existing `GroupChatPanel.tsx`. The People view uses `chat/people.ts` for account discovery and friendships and `Devices.tsx` for device management. The friend request Inbox is the integration point for the account invitation UI. Account IDs are available on friend and discovery rows, while `chat/browserAuth.ts` continues to supply the enrolled device ID to chat. See the [People API contract](../Server/README.md#people-api).
+The friend request Inbox handles friendship requests. Group invitations appear in the Groups section. Discovery and friendship API responses include the same account IDs used to address group invitations. See the [People API contract](../Server/README.md#people-api).
 
 ## Group delivery
 

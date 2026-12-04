@@ -137,6 +137,28 @@ test("friend requests and mutual friends are shared across browser profiles", as
     await expect(sender.getByRole("list", { name: "Sent friend requests" })).toHaveCount(0);
     await expect(sender.getByRole("list", { name: "Friends", exact: true })).toContainText("@people-recipient");
     await expect(results).toContainText("Already friends");
+
+    await sender.getByLabel("Group name").fill("Friends group");
+    await sender.getByRole("button", { name: "Create group" }).click();
+    await inviteAccount(sender, recipient);
+    await sync(recipient);
+    await sync(other);
+    await expect(recipient.getByRole("button", { name: "Accept invitation" })).toBeVisible();
+    await other.getByRole("button", { name: "Accept invitation" }).click();
+    await expect(other.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
+    await sync(recipient);
+    await expect(recipient.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
+
+    await sync(sender);
+    await sender.getByRole("button", { name: "Enroll device" }).click();
+    await expect(sender.getByText("Epoch 1", { exact: true })).toBeVisible();
+    await sync(other);
+    await expect(other.getByText("Epoch 1", { exact: true })).toBeVisible();
+    await sync(recipient);
+    await expect(recipient.getByRole("heading", { name: "Friends group" })).toHaveCount(0);
+    await send(sender, "Only the accepting device joined");
+    await sync(other);
+    await expect(other.getByText("Only the accepting device joined", { exact: true })).toBeVisible();
   } finally {
     await senderContext.close();
     await recipientContext.close();

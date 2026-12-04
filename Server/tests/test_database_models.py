@@ -312,7 +312,7 @@ def test_models_import_and_compile_without_configuration() -> None:
     env = os.environ.copy()
     _ = env.pop("SERVER_DATABASE_URL", None)
 
-    code = """
+    code = f"""
 from unittest.mock import patch
 from sqlalchemy.dialects.postgresql import dialect
 from sqlalchemy.schema import CreateTable
@@ -321,7 +321,7 @@ with patch("psycopg.connect", side_effect=AssertionError("Unexpected DB connecti
     import Server.models
     from Server.core.database import Base
 
-    assert len(Base.metadata.tables) == 19
+    assert set(Base.metadata.tables) == {set(COLUMNS)!r}
     for table in Base.metadata.sorted_tables:
         assert "CREATE TABLE" in str(CreateTable(table).compile(dialect=dialect()))
 """

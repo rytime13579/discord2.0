@@ -56,6 +56,7 @@ def test_swagger_and_openapi_contract() -> None:
         ("/api/browser/device", "post"), ("/api/browser/devices", "get"),
         ("/api/browser/devices/{device_id}", "delete"), ("/api/browser/signout", "post"),
         ("/api/browser/devices/{device_id}", "patch"),
+        ("/api/browser/accounts", "get"),
     }
     people = {
         ("/api/browser/discover", "get"): {"200", "401", "422"},
@@ -63,7 +64,6 @@ def test_swagger_and_openapi_contract() -> None:
         ("/api/browser/friend-requests", "get"): {"200", "401"},
         ("/api/browser/friend-requests", "post"): {"200", "401", "403", "404", "422"},
         ("/api/browser/friend-requests/{request_id}/decision", "put"): {"204", "401", "403", "404", "409", "422"},
-        ("/api/browser/accounts", "get"),
     }
     history_path = "/api/browser/history/{username}"
     history = {

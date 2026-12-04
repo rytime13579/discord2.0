@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>People · Group Chat Concept</title>
+<style>
+:root{color-scheme:light;--ink:#1e293b;--muted:#596777;--line:#e3e8ef;--accent:#39399c;--soft:#eeeeff;--paper:#fff;--canvas:#f5f6fa;--rail:#192338;font:15px/1.5 system-ui,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--canvas);color:var(--ink)}
+button,input,select{font:inherit}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid #7875df;outline-offset:3px}
+button:disabled{cursor:default;opacity:.65}
+h1,h2,h3,p{margin:0}
+.layout{display:grid;grid-template-columns:224px minmax(0,1fr);min-height:100vh}
+aside{background:var(--rail);color:#f4f6ff;padding:28px 16px;display:flex;flex-direction:column;gap:28px}
+.brand{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:750;padding:0 6px}
+.mark{background:#6363d6;border-radius:9px;width:32px;height:32px;display:grid;place-items:center;color:white;font-weight:800}
+aside nav{display:grid;gap:6px}
+aside a{display:flex;align-items:center;gap:10px;padding:10px;border-radius:8px;text-decoration:none;color:#d6deef;min-width:0;overflow-wrap:anywhere}
+aside a:hover,aside a.current{background:#2c3955;color:white}
+aside h2{font-size:12px;letter-spacing:.09em;text-transform:uppercase;color:#b7c3db;margin:0 0 9px 10px}
+.group-link span{color:#a3aed1}
+.profile{margin-top:auto;display:flex;align-items:center;gap:10px;padding:10px 6px 0}
+.profile small{display:block;color:#c5cfe4}
+.workspace{min-width:0}
+.top{height:64px;background:var(--paper);border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 clamp(16px,4vw,48px)}
+.top strong{font-size:14px}
+.prototype{font-size:12px;color:var(--accent);background:var(--soft);padding:4px 10px;border-radius:20px}
+main{max-width:1330px;margin:auto;padding:34px clamp(16px,4vw,48px) 48px}
+.intro{margin-bottom:26px}
+h1{font-size:clamp(32px,5vw,46px);letter-spacing:-.055em;line-height:1.1}
+.intro p{margin-top:8px;color:var(--muted)}
+.columns{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:20px;align-items:start}
+.stack{display:grid;gap:20px;min-width:0}
+.panel{border:1px solid var(--line);border-radius:15px;background:var(--paper);padding:20px;min-width:0}
+.panel h2{font-size:19px;letter-spacing:-.02em}
+.panel h3{font-size:12px;text-transform:uppercase;letter-spacing:.065em;color:var(--muted);margin-top:18px}
+.heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.count,.tag{display:inline-block;border-radius:999px;padding:3px 8px;font-size:12px;color:var(--accent);background:var(--soft)}
+.hint,.meta,.empty{color:var(--muted);font-size:13px}
+.hint{margin-top:4px}
+.empty{padding:12px 0}
+.search{display:flex;gap:8px;margin-top:15px}
+input,select{min-width:0;border:1px solid #cbd4e0;border-radius:8px;padding:9px 10px;background:white;color:var(--ink)}
+.search input{flex:1;width:100%}
+.btn{border:1px solid #ccd5e2;border-radius:8px;padding:7px 11px;background:#fff;color:#26344e;font-size:13px;font-weight:650;line-height:1.35}
+.btn:hover:not(:disabled){background:#f1f3fa}
+.primary{background:var(--accent);color:white;border-color:var(--accent)}
+.primary:hover:not(:disabled){background:#303082}
+.list{list-style:none;padding:0;margin:0}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid var(--line)}
+.row:last-child{border-bottom:0;padding-bottom:0}
+.person{display:flex;align-items:center;gap:10px;min-width:0}
+.avatar{border-radius:12px;width:38px;height:38px;display:grid;place-items:center;flex:none;background:#e9e7ff;color:#3b367c;font-size:13px;font-weight:750}
+.avatar.mint{background:#dff3ed;color:#1d6350}
+.avatar.peach{background:#f9eadc;color:#814a25}
+.avatar.blue{background:#e4eefb;color:#31557e}
+.name{display:block;font-size:14px;font-weight:700;overflow-wrap:anywhere}
+.meta{display:block;overflow-wrap:anywhere}
+.actions{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;background:#8592a2}
+.dot.online{background:#138365}
+.filters{display:flex;gap:6px;margin:14px 0 2px}
+.filters button[aria-pressed=true]{background:var(--soft);color:var(--accent);border-color:transparent}
+#notice{font-size:13px;color:var(--accent);font-weight:650;margin-top:10px}
+#notice:empty{margin:0}
+#inbox .row{align-items:flex-start;flex-wrap:wrap}
+#results .row:first-child{margin-top:2px}
+.device-mark{font-size:18px}
+.device-note{margin-top:13px}
+dialog{border:1px solid var(--line);border-radius:15px;width:min(460px,calc(100% - 28px));padding:24px;color:var(--ink);box-shadow:0 15px 70px #19233833}
+dialog::backdrop{background:#19233880}
+dialog p{margin:8px 0 14px;color:var(--muted)}
+dialog label,dialog select{display:block;width:100%}
+dialog label{margin-bottom:5px;font-weight:650}
+dialog .actions{margin-top:20px}
+@media(max-width:970px){.layout{grid-template-columns:170px minmax(0,1fr)}.columns{grid-template-columns:1fr}.stack{display:contents}#inbox{grid-row:3}}
+@media(max-width:590px){.layout{display:block}aside{padding:12px 16px;gap:8px}aside nav{display:flex;flex-wrap:wrap}aside a{padding:5px 8px}aside h2{margin:0 0 3px 8px}aside .profile{display:none}.top{height:48px}main{padding-top:22px}.panel{padding:15px}.row{flex-wrap:wrap}.intro{margin-bottom:18px}}
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside>
+    <div class="brand"><span class="mark" aria-hidden="true">G</span> Group Chat</div>
+    <nav aria-label="People">
+      <a href="#people" class="current" aria-current="page">People</a>
+      <a href="#inbox">Inbox <span class="count" id="nav-count"></span></a>
+      <a href="#devices">Devices</a>
+    </nav>
+    <section>
+      <h2>Groups</h2>
+      <nav id="groups" aria-label="Groups"></nav>
+    </section>
+    <div class="profile"><span class="avatar">RY</span><div><strong>Ryan</strong><small>@rytime</small></div></div>
+  </aside>
+  <div class="workspace">
+    <header class="top"><strong>Workspace / People</strong><span class="prototype">Prototype · Sample data</span></header>
+    <main id="people">
+      <div class="intro">
+        <h1>People</h1>
+        <p>Find friends by username and invite them to your groups.</p>
+        <div id="notice" role="status" aria-live="polite"></div>
+      </div>
+      <div class="columns">
+        <div class="stack">
+          <section class="panel" id="discover">
+            <h2>Discover users</h2>
+            <p class="hint" id="search-hint">Try <strong>@cedarfox</strong> or <strong>@nora</strong>.</p>
+            <form class="search" id="search" role="search" aria-label="Discover users">
+              <input id="username" type="search" aria-label="Username" aria-describedby="search-hint" placeholder="Search by username" autocomplete="off">
+              <button class="btn primary" type="submit">Search</button>
+            </form>
+            <ul class="list" id="results" aria-label="Search results" aria-live="polite"></ul>
+          </section>
+          <section class="panel" id="friends">
+            <div class="heading"><h2>Friends</h2><span class="count" id="online-count"></span></div>
+            <div class="filters" role="group" aria-label="Filter friends">
+              <button class="btn filter" type="button" data-filter="all" aria-pressed="true">All friends</button>
+              <button class="btn filter" type="button" data-filter="online" aria-pressed="false">Online</button>
+              <button class="btn filter" type="button" data-filter="offline" aria-pressed="false">Offline</button>
+            </div>
+            <ul class="list" id="friend-list" aria-label="Friends"></ul>
+          </section>
+        </div>
+        <div class="stack">
+          <section class="panel" id="inbox">
+            <div class="heading"><h2>Inbox</h2><span class="count" id="inbox-count"></span></div>
+            <h3>Friend requests</h3>
+            <ul class="list" id="incoming" aria-label="Incoming friend requests"></ul>
+            <h3>Group invitations</h3>
+            <ul class="list" id="group-invitations" aria-label="Incoming group invitations"></ul>
+            <h3>Sent</h3>
+            <ul class="list" id="sent" aria-label="Sent requests and invitations"></ul>
+          </section>
+          <section class="panel" id="devices">
+            <h2>Devices</h2>
+            <ul class="list">
+              <li class="row">
+                <div class="person"><span class="avatar blue device-mark" aria-hidden="true">▣</span><div><strong class="name">Firefox on CachyOS</strong><span class="meta">Ryan’s desktop</span></div></div>
+                <span class="tag">Current device</span>
+              </li>
+              <li class="row">
+                <div class="person"><span class="avatar device-mark" aria-hidden="true">▣</span><div><strong class="name">Chrome on Android</strong><span class="meta">Pixel 8</span></div></div>
+              </li>
+              <li class="row">
+                <div class="person"><span class="avatar mint device-mark" aria-hidden="true">▣</span><div><strong class="name">Safari on macOS</strong></div></div>
+              </li>
+            </ul>
+            <p class="hint device-note">A device name is shown when available.</p>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+<dialog id="invite-dialog" aria-labelledby="invite-title">
+  <form id="invite-form">
+    <h2 id="invite-title">Invite to group</h2>
+    <p id="invite-person"></p>
+    <label for="invite-group">Group</label>
+    <select id="invite-group" required></select>
+    <div class="actions">
+      <button class="btn" id="cancel-invite" type="button">Cancel</button>
+      <button class="btn primary" type="submit">Send invitation</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="group-dialog" aria-labelledby="group-title">
+  <form method="dialog">
+    <h2 id="group-title"></h2>
+    <p id="group-detail"></p>
+    <div class="actions"><button class="btn">Close</button></div>
+  </form>
+</dialog>
+<script>
+"use strict";
+const people = {
+  jordank: {name:"Jordan Kim", initials:"JK", color:"mint", online:true},
+  mayacodes: {name:"Maya Chen", initials:"MC", color:"blue", online:true},
+  "eli.dev": {name:"Eli Brooks", initials:"EB", color:"peach", online:false},
+  nora: {name:"Nora Patel", initials:"NP", color:"peach", online:true},
+  cedarfox: {name:"Cameron Reed", initials:"CR", color:"blue", online:false},
+  skye: {name:"Skye Lewis", initials:"SL", color:"mint", online:true}
+};
+const friendships = new Map([
+  ["jordank","friend"], ["mayacodes","friend"], ["eli.dev","friend"],
+  ["nora","incoming"], ["skye","sent"]
+]);
+const groups = new Map([
+  ["Course Project", {owned:true, members:new Set(["jordank"])}],
+  ["Weekend Plans", {owned:true, members:new Set(["eli.dev"])}]
+]);
+const receivedInvites = new Map([["Study Room","mayacodes"]]);
+const sentInvites = [];
+let friendFilter = "all";
+let query = "";
+let invitee = "";
+const $ = id => document.getElementById(id);
+
+function person(username, subtitle) {
+  const {name, initials, color} = people[username];
+  return `<div class="person"><span class="avatar ${color}" aria-hidden="true">${initials}</span><div><strong class="name">${name}</strong><span class="meta">${subtitle}</span></div></div>`;
+}
+function action(label, type, id, primary = false) {
+  return `<button type="button" class="btn${primary ? " primary" : ""}" data-action="${type}" data-id="${id}">${label}</button>`;
+}
+function row(content, actions = "") {
+  return `<li class="row">${content}${actions ? `<div class="actions">${actions}</div>` : ""}</li>`;
+}
+function put(id, rows, emptyMessage) {
+  $(id).innerHTML = rows.length ? rows.join("") : `<li class="empty">${emptyMessage}</li>`;
+}
+function availableGroups(username) {
+  return [...groups].filter(([name, group]) => group.owned && !group.members.has(username) &&
+    !sentInvites.some(invite => invite.username === username && invite.group === name));
+}
+
+function render() {
+  const friends = [...friendships].filter(([, state]) => state === "friend").map(([username]) => username);
+  const online = friends.filter(username => people[username].online).length;
+  $("online-count").textContent = `${online} online`;
+
+  const results = query ? Object.keys(people).filter(username => username.includes(query)) : [];
+  if (query) {
+    put("results", results.map(username => {
+      const state = friendships.get(username);
+      const labels = {friend:"Already friends", incoming:"Respond in Inbox", sent:"Request pending"};
+      const control = state
+        ? `<span class="tag">${labels[state]}</span>`
+        : action("Send request", "request", username, true);
+      return row(person(username, `@${username}`), control);
+    }), "No matching usernames were found.");
+  } else {
+    $("results").replaceChildren();
+  }
+
+  document.querySelectorAll(".filter").forEach(button => {
+    button.setAttribute("aria-pressed", String(button.dataset.filter === friendFilter));
+  });
+  const visible = friends.filter(username => friendFilter === "all" || people[username].online === (friendFilter === "online"));
+  put("friend-list", visible.map(username => {
+    const online = people[username].online;
+    const presence = `@${username} · <span class="dot${online ? " online" : ""}" aria-hidden="true"></span>${online ? "Online" : "Offline"}`;
+    const control = availableGroups(username).length
+      ? action("Invite to group", "invite", username)
+      : '<span class="tag">No eligible groups</span>';
+    return row(person(username, presence), control);
+  }), "No friends match this filter.");
+
+  const incoming = [...friendships].filter(([, state]) => state === "incoming");
+  const pending = incoming.length + receivedInvites.size;
+  $("inbox-count").textContent = `${pending} pending`;
+  $("nav-count").textContent = pending;
+  put("incoming", incoming.map(([username]) => row(person(username, `@${username}`),
+    action("Accept", "accept-friend", username, true) + action("Decline", "decline-friend", username))),
+    "No pending friend requests.");
+  put("group-invitations", [...receivedInvites].map(([name, username]) =>
+    row(`<div><strong class="name">${name}</strong><span class="meta">Invited by @${username}</span></div>`,
+      action("Accept", "accept-group", name, true) + action("Decline", "decline-group", name))),
+    "No pending group invitations.");
+  const sent = [...friendships].filter(([, state]) => state === "sent")
+    .map(([username]) => row(person(username, `@${username} · Friend request pending`)));
+  put("sent", sent.concat(sentInvites.map(({username, group}) =>
+    row(person(username, `Invited to ${group} · Pending`)))), "No outgoing requests or invitations.");
+  $("groups").innerHTML = [...groups.keys()].map(name =>
+    `<a class="group-link" href="#groups" data-action="show-group" data-id="${name}"><span aria-hidden="true">#</span>${name}</a>`).join("");
+}
+
+$("search").addEventListener("submit", event => {
+  event.preventDefault();
+  query = $("username").value.trim().toLowerCase().replace(/^@/, "");
+  render();
+});
+$("username").addEventListener("input", event => {
+  if (!event.target.value && query) {
+    query = "";
+    render();
+  }
+});
+$("invite-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const group = $("invite-group").value;
+  if (!availableGroups(invitee).some(([name]) => name === group)) return;
+  sentInvites.push({username:invitee, group});
+  $("invite-dialog").close();
+  $("notice").textContent = `Invitation to ${group} sent to @${invitee}.`;
+  render();
+});
+$("cancel-invite").addEventListener("click", () => $("invite-dialog").close());
+
+document.addEventListener("click", event => {
+  const filter = event.target.closest("[data-filter]");
+  if (filter) {
+    friendFilter = filter.dataset.filter;
+    render();
+    return;
+  }
+  const control = event.target.closest("[data-action]");
+  if (!control) return;
+  event.preventDefault();
+  const {action: type, id} = control.dataset;
+  let message = "";
+  switch (type) {
+    case "request":
+      if (friendships.has(id)) return;
+      friendships.set(id, "sent");
+      message = `Friend request sent to @${id}.`;
+      break;
+    case "accept-friend":
+      friendships.set(id, "friend");
+      message = `@${id} is now in your friends list.`;
+      break;
+    case "decline-friend":
+      friendships.delete(id);
+      message = `Friend request from @${id} declined.`;
+      break;
+    case "accept-group":
+      groups.set(id, {owned:false, members:new Set([receivedInvites.get(id)])});
+      receivedInvites.delete(id);
+      message = `You joined ${id} in this demo.`;
+      break;
+    case "decline-group":
+      receivedInvites.delete(id);
+      message = `Invitation to ${id} declined.`;
+      break;
+    case "invite":
+      if (friendships.get(id) !== "friend") return;
+      invitee = id;
+      $("invite-person").textContent = `Choose a group to invite @${id} to.`;
+      $("invite-group").replaceChildren(...availableGroups(id).map(([name]) => new Option(name, name)));
+      $("invite-dialog").showModal();
+      return;
+    case "show-group": {
+      const group = groups.get(id);
+      $("group-title").textContent = id;
+      $("group-detail").textContent = `Members: @rytime, ${[...group.members].map(username => `@${username}`).join(", ")}.` +
+        (group.owned ? " Invite more members from your friends list." : "");
+      $("group-dialog").showModal();
+      return;
+    }
+    default:
+      return;
+  }
+  $("notice").textContent = message;
+  render();
+});
+render();
+</script>
+</body>
+</html>

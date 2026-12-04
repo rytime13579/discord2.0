@@ -1,0 +1,194 @@
+import { concatBytes, equalBytes } from "../bytes.ts";
+import type { Bytes } from "../bytes.ts";
+import { generateX25519PrivateKey, hmacSha256, InvalidSignature, randomBytes, sha256, signEd25519, verifyEd25519, x25519PublicKey } from "../crypto.ts";
+import { ManagedGroupState } from "../../models/groupModels/managedGroupState.ts";
+import type { EpochSecrets } from "../../models/groupModels/groupState.ts";
+import { RatchetTree } from "../../models/groupModels/ratchetTree.ts";
+import type { AddMemberResult } from "../../models/groupModels/addMemberResult.ts";
+import type { RemoveMemberResult } from "../../models/groupModels/removeMemberResult.ts";
+import type { EpochRotationResult } from "../../models/groupModels/epochRotationResult.ts";
+import type { PublicKeyPackage } from "../../models/keyModels/keyPackage.ts";
+import type { Commit, SignedCommit } from "../../models/keyModels/protocols/commit.ts";
+import { Proposal } from "../../models/keyModels/protocols/proposal.ts";
+import type { Welcome } from "../../models/keyModels/protocols/welcome.ts";
+import type { User } from "../../models/user.ts";
+import { encodeBody, encodeContext, genesisTranscriptHash } from "./groupServiceHelpers/commitCodec.ts";
+import { deriveEpochSecrets, deriveNextSeed } from "./groupServiceHelpers/epochKeySchedule.ts";
+import { WelcomeService } from "./groupServiceHelpers/welcomeService.ts";
+import { consumePackage, verifyPackage } from "./keyServices/keyPackageService.ts";
+import type { TrustedIdentity } from "./keyServices/keyPackageService.ts";
+import { TreeKeyService } from "./keyServices/treeKeyService.ts";
+import type { TreeUpdateSecrets } from "./keyServices/treeKeyService.ts";
+
+function stageAdd(state: ManagedGroupState, invitee: PublicKeyPackage): RatchetTree {
+  if (state.memberSigningKeys.some((key) => key !== null && equalBytes(key, invitee.signingPublicKey))) {
+    throw new Error("This signing identity is already in the group.");
+  }
+  const tree = state.ratchetTree.copy();
+  tree.insertMember(invitee);
+  return tree;
+}
+
+function stageRemove(state: ManagedGroupState, target: number): readonly [RatchetTree, (Bytes | null)[]] {
+  if (!Number.isSafeInteger(target)) throw new Error("The removal target must be an integer leaf index.");
+  if (target === 0) throw new Error("The founder cannot remove itself.");
+  state.requireActiveSigningKey(target);
+  const tree = state.ratchetTree.copy();
+  tree.blankLeaf(target);
+  const roster = [...state.memberSigningKeys];
+  roster[target] = null;
+  return [tree, roster];
+}
+
+function finish(
+  state: ManagedGroupState, tree: RatchetTree, commit: Commit, roster: readonly (Bytes | null)[],
+  update: TreeUpdateSecrets, secrets: EpochSecrets, body: Bytes,
+): ManagedGroupState {
+  const nodes = new Map(Array.from(tree.nodes(), (node) => [node.nodeIndex, node]));
+  tree.getLeaf(commit.senderLeafIndex).publicKey = commit.updatePath.leafPublicKey;
+  for (const entry of commit.updatePath.nodes) nodes.get(entry.nodeIndex)!.publicKey = entry.publicKey;
+
+  const keys = new Map<number, Bytes>();
+  for (const [index, key] of state.privateTreeKeysSnapshot()) {
+    const node = nodes.get(index);
+    if (node && equalBytes(node.publicKey, x25519PublicKey(key))) keys.set(index, key);
+  }
+  for (const [index, key] of update.privateTreeKeys) keys.set(index, key);
+  return new ManagedGroupState({
+    groupId: state.groupId, title: state.title, epoch: state.epoch + 1, ownLeafIndex: state.ownLeafIndex,
+    ratchetTree: tree, privateTreeKeys: keys, epochSecrets: secrets, memberSigningKeys: roster,
+    transcriptHash: sha256(concatBytes(body, commit.confirmationTag)),
+  });
+}
+
+/** Coordinates the internal protocol operations. Persistence belongs to the caller. */
+export class GroupService {
+  #treeKeys = new TreeKeyService();
+  #welcomes = new WelcomeService();
+
+  createGroup(creator: User, title: string, groupId = globalThis.crypto.randomUUID().replaceAll("-", "")): ManagedGroupState {
+    const leafKey = generateX25519PrivateKey();
+    const leafPublicKey = x25519PublicKey(leafKey);
+    const signingKey = creator.signingPublicKey;
+    const tree = new RatchetTree();
+    tree.insertLeaf(leafPublicKey);
+    const state = new ManagedGroupState({
+      groupId, title, epoch: 0, ownLeafIndex: 0, ratchetTree: tree, privateTreeKeys: new Map([[0, leafKey]]),
+      epochSecrets: deriveEpochSecrets(randomBytes(32)), memberSigningKeys: [signingKey],
+      transcriptHash: genesisTranscriptHash(groupId, title, leafPublicKey, signingKey),
+    });
+    creator.groups.set(groupId, state);
+    return state;
+  }
+
+  async addMember(user: User, state: ManagedGroupState, invitee: PublicKeyPackage, expected: TrustedIdentity): Promise<AddMemberResult> {
+    const sender = state.ownLeafIndex;
+    const signingKey = state.memberSigningKeys[sender];
+    if (!signingKey || !equalBytes(user.signingPublicKey, signingKey)) throw new Error("The committer does not own this group state.");
+    if (!verifyPackage(invitee, expected)) throw new Error("The invitee's key package failed verification.");
+    const tree = stageAdd(state, invitee);
+    const roster = [...state.memberSigningKeys, invitee.signingPublicKey];
+    const staged = await this.#buildCommit(user, state, tree, roster, "add", invitee, null);
+    const welcome = await this.#welcomes.buildWelcome(user, invitee, staged.state, staged.seed);
+    return { commit: staged.commit, state: staged.state, welcome };
+  }
+
+  async rotateEpoch(user: User, state: ManagedGroupState): Promise<EpochRotationResult> {
+    this.#requireFounder(user, state, "rotate the epoch");
+    if (!state.rotationDue) throw new Error("The epoch message limit has not been reached.");
+    const { commit, state: updated } = await this.#buildCommit(
+      user, state, state.ratchetTree.copy(), state.memberSigningKeys, "rotate", null, null,
+    );
+    return { commit, state: updated };
+  }
+
+  async removeMember(user: User, state: ManagedGroupState, target: number): Promise<RemoveMemberResult> {
+    this.#requireFounder(user, state, "remove members");
+    const [tree, roster] = stageRemove(state, target);
+    const { commit, state: updated } = await this.#buildCommit(user, state, tree, roster, "remove", null, target);
+    return { commit, state: updated };
+  }
+
+  #requireFounder(user: User, state: ManagedGroupState, action: string): void {
+    if (state.ownLeafIndex !== 0) throw new Error("Only the founder at leaf 0 may " + action + ".");
+    if (!equalBytes(user.signingPublicKey, state.requireActiveSigningKey(0))) {
+      throw new Error("The committer does not own the founder's signing key.");
+    }
+  }
+
+  async #buildCommit(
+    user: User, state: ManagedGroupState, tree: RatchetTree, roster: readonly (Bytes | null)[],
+    action: "add" | "remove" | "rotate", invitee: PublicKeyPackage | null, target: number | null,
+  ) {
+    const context = encodeContext(state);
+    const built = await this.#treeKeys.buildUpdate(state, tree, context);
+    const { groupId, epoch, ownLeafIndex: senderLeafIndex } = state;
+    const unsigned: Commit = {
+      groupId, epoch, senderLeafIndex,
+      proposals: [new Proposal(groupId, epoch, senderLeafIndex, action, invitee, target)],
+      updatePath: built.updatePath, confirmationTag: new Uint8Array(),
+    };
+    const body = encodeBody(context, unsigned, invitee ?? undefined);
+    const seed = deriveNextSeed(state.requireInitSecret(), built.secrets.commitSecret, body);
+    const secrets = deriveEpochSecrets(seed);
+    const confirmationTag = hmacSha256(secrets.confirmationKey, body);
+    const signature = signEd25519(user.signingSeed, concatBytes(body, confirmationTag));
+    const commit: SignedCommit = { ...unsigned, confirmationTag, signature };
+    return { commit, seed, state: finish(state, tree, commit, roster, built.secrets, secrets, body) };
+  }
+
+  async applyCommit(state: ManagedGroupState, commit: Commit | SignedCommit): Promise<ManagedGroupState> {
+    if (!("signature" in commit) || !(commit.signature instanceof Uint8Array)) throw new Error("Expected a signed Commit.");
+    if (commit.groupId !== state.groupId || commit.epoch !== state.epoch) throw new Error("Commit group or epoch mismatch.");
+    const sender = commit.senderLeafIndex;
+    if (!Number.isSafeInteger(sender) || sender === state.ownLeafIndex) throw new Error("Invalid remote committer.");
+    const senderKey = state.requireActiveSigningKey(sender);
+    if (commit.proposals.length !== 1) throw new Error("Expected exactly one membership proposal.");
+    const proposal = commit.proposals[0]!;
+    const context = encodeContext(state);
+    const body = encodeBody(context, commit);
+    if (!verifyEd25519(senderKey, commit.signature, concatBytes(body, commit.confirmationTag))) {
+      throw new InvalidSignature("Invalid membership Commit signature.");
+    }
+
+    let tree: RatchetTree;
+    let roster: readonly (Bytes | null)[];
+    if (proposal.action === "add") {
+      const invitee = proposal.invitee;
+      if (invitee === null) throw new Error("The Add proposal is missing its invitee.");
+      if (!verifyPackage(invitee, { credential: invitee.credential, signingPublicKey: invitee.signingPublicKey })) {
+        throw new Error("Invalid key package in the Add proposal.");
+      }
+      tree = stageAdd(state, invitee);
+      roster = [...state.memberSigningKeys, invitee.signingPublicKey];
+    } else if (proposal.action === "remove") {
+      if (sender !== 0) throw new Error("Only the founder at leaf 0 may remove members.");
+      const target = proposal.targetLeafIndex;
+      if (target === null) throw new Error("The Remove proposal is missing its target.");
+      if (target === state.ownLeafIndex) throw new Error("The removed member cannot advance to the next epoch.");
+      [tree, roster] = stageRemove(state, target);
+    } else if (proposal.action === "rotate") {
+      if (sender !== 0) throw new Error("Only the founder at leaf 0 may rotate the epoch.");
+      if (!state.rotationDue) throw new Error("Process the remaining epoch messages before rotating.");
+      tree = state.ratchetTree.copy();
+      roster = state.memberSigningKeys;
+    } else {
+      throw new Error("Unsupported membership action: " + proposal.action + ".");
+    }
+
+    const update = await this.#treeKeys.processUpdates(state, tree, sender, commit.updatePath, context);
+    const seed = deriveNextSeed(state.requireInitSecret(), update.commitSecret, body);
+    const secrets = deriveEpochSecrets(seed);
+    if (!equalBytes(commit.confirmationTag, hmacSha256(secrets.confirmationKey, body))) throw new Error("Commit confirmation failed.");
+    return finish(state, tree, commit, roster, update, secrets, body);
+  }
+
+  async acceptWelcome(user: User, welcome: Welcome, inviter: TrustedIdentity): Promise<ManagedGroupState> {
+    const package_ = user.privatePackages.get(welcome.packageId);
+    if (package_ === undefined) throw new Error("Unknown private key package: " + welcome.packageId);
+    const state = await this.#welcomes.openWelcome(user, package_, welcome, inviter);
+    consumePackage(user, welcome.packageId);
+    user.groups.set(state.groupId, state);
+    return state;
+  }
+}

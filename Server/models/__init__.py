@@ -2,6 +2,7 @@ from .api_credential import ApiCredential
 from .browser_identity import BrowserAccount, BrowserDevice, BrowserLiveConnection, BrowserSession
 from .chat_group import ChatGroup
 from .epoch_member import EpochMember
+from .friendship import FriendRequest, Friendship
 from .epoch_rotation_turn import EpochRotationTurn
 from .group_epoch import GroupEpoch
 from .group_invitation import GroupInvitation
@@ -24,6 +25,8 @@ __all__ = [
     "RegistrationChallenge",
     "ChatGroup",
     "EpochMember",
+    "FriendRequest",
+    "Friendship",
     "EpochRotationTurn",
     "GroupEpoch",
     "HistoryBackup",

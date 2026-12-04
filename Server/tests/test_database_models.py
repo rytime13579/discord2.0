@@ -15,6 +15,9 @@ from Server.core.database import Base
 
 
 COLUMNS = {
+    "friend_requests": {"request_id": "UUID", "sender_id": "UUID", "recipient_id": "UUID",
+                        "status": "TEXT", "created_at": "TIMESTAMP WITH TIME ZONE"},
+    "friendships": {"account_low": "UUID", "account_high": "UUID"},
     "history_pairings": {"pairing_id": "UUID", "account_id": "UUID", "requester_id": "TEXT",
                          "requester_session": "UUID", "expires_at": "TIMESTAMP WITH TIME ZONE", "public_key": "BYTEA",
                          "approver_session": "UUID", "response_key": "BYTEA", "ciphertext": "BYTEA"},
@@ -23,7 +26,7 @@ COLUMNS = {
                         "key_version": "BIGINT", "ciphertext": "BYTEA"},
     "browser_accounts": {"account_id": "UUID", "username": "TEXT", "password_salt": "BYTEA", "password_hash": "BYTEA"},
     "browser_devices": {"device_id": "TEXT", "account_id": "UUID", "signing_public_key": "BYTEA",
-                        "revoked_at": "TIMESTAMP WITH TIME ZONE"},
+                        "revoked_at": "TIMESTAMP WITH TIME ZONE", "browser_name": "TEXT", "os_name": "TEXT", "label": "TEXT"},
     "browser_sessions": {"session_id": "UUID", "token_digest": "BYTEA", "account_id": "UUID",
                          "device_id": "TEXT", "expires_at": "TIMESTAMP WITH TIME ZONE"},
     "browser_live_connections": {"connection_id": "UUID", "device_id": "TEXT", "session_id": "UUID",
@@ -106,7 +109,7 @@ COLUMNS = {
 NULLABLE = {
     "group_epochs": {"transcript_hash", "committer_user_id", "previous_message_count"},
     "history_pairings": {"approver_session", "response_key", "ciphertext"},
-    "browser_devices": {"revoked_at"},
+    "browser_devices": {"revoked_at", "browser_name", "os_name", "label"},
     "browser_sessions": {"device_id"},
     "epoch_rotation_turns": {"connected_at"},
     "messages": {"payload_digest"},
@@ -118,6 +121,8 @@ NULLABLE = {
 }
 
 PRIMARY_KEYS = {
+    "friend_requests": ("request_id",),
+    "friendships": ("account_low", "account_high"),
     "history_pairings": ("pairing_id",),
     "history_backups": ("account_id",),
     "history_entries": ("account_id", "message_id"),
@@ -145,6 +150,8 @@ EPOCH_REFERENCE = (
 )
 
 FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
+    "friend_requests": {((column, "browser_accounts.account_id"),) for column in ("sender_id", "recipient_id")},
+    "friendships": {((column, "browser_accounts.account_id"),) for column in ("account_low", "account_high")},
     "history_pairings": {(("account_id", "browser_accounts.account_id"),), (("requester_id", "browser_devices.device_id"),)},
     "history_backups": {(("account_id", "browser_accounts.account_id"),)},
     "history_entries": {(("account_id", "history_backups.account_id"),)},
@@ -205,6 +212,8 @@ def test_all_models_use_shared_metadata() -> None:
     assert set(Base.metadata.tables) == set(COLUMNS)
 
     classes = (
+        models.FriendRequest,
+        models.Friendship,
         models.BrowserAccount,
         models.BrowserDevice,
         models.BrowserLiveConnection,

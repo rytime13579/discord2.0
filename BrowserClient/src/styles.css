@@ -9,7 +9,7 @@ body {
 }
 
 main {
-  max-inline-size: 36rem;
+  max-inline-size: 64rem;
   margin-inline: auto;
   padding: 3rem 1.5rem;
 }
@@ -47,4 +47,90 @@ button, input {
 li {
   margin-block: 0.5rem;
   overflow-wrap: anywhere;
+}
+
+.people {
+  margin-block: 1.5rem;
+}
+
+.people-heading, .people-list > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.people-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.people-panel {
+  background: #fff;
+  border: 1px solid #d6e0e4;
+  border-radius: 0.75rem;
+  margin-block-end: 1rem;
+  padding: 1rem;
+}
+
+.people-panel h3 {
+  margin-block: 0 0.75rem;
+}
+
+.people-panel h4 {
+  margin-block: 0.75rem 0.25rem;
+}
+
+.people-search {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.people-search label, .people-search input {
+  min-inline-size: 0;
+}
+
+.people-search label {
+  flex: 1 1 12rem;
+}
+
+.people-list {
+  list-style: none;
+  padding: 0;
+  margin-block: 0.5rem 0;
+}
+
+.people-list > li {
+  border-block-start: 1px solid #e2e9ec;
+  margin: 0;
+  padding-block: 0.55rem;
+}
+
+.people-state {
+  display: inline-block;
+  background: #ebf2f5;
+  color: #304955;
+  border-radius: 0.35rem;
+  padding: 0.2rem 0.45rem;
+  font-size: 0.875rem;
+}
+
+.device-details .people-state {
+  margin-inline-start: 0.5rem;
+}
+
+.device-details code {
+  display: block;
+  color: #405764;
+}
+
+@media (max-width: 48rem) {
+  .people-columns {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
 }

@@ -16,7 +16,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from Server.core.database import Base
-from Server.models import ApiCredential, ChatGroup, GroupEpoch, GroupInvitation, KeyPackage, MembershipDelivery, Message, User
+from Server.models import (
+    ApiCredential, BrowserAccount, BrowserDevice, ChatGroup, GroupEpoch, GroupInvitation, KeyPackage,
+    MembershipDelivery, Message, User,
+)
 
 INITIAL = "0001_initial_schema"
 SIGNUP = "0002_registration_invites"
@@ -28,10 +31,13 @@ PAIRING = "0007_history_pairing"
 POLICY = "0008_equal_member_policy"
 INVITATIONS = "0009_account_invitations"
 PRESENCE = "0010_browser_presence"
-HEAD = "0011_epoch_rotation_turns"
-NEW_TABLES = {"registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
-              "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries",
-              "history_pairings", "browser_live_connections", "epoch_rotation_turns"}
+ROTATION = "0011_epoch_rotation_turns"
+HEAD = "0012_people_and_devices"
+NEW_TABLES = {
+    "registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
+    "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries",
+    "history_pairings", "browser_live_connections", "epoch_rotation_turns", "friend_requests", "friendships",
+}
 
 
 def config(connection: Connection | None = None) -> Config:
@@ -84,6 +90,8 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
+    assert revision is not None and revision.down_revision == ROTATION
+    rotation = scripts.get_revision(ROTATION)
     assert revision is not None and revision.down_revision == PRESENCE
     presence = scripts.get_revision(PRESENCE)
     assert presence is not None and presence.down_revision == INVITATIONS
@@ -108,9 +116,11 @@ def test_revision_and_metadata() -> None:
 
 
 @pytest.mark.parametrize(
-    "previous", [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY, PAIRING, POLICY, INVITATIONS, PRESENCE],
-    ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history", "pairing", "policy",
-         "invitations", "presence"],
+    "previous",
+    [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY, PAIRING,
+     POLICY, INVITATIONS, PRESENCE, ROTATION],
+    ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history", "pairing",
+         "policy", "invitations", "presence", "rotation"],
 )
 def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
     with migration_engine.begin() as conn:
@@ -135,6 +145,26 @@ def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
             command.downgrade(cfg, INITIAL)
             assert NEW_TABLES.isdisjoint(inspect(conn).get_table_names())
             assert conn.scalar(select(ChatGroup.group_name)) == "Original"
+
+
+def test_people_upgrade_preserves_existing_device_identity(migration_engine: Engine) -> None:
+    account_id = uuid4()
+    with migration_engine.begin() as conn:
+        command.upgrade(config(conn), PAIRING)
+        _ = conn.execute(insert(User).values(
+            user_id="browser-legacy", display_name="legacy", signing_public_key=b"k" * 32, websocket_url="",
+        ))
+        _ = conn.execute(insert(BrowserAccount).values(
+            account_id=account_id, username="legacy", password_salt=b"s" * 16, password_hash=b"h" * 64,
+        ))
+        _ = conn.execute(insert(BrowserDevice).values(
+            device_id="browser-legacy", account_id=account_id, signing_public_key=b"k" * 32,
+        ))
+        command.upgrade(config(conn), HEAD)
+    with Session(migration_engine) as db:
+        device = db.get_one(BrowserDevice, "browser-legacy")
+        assert (device.account_id, device.signing_public_key, device.revoked_at) == (account_id, b"k" * 32, None)
+        assert (device.browser_name, device.os_name, device.label) == (None, None, None)
 
 
 def test_invitation_constraints(migrated: Engine) -> None:

@@ -16,6 +16,16 @@ New groups use the equal-member policy. Any active device can add another device
 
 After the seventh accepted message, the epoch closes to new sends. Each browser verifies its current group state and saves all seven messages before it can request a rotation turn. The device with the longest continuous authenticated WebSocket presence gets the first turn, with ties ordered by device ID. If it disconnects or its three-second turn expires, another ready browser can continue. When everyone has been offline, the first returning eligible browser can catch up and rotate. The next message uses the new epoch.
 
+## People
+
+Search for a username in **Discover users** and choose **Send request**. The recipient can accept or decline in **Inbox** from any browser signed in to that account. Use **Refresh people** to load requests or decisions made in another browser. An accepted request appears in both accounts' **Friends** lists.
+
+**Devices** shows the browser and operating system when available, with **Current device** beside the browser you're using. Add or edit a label to distinguish similar browsers. Clear the input and save to remove a label. Existing device IDs remain available for group invitations and device management.
+
+`Account.tsx` mounts `People.tsx` and the existing `GroupChatPanel.tsx`. The People view uses `chat/people.ts` for account discovery and friendships and `Devices.tsx` for device management. The friend request Inbox is the integration point for the account invitation UI. Account IDs are available on friend and discovery rows, while `chat/browserAuth.ts` continues to supply the enrolled device ID to chat. See the [People API contract](../Server/README.md#people-api).
+
+## Group delivery
+
 On reconnect, the browser drains each missed epoch before applying its closing Commit. It saves the updated ratchets and history before acknowledging the transition. A closed batch remains available until every eligible device has acknowledged it or been explicitly revoked. Signing out, closing the browser, and session expiration preserve that obligation. The browser keeps its personal history in IndexedDB after the server prunes the batch.
 
 While connected, the browser receives WebSocket hints after PostgreSQL commits group or personal-history changes. The hints trigger the same HTTP reconciliation used on reconnect and by **Sync chat**. Group envelopes, membership events, and acknowledgments travel through the durable HTTP endpoints.

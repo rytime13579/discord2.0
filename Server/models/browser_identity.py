@@ -25,6 +25,9 @@ class BrowserDevice(Base):
     account_id: Mapped[UUID] = mapped_column(ForeignKey("browser_accounts.account_id"), index=True)
     signing_public_key: Mapped[bytes] = mapped_column(LargeBinary, unique=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    browser_name: Mapped[str | None] = mapped_column(Text)
+    os_name: Mapped[str | None] = mapped_column(Text)
+    label: Mapped[str | None] = mapped_column(Text)
 
 
 class BrowserSession(Base):

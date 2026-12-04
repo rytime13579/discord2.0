@@ -31,13 +31,28 @@ async function authenticate(page: Page, username: string, register = false) {
 test("profiles share an account and keep separate identities across reload, renewal and revocation", async ({ browser, baseURL }) => {
   if (!baseURL) throw new Error("Missing browser authentication test URL.");
   const firstContext = await browser.newContext({ baseURL });
-  const secondContext = await browser.newContext({ baseURL });
+  const secondContext = await browser.newContext({ baseURL, userAgent: "Device metadata unavailable" });
   try {
     const first = await firstContext.newPage();
     const second = await secondContext.newPage();
     const one = await authenticate(first, "shared-account", true);
     const two = await authenticate(second, "shared-account");
     expect(two).not.toBe(one);
+    const firstDevices = first.getByRole("region", { name: "Devices" });
+    const firstRow = firstDevices.getByRole("listitem").filter({ hasText: one });
+    const secondRow = firstDevices.getByRole("listitem").filter({ hasText: two });
+    await expect(firstRow).toContainText(/Chrome on (Linux|macOS|Windows)/);
+    await expect(firstRow).toContainText("Current device");
+    await firstRow.getByRole("button", { name: "Add label" }).click();
+    await firstRow.getByLabel("Device label").fill("  Primary browser  ");
+    await firstRow.getByRole("button", { name: "Save label" }).click();
+    await expect(firstRow.getByText("Primary browser", { exact: true })).toBeVisible();
+    const secondDevices = second.getByRole("region", { name: "Devices" });
+    await secondDevices.getByRole("button", { name: "Refresh devices" }).click();
+    await expect(secondDevices.getByText("Primary browser", { exact: true })).toBeVisible();
+    const unnamed = secondDevices.getByRole("listitem").filter({ hasText: two });
+    await expect(unnamed).toContainText("Browser device");
+    await expect(unnamed).toContainText("Current device");
 
     const original = (await firstContext.cookies()).find((cookie) => cookie.name === cookieName);
     expect(original).toMatchObject({ httpOnly: true, secure: true, sameSite: "Strict", path: "/" });
@@ -53,7 +68,7 @@ test("profiles share an account and keep separate identities across reload, rene
     await expect(first.locator("p code")).toHaveText(one);
     await expect(first.getByRole("button", { name: "Sign out" })).toBeEnabled();
     await first.reload();
-    const secondRow = first.getByRole("listitem").filter({ hasText: two });
+    await expect(firstRow.getByText("Primary browser", { exact: true })).toBeVisible();
     await secondRow.getByRole("button", { name: "Revoke" }).click();
     await expect(secondRow).toContainText("Revoked");
     await second.reload();
@@ -67,6 +82,65 @@ test("profiles share an account and keep separate identities across reload, rene
   } finally {
     await firstContext.close();
     await secondContext.close();
+  }
+});
+
+test("friend requests and mutual friends are shared across browser profiles", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser authentication test URL.");
+  const senderContext = await browser.newContext({ baseURL });
+  const recipientContext = await browser.newContext({ baseURL });
+  const otherContext = await browser.newContext({ baseURL });
+  try {
+    const sender = await senderContext.newPage();
+    const recipient = await recipientContext.newPage();
+    const other = await otherContext.newPage();
+    await authenticate(sender, "people-sender", true);
+    const recipientDevice = await authenticate(recipient, "people-recipient", true);
+    expect(await authenticate(other, "people-recipient")).not.toBe(recipientDevice);
+
+    async function search(page: Page, username: string) {
+      const discover = page.getByRole("region", { name: "Discover users" });
+      await discover.getByLabel("Search by username").fill(username);
+      await discover.getByRole("button", { name: "Search", exact: true }).click();
+      return discover.getByRole("list", { name: "Search results" });
+    }
+
+    await expect(sender.getByText("No friends yet.")).toBeVisible();
+    await search(sender, "PEOPLE-SENDER");
+    await expect(sender.getByText("No matching usernames were found.")).toBeVisible();
+    await sender.route("**/api/browser/discover?*", (route) => route.fulfill({
+      status: 503, json: { detail: "Discovery temporarily unavailable" },
+    }), { times: 1 });
+    await search(sender, "people-recipient");
+    await expect(sender.getByRole("alert")).toHaveText("Discovery temporarily unavailable");
+
+    const results = await search(sender, "  @PEOPLE-RECIP  ");
+    await results.getByRole("button", { name: "Send request" }).click();
+    await expect(results).toContainText("Request pending");
+    await expect(sender.getByRole("list", { name: "Sent friend requests" })).toContainText("@people-recipient");
+
+    await recipient.getByRole("button", { name: "Refresh people" }).click();
+    await expect(recipient.getByRole("list", { name: "Incoming friend requests" })).toContainText("@people-sender");
+    await other.getByRole("button", { name: "Refresh people" }).click();
+    const otherResults = await search(other, "PEOPLE-SENDER");
+    await otherResults.getByRole("link", { name: "Respond in Inbox" }).click();
+    const incoming = other.getByRole("list", { name: "Incoming friend requests" });
+    await incoming.getByRole("button", { name: "Accept", exact: true }).click();
+    await expect(incoming).toHaveCount(0);
+    await expect(otherResults).toContainText("Already friends");
+    await expect(other.getByRole("list", { name: "Friends", exact: true })).toContainText("@people-sender");
+
+    await recipient.getByRole("button", { name: "Refresh people" }).click();
+    await expect(recipient.getByRole("list", { name: "Incoming friend requests" })).toHaveCount(0);
+    await expect(recipient.getByRole("list", { name: "Friends", exact: true })).toContainText("@people-sender");
+    await sender.getByRole("button", { name: "Refresh people" }).click();
+    await expect(sender.getByRole("list", { name: "Sent friend requests" })).toHaveCount(0);
+    await expect(sender.getByRole("list", { name: "Friends", exact: true })).toContainText("@people-recipient");
+    await expect(results).toContainText("Already friends");
+  } finally {
+    await senderContext.close();
+    await recipientContext.close();
+    await otherContext.close();
   }
 });
 

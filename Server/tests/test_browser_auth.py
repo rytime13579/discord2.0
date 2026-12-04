@@ -21,7 +21,7 @@ from Server.models import BrowserAccount, BrowserDevice, BrowserSession, EpochMe
 from Server.models.api_credential import digest_api_token
 from Server.routes import browser_auth as routes
 from Server.routes.registrations import PeerRateLimit
-from Server.schemas.browser_identity import BrowserSessionView
+from Server.schemas.browser_identity import BrowserDeviceView, BrowserSessionView
 from Server.schemas.invitation_response import InvitationResponse
 from Server.schemas.membership_delivery import MembershipInboxItem
 from Server.schemas.public_key_package import PublicKeyPackagePayload, decode_binary, encode_binary
@@ -164,6 +164,46 @@ def test_device_binding_and_revocation_are_account_scoped(monkeypatch: pytest.Mo
         get_settings.cache_clear()
         assert outsider.post("/api/browser/signup", headers=HEADERS, json=other).status_code == 404
         assert outsider.post("/api/browser/signin", headers=HEADERS, json=other).status_code == 200
+
+
+def test_device_names_can_be_missing_or_updated_without_changing_identity() -> None:
+    devices = "/api/browser/devices"
+    user_agent = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36"
+    with (
+        TestClient(app, base_url=ORIGIN, headers={"User-Agent": ""}) as current,
+        TestClient(app, base_url=ORIGIN) as other,
+        TestClient(app, base_url=ORIGIN) as outsider,
+    ):
+        key = Ed25519PrivateKey.generate()
+        device_id = bind(current, key, auth(current, "signup"))
+        path = f"{devices}/{device_id}"
+        row = BrowserDeviceView.model_validate(current.get(devices).json()[0])
+        assert row == BrowserDeviceView(device_id=device_id, revoked=False, browser_name=None, os_name=None, label=None)
+        pending = auth(other, "signin")
+        assert other.patch(path, headers=HEADERS, json={"label": "Too soon"}).status_code == 403
+        assert bind(other, Ed25519PrivateKey.generate(), pending) != device_id
+        created = outsider.post("/api/browser/signup", headers=HEADERS, json=ACCOUNT | {"username": "outsider"})
+        outsider_session = BrowserSessionView.model_validate_json(created.content)
+        _ = bind(outsider, Ed25519PrivateKey.generate(), outsider_session)
+        assert outsider.patch(path, headers=HEADERS, json={"label": "Foreign device"}).status_code == 404
+        assert other.patch(path, json={"label": "No CSRF"}).status_code == 403
+        assert other.patch(path, headers=HEADERS, json={"label": "x" * 65}).status_code == 422
+        saved = other.patch(path, headers=HEADERS, json={"label": "  Pocket browser  "})
+        assert saved.status_code == 200
+        assert BrowserDeviceView.model_validate_json(saved.content).label == "Pocket browser"
+        session = BrowserSessionView.model_validate_json(current.get("/api/browser/session").content)
+        updated = current.post("/api/browser/device", headers=HEADERS | {"User-Agent": user_agent}, json=proof(key, session))
+        assert updated.status_code == 200
+        assert BrowserSessionView.model_validate_json(updated.content).device_id == device_id
+        assert bind(current, key, auth(current, "signin")) == device_id
+        removed_label = current.patch(path, headers=HEADERS, json={"label": " "})
+        assert removed_label.status_code == 200
+        assert BrowserDeviceView.model_validate_json(removed_label.content) == BrowserDeviceView(
+            device_id=device_id, revoked=False, browser_name="Chrome", os_name="Android", label=None,
+        )
+        assert other.delete(path, headers=HEADERS).status_code == 204
+        assert other.patch(path, headers=HEADERS, json={"label": "Revoked device"}).status_code == 404
+        assert current.get(devices).status_code == 401
 
 
 @pytest.mark.parametrize("engine", ["postgres"], indirect=True)

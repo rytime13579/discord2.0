@@ -50,4 +50,4 @@ python run_all_tests.py
 
 Run just the client suite with `python -m Client.run_tests`. Run type checking with `python -m basedpyright --pythonpath <path-to-your-python>`.
 
-See the [Python security API](SecurityPY/README.md) for supported imports and the [TypeScript parity checklist](SecurityTS/PARITY.md) for the port inventory and TypeScript checks.
+See the [Python Security API](SecurityPY/README.md), the [TypeScript Security API](SecurityTS/README.md), and the [TypeScript parity checklist](SecurityTS/PARITY.md) for supported imports, verification commands, and protocol coverage.

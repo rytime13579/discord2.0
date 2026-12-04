@@ -24,7 +24,7 @@ Use camelCase in TypeScript APIs and preserve the existing field names and bytes
   - `decode_epoch_zero` → `decodeEpochZero` → `ManagedGroupState`
   - Internal functions: `_fixed_bytes`, `_encode_binary`, `_decode_binary`, `_unique_object`, `_fields`, `_check_scope`, `_check_genesis`, `_restore_epoch_zero`.
 - [x] `_services/group_services/group_service_helpers/welcome_service.py` → `src/internal/groupServices/groupServiceHelpers/welcomeService.ts`
-  - `_WelcomeInfo` → `WelcomeInfo` (internal) extends `TypedDict`. Fields: `package_id`, `group_id`, `title`, `epoch`, `sender_leaf_index`, `leaf_index`, `signing_keys`, `leaves`, `parents`, `transcript_hash`, `seed_hash`.
+  - `_WelcomeInfo` → the object written by `encodeWelcomeInfo` and checked by `openWelcome`. Fields: `package_id`, `group_id`, `title`, `epoch`, `sender_leaf_index`, `leaf_index`, `signing_keys`, `leaves`, `parents`, `transcript_hash`, `seed_hash`.
   - `_WelcomeService` → `WelcomeService` (internal).
     - `__init__` → `constructor`
     - Internal methods: `_build_welcome`, `_open_welcome`, `_restore_tree`, `_parents`, `_welcome_context`, `_encode`, `_validate_slots`.
@@ -38,7 +38,7 @@ Use camelCase in TypeScript APIs and preserve the existing field names and bytes
     - `__init__` → `constructor`
     - Internal methods: `_derive_path_secret`, `_build_update`, `_process_updates`, `_path_steps`, `_iter_leaves`, `_expand`, `_hpke_info`.
 - [x] `_services/message_services/message_service.py` → `src/internal/messageServices/messageService.ts`
-  - `_RatchetStep` → `RatchetStep` (internal). Fields: `message_key`, `nonce`, `next_ratchet`.
+  - `_RatchetStep` → the internal result of `advanceRatchet`. Fields: `messageKey`, `nonce`, `nextRatchet`.
   - `MissingSenderGeneration` extends `ValueError`.
   - `_MessageService` → `MessageService` (internal).
     - Internal methods: `_advance_ratchet`, `_encrypt`, `_decrypt`, `_decrypt_with_sender`, `_open_envelope`, `_open_sender_data`, `_open_payload`, `_ratchet`, `_sender_data`, `_require_state`, `_member_key`, `_context`, `_application_context`, `_nonce`, `_expand`.
@@ -188,6 +188,8 @@ All 35 Python package cases have TypeScript counterparts, including all 15 param
 
 ## Run the baseline
 
+The [TypeScript API guide](README.md) includes import examples and the browser build and smoke check.
+
 From `SecurityTS/` with Node.js 22.18 or newer:
 
 ```sh
@@ -195,6 +197,7 @@ npm ci
 npx tsc --noEmit --pretty false
 npm test
 npm run test:interop
+npm run typecheck:browser
 ```
 
 TypeScript checks the source and test files. `npm test` uses the [Node test runner](https://nodejs.org/api/test.html) with [native TypeScript type stripping](https://nodejs.org/api/typescript.html#type-stripping).

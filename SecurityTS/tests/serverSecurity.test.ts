@@ -1,18 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ServerSecurity, PublicKeyPackage } from "discord2-security-ts";
-import { utf8 } from "../src/internal/bytes.ts";
-import { signEd25519, x25519PublicKey } from "../src/internal/crypto.ts";
-import { generatePackages } from "../src/internal/groupServices/keyServices/keyPackageService.ts";
-import { User } from "../src/models/user.ts";
+import { ClientSecurity, ServerSecurity, PublicKeyPackage } from "discord2-security-ts";
+import { randomBytes, signEd25519, x25519PublicKey } from "../src/internal/crypto.ts";
 import { hex, participants, vector } from "./vectors.ts";
 
 test("verify key package binds exact user id and pinned signing key", () => {
   const userId = "caf\u00e9";
-  const device = new User(userId, "Cafe");
+  const device = new ClientSecurity(userId, "Cafe", randomBytes(32));
   const signingKey = device.signingPublicKey;
-  const [package_] = generatePackages(device, utf8(userId), 1);
-  assert(package_);
+  const [generated] = device.generateKeyPackages();
+  assert(generated);
+  const { publicPackage: package_, privatePackage } = generated;
   assert.equal(ServerSecurity.verifyKeyPackage(package_, userId, signingKey), true);
   assert.equal(ServerSecurity.verifyKeyPackage(package_, "cafe\u0301", signingKey), false);
   assert.equal(ServerSecurity.verifyKeyPackage(package_, userId, new Uint8Array(32)), false);
@@ -21,7 +19,6 @@ test("verify key package binds exact user id and pinned signing key", () => {
     package_.leafPublicKey, package_.signingPublicKey, package_.signature,
   );
   assert.equal(ServerSecurity.verifyKeyPackage(changed, userId, signingKey), false);
-  const privatePackage = device.privatePackages.get(package_.packageId)!;
   for (const [key, publicKey] of [
     [privatePackage.initPrivateKey, package_.initPublicKey], [privatePackage.leafPrivateKey, package_.leafPublicKey],
   ] as const) {

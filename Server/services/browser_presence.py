@@ -7,7 +7,7 @@ from sqlalchemy import Select, and_, delete, func, select, update
 from sqlalchemy.orm import Session
 
 from ..models import BrowserDevice, BrowserLiveConnection, BrowserSession, EpochMember
-from .live_updates import notify_member_groups
+from .live_updates import notify_friends, notify_member_groups
 
 HEARTBEAT_SECONDS = 15
 _LEASE = timedelta(seconds=2 * HEARTBEAT_SECONDS + 5)
@@ -33,6 +33,11 @@ def _continuous_start(db: Session, device_id: str, at: datetime) -> datetime | N
     )
 
 
+def online_accounts(db: Session, accounts: list[UUID], at: datetime) -> set[UUID]:
+    return set(db.scalars(_connections(at).with_only_columns(BrowserDevice.account_id)
+                          .where(BrowserDevice.account_id.in_(accounts)).distinct()))
+
+
 def connect(db: Session, session: BrowserSession, connection_id: UUID, at: datetime) -> bool:
     device_id = session.device_id
     if device_id is None:
@@ -52,6 +57,7 @@ def connect(db: Session, session: BrowserSession, connection_id: UUID, at: datet
     ))
     if started is None:
         notify_member_groups(db, device_id)
+        notify_friends(db, device.account_id)
     return True
 
 
@@ -65,10 +71,12 @@ def refresh(db: Session, connection_id: UUID, at: datetime) -> bool:
 
 def disconnect(db: Session, device_id: str, connection_id: UUID, at: datetime) -> None:
     # The session may have been deleted by sign-out, cascading to its sockets.
-    _ = db.get(BrowserDevice, device_id, with_for_update={"key_share": True})
+    device = db.get(BrowserDevice, device_id, with_for_update={"key_share": True})
     _ = db.execute(delete(BrowserLiveConnection).where(BrowserLiveConnection.connection_id == connection_id))
     if _continuous_start(db, device_id, at) is None:
         notify_member_groups(db, device_id)
+        if device is not None:
+            notify_friends(db, device.account_id)
 
 
 def connected_devices(db: Session, group_id: str, epoch: int, at: datetime) -> list[tuple[str, datetime]]:

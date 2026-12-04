@@ -4,6 +4,7 @@ from uuid import UUID
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Text, case
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.schema import Constraint, SchemaItem
+from sqlalchemy.sql.elements import ColumnElement
 
 from Server.core.database import Base
 
@@ -36,3 +37,10 @@ class Friendship(Base):
 
     account_low: Mapped[UUID] = mapped_column(ForeignKey("browser_accounts.account_id"), primary_key=True)
     account_high: Mapped[UUID] = mapped_column(ForeignKey("browser_accounts.account_id"), primary_key=True, index=True)
+
+
+def friend_account_id(account_id: UUID) -> ColumnElement[UUID]:
+    return case(
+        (Friendship.account_low == account_id, Friendship.account_high),
+        (Friendship.account_high == account_id, Friendship.account_low),
+    )

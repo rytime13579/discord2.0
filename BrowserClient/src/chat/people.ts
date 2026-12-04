@@ -9,9 +9,15 @@ export interface DiscoveryResult extends Person {
   relationship: "none" | "sent" | "incoming" | "friend";
 }
 
+export interface Friend extends Person {
+  online: boolean;
+  invitable_group_ids: string[];
+}
+
 interface FriendRequest {
   request_id: string;
   account: Person;
+  status: "pending" | "accepted" | "declined";
 }
 
 export interface FriendRequestInbox {
@@ -25,7 +31,7 @@ export function discoverUsers(query: string): Promise<DiscoveryResult[]> {
   return request(path + "/discover?q=" + encodeURIComponent(query));
 }
 
-export function listFriends(): Promise<Person[]> {
+export function listFriends(): Promise<Friend[]> {
   return request(path + "/friends");
 }
 

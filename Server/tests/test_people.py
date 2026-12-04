@@ -1,19 +1,24 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
 from Server.main import app
-from Server.models import BrowserAccount, FriendRequest, Friendship, User
+from Server.models import BrowserAccount, BrowserSession, FriendRequest, Friendship, User
 from Server.schemas.browser_identity import BrowserSessionView
-from Server.schemas.people import AccountView, DiscoveryResult, FriendRequestInbox
+from Server.schemas.people import DiscoveryResult, FriendRequestInbox, FriendView
+from Server.schemas.public_key_package import encode_binary
+from Server.services import browser_presence, people
 
+from .legacy_groups import seed_legacy_group
 from .test_browser_auth import ACCOUNT, HEADERS, ORIGIN, bind
 from .test_browser_auth import browser_settings as browser_settings
 from .test_browser_auth import engine as engine
@@ -46,10 +51,10 @@ def inbox(client: TestClient) -> FriendRequestInbox:
     return FriendRequestInbox.model_validate_json(response.content)
 
 
-def friends(client: TestClient) -> list[AccountView]:
+def friends(client: TestClient) -> list[FriendView]:
     response = client.get(FRIENDS)
     assert response.status_code == 200
-    return TypeAdapter(list[AccountView]).validate_json(response.content)
+    return TypeAdapter(list[FriendView]).validate_json(response.content)
 
 
 def send(client: TestClient, target: UUID) -> DiscoveryResult:
@@ -121,7 +126,7 @@ def test_inbox_decisions_require_recipient_and_decline_allows_new_request() -> N
         assert decide(bob_other, incoming.request_id, "decline") == 204
         assert decide(bob, incoming.request_id, "decline") == 204
         assert decide(bob, incoming.request_id, "accept") == 409
-        assert inbox(alice).sent == []
+        assert [row.status for row in inbox(alice).sent] == ["declined"]
         assert friends(alice) == friends(bob) == []
         assert discover(alice, "friend-bob")[0].relationship == "none"
         _ = send(alice, target.account_id)
@@ -171,10 +176,67 @@ def test_crossed_sends_and_concurrent_acceptance_create_one_mutual_friendship(en
         assert decision.result(timeout=15) == retry.result(timeout=15) == 204
         assert decide(recipient, pending.request_id, "decline") == 409
         for client, expected in ((alice, b), (alice_other, b), (bob, a), (bob_other, a)):
-            assert friends(client) == [AccountView(account_id=expected.account_id, username=expected.username)]
-            assert inbox(client) == FriendRequestInbox(incoming=[], sent=[])
+            assert friends(client) == [FriendView(account_id=expected.account_id, username=expected.username,
+                                                  online=False, invitable_group_ids=[])]
+            mailbox = inbox(client)
+            assert mailbox.incoming == []
+            assert [item.status for item in mailbox.sent] == ([] if client in (recipient, recipient_other) else ["accepted"])
             assert discover(client, expected.username)[0].relationship == "friend"
             assert send(client, expected.account_id).relationship == "friend"
         with Session(engine) as db:
             assert db.scalar(select(func.count()).select_from(FriendRequest)) == 1
             assert db.scalar(select(func.count()).select_from(Friendship)) == 1
+
+
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
+def test_friend_invite_eligibility_and_presence_lease(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    with (TestClient(app, base_url=ORIGIN) as alice, TestClient(app, base_url=ORIGIN) as bob,
+          TestClient(app, base_url=ORIGIN) as bob_other, TestClient(app, base_url=ORIGIN) as outsider):
+        alice_device = sign_in(alice, "presence-alice", signup=True)
+        bob_device = sign_in(bob, "presence-bob", signup=True)
+        other_device = sign_in(bob_other, "presence-bob")
+        _ = sign_in(outsider, "presence-outsider", signup=True)
+        bob_account, = discover(alice, "presence-bob")
+        alice_account, = discover(bob, "presence-alice")
+        group = "/api/groups/friend-eligible"
+        assert alice.put(group, headers=HEADERS, json={
+            "group_name": "Friend eligible", "policy": "equal-member",
+            "founder_leaf_public_key": encode_binary(X25519PrivateKey.generate().public_key().public_bytes_raw()),
+        }).status_code == 200
+        path = f"{group}/invitations/friends/{bob_account.account_id}"
+        legacy = "/api/groups/friend-legacy/invitations"
+        seed_legacy_group("friend-legacy", alice_device, "Legacy")
+        assert alice.post(path, headers=HEADERS).status_code == 403
+        _ = send(alice, bob_account.account_id)
+        assert alice.post(path, headers=HEADERS).status_code == 403
+        assert decide(bob_other, inbox(bob).incoming[0].request_id, "accept") == 204
+        assert friends(alice)[0].invitable_group_ids == ["friend-eligible"]
+        assert friends(bob)[0].invitable_group_ids == []
+        assert bob.post(f"{group}/invitations/friends/{alice_account.account_id}", headers=HEADERS).status_code == 403
+        assert alice.post(f"{legacy}/friends/{bob_account.account_id}", headers=HEADERS).status_code == 403
+        assert alice.post(path).status_code == 403
+        result = alice.post(path, headers=HEADERS)
+        assert result.status_code == 201, result.text
+        assert alice.post(path, headers=HEADERS).json() == result.json()
+        assert friends(alice)[0].invitable_group_ids == []
+        assert alice.post(legacy, headers=HEADERS, json={"invitee_user_id": bob_device}).status_code == 201
+
+        clock = [datetime.now(UTC)]
+        monkeypatch.setattr(people, "now", lambda: clock[0])
+        first_socket, second_socket = uuid4(), uuid4()
+        with Session(engine) as db, db.begin():
+            sessions = {session.device_id: session for session in db.scalars(select(BrowserSession))}
+            assert browser_presence.connect(db, sessions[bob_device], first_socket, clock[0])
+            assert browser_presence.connect(db, sessions[other_device], second_socket, clock[0])
+        assert friends(alice)[0].online
+        assert friends(outsider) == []
+        assert "online" not in outsider.get(DISCOVER, params={"q": "presence-bob"}).json()[0]
+        with Session(engine) as db, db.begin():
+            browser_presence.disconnect(db, bob_device, first_socket, clock[0])
+        assert friends(alice)[0].online
+        clock[0] += timedelta(seconds=2 * browser_presence.HEARTBEAT_SECONDS + 6)
+        assert not friends(alice)[0].online
+        with Session(engine) as db, db.begin():
+            session = db.scalars(select(BrowserSession).where(BrowserSession.device_id == other_device)).one()
+            assert browser_presence.connect(db, session, uuid4(), clock[0])
+        assert friends(alice)[0].online

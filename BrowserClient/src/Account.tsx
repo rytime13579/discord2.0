@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { GroupChatPanel } from "./GroupChatPanel";
-import { People } from "./People";
 import {
   authenticate, BrowserAuthError, enrollBrowser, getSession, renewSession, signOut,
 } from "./chat/browserAuth";
@@ -76,7 +75,6 @@ export function Account() {
             <button disabled={busy} onClick={() => void perform(async () => setSession(await renewSession()))}>Renew session</button>
             <button disabled={busy} onClick={() => void leave()}>Sign out</button>
           </div>
-          <People key={"people/" + session.device_id} deviceId={session.device_id} sessionEnded={clearSession} />
           <GroupChatPanel key={session.device_id} session={session} sessionEnded={clearSession} />
         </>
       ) : (

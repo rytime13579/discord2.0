@@ -4,7 +4,9 @@ const initialDelay = 250;
 const maxDelay = 5_000;
 const idleTimeout = 40_000;
 
-export function connectLiveUpdates(deviceId: string, sync: () => void, sessionEnded: () => void): () => void {
+export function connectLiveUpdates(
+  deviceId: string, sync: () => void, sessionEnded: () => void, refreshPresence: () => void,
+): () => void {
   let stopped = false;
   let checking = false;
   let socket: WebSocket | undefined;
@@ -54,6 +56,8 @@ export function connectLiveUpdates(deviceId: string, sync: () => void, sessionEn
       if (data === "sync") {
         delay = initialDelay;
         sync();
+      } else if (data === "heartbeat") {
+        refreshPresence();
       }
     };
     connection.onclose = () => {

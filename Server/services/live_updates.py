@@ -14,7 +14,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from ..core.config import get_settings
-from ..models import BrowserDevice, EpochMember, GroupEpoch
+from ..models import BrowserDevice, EpochMember, Friendship, GroupEpoch
+from ..models.friendship import friend_account_id
 
 CHANNEL = "browser_chat_updates"
 logger = logging.getLogger(__name__)
@@ -37,6 +38,13 @@ def notify(db: Session, topics: Iterable[str]) -> None:
 
 def notify_devices(db: Session, *device_ids: str) -> None:
     notify(db, (device_topic(device_id) for device_id in device_ids))
+
+
+def notify_friends(db: Session, account_id: UUID) -> None:
+    friends = db.scalars(select(friend_account_id(account_id)).where(
+        (Friendship.account_low == account_id) | (Friendship.account_high == account_id),
+    ))
+    notify(db, (account_topic(friend) for friend in friends))
 
 
 def notify_group(db: Session, group_id: str, epoch: int) -> None:

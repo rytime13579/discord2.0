@@ -1,10 +1,13 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Devices } from "./Devices";
+import { BrowserAuthError } from "./chat/browserAuth";
+import type { BrowserSession } from "./chat/browserAuth";
+import type { ChatView, Invitation } from "./chat/groupChat";
 import {
   decideFriendRequest, discoverUsers, listFriendRequests, listFriends, sendFriendRequest,
 } from "./chat/people";
-import type { DiscoveryResult, FriendRequestInbox, Person } from "./chat/people";
+import type { DiscoveryResult, Friend, FriendRequestInbox } from "./chat/people";
 
 const relationshipLabels = {
   sent: "Request pending",
@@ -12,22 +15,99 @@ const relationshipLabels = {
   friend: "Already friends",
 };
 
-export function People({ deviceId, sessionEnded }: { deviceId: string | null; sessionEnded: () => void }) {
-  const [query, setQuery] = useState("");
+const friendFilters = { all: "All friends", online: "Online", offline: "Offline" } as const;
+const requestStatus = { pending: "Request pending", accepted: "Request accepted", declined: "Request declined" };
+const invitationStatus = {
+  pending: "Invitation pending",
+  accepted: "Accepted, awaiting enrollment",
+  claimed: "Accepted, awaiting enrollment",
+  completed: "Enrollment complete",
+  expired: "Invitation expired",
+  declined: "Invitation declined",
+};
+
+type InvitationAction = "accept" | "decline" | "enroll";
+type Report = (message: string) => void;
+
+interface PeopleProps {
+  session: BrowserSession;
+  sessionEnded: () => void;
+  view: ChatView;
+  update: number;
+  chatBusy: boolean;
+  invite: (groupId: string, accountId: string, report: Report) => Promise<boolean>;
+  actOnInvitation: (action: InvitationAction, item: Invitation, report: Report) => Promise<boolean>;
+}
+
+function InvitationRows({ items, outgoing, chatBusy, session, view, act }: {
+  items: Invitation[];
+  outgoing: boolean;
+  chatBusy: boolean;
+  session: BrowserSession;
+  view: ChatView;
+  act: (action: InvitationAction, item: Invitation) => void;
+}) {
+  if (!items.length) return <p>{outgoing ? "No sent group invitations." : "No group invitations received."}</p>;
+  return (
+    <ul className="people-list" aria-label={outgoing ? "Sent group invitations" : "Incoming group invitations"}>
+      {items.map((item) => {
+        const username = outgoing ? item.invitee_username : item.inviter_username;
+        const device = outgoing ? item.invitee_user_id : item.inviter_user_id;
+        const canDecide = !outgoing && item.status === "pending"
+          && !view.groups.some((group) => group.id === item.group_id && group.epoch !== null);
+        const canEnroll = outgoing && item.inviter_user_id === session.device_id
+          && (item.status === "accepted" || item.status === "claimed");
+        return (
+          <li key={item.invitation_id}>
+            <div>
+              <strong>{item.group_name}</strong>
+              <div>{outgoing ? "To " : "From "}{username ? "@" + username : device}</div>
+              <span className="people-state">{invitationStatus[item.status]}</span>
+            </div>
+            {canDecide && (
+              <div className="actions">
+                <button type="button" disabled={chatBusy} onClick={() => act("accept", item)}>Accept invitation</button>
+                <button type="button" disabled={chatBusy} onClick={() => act("decline", item)}>Decline invitation</button>
+              </div>
+            )}
+            {canEnroll && <button type="button" disabled={chatBusy} onClick={() => act("enroll", item)}>Enroll device</button>}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+export function People({ session, sessionEnded, view, update, chatBusy, invite, actOnInvitation }: PeopleProps) {
   const [results, setResults] = useState<DiscoveryResult[]>();
-  const [friends, setFriends] = useState<Person[]>();
-  const [inbox, setInbox] = useState<FriendRequestInbox>();
-  const [pending, setPending] = useState<string | null>("refresh");
+  const [relationships, setRelationships] = useState<{ friends: Friend[]; inbox: FriendRequestInbox }>();
+  const [pending, setPending] = useState<string | null>(null);
   const [searchError, setSearchError] = useState("");
   const [peopleError, setPeopleError] = useState("");
+  const [inviteError, setInviteError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [filter, setFilter] = useState<keyof typeof friendFilters>("all");
+  const [inviteeId, setInviteeId] = useState<string>();
+  const inviteDialog = useRef<HTMLDialogElement>(null);
+  const latestLoad = useRef(0);
 
-  async function loadRelationships() {
-    const [nextFriends, nextInbox] = await Promise.all([listFriends(), listFriendRequests()]);
-    setFriends(nextFriends);
-    setInbox(nextInbox);
-  }
+  const loadRelationships = useCallback(async () => {
+    const generation = ++latestLoad.current;
+    const [friends, inbox] = await Promise.all([listFriends(), listFriendRequests()]);
+    if (latestLoad.current === generation) setRelationships({ friends, inbox });
+  }, []);
 
-  async function perform(action: string, task: () => Promise<void>, report: (error: string) => void = setPeopleError) {
+  const reportLoadError = useCallback((problem: unknown) => {
+    // A background read can use the previous cookie during renewal. The live connection checks the current session.
+    if (problem instanceof BrowserAuthError && problem.status === 401) return;
+    setPeopleError(problem instanceof Error ? problem.message : "Could not reach the chat server.");
+  }, []);
+
+  useEffect(() => {
+    void loadRelationships().catch(reportLoadError);
+  }, [loadRelationships, reportLoadError, update]);
+
+  async function perform(action: string, task: () => Promise<void>, report: Report = setPeopleError) {
     setPending(action);
     report("");
     try {
@@ -39,22 +119,14 @@ export function People({ deviceId, sessionEnded }: { deviceId: string | null; se
     }
   }
 
-  useEffect(() => {
-    void perform("refresh", loadRelationships);
-  }, []);
-
   function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (pending !== null) return;
     const term = String(new FormData(event.currentTarget).get("username")).trim();
-    setQuery(term);
     setResults(undefined);
     if (term) void perform("search", async () => {
-      const matches = await discoverUsers(term);
-      if (matches.some((person) => person.relationship === "incoming")) {
-        setInbox(await listFriendRequests());
-      }
-      setResults(matches);
+      setResults(await discoverUsers(term));
+      await loadRelationships();
     }, setSearchError);
     else setSearchError("");
   }
@@ -71,29 +143,66 @@ export function People({ deviceId, sessionEnded }: { deviceId: string | null; se
     return perform(requestId, async () => {
       await decideFriendRequest(requestId, decision);
       await loadRelationships();
-      if (query) await refreshSearch();
     });
   }
 
-  async function refreshSearch() {
-    setSearchError("");
-    try {
-      setResults(await discoverUsers(query));
-    } catch (problem) {
-      setSearchError(problem instanceof Error ? problem.message : "Could not refresh the search results.");
+  const friends = relationships?.friends;
+  const inbox = relationships?.inbox;
+  const visibleFriends = friends?.filter((friend) => filter === "all" || friend.online === (filter === "online"));
+
+  function relationship(person: DiscoveryResult): DiscoveryResult["relationship"] {
+    if (!inbox || !friends) return person.relationship;
+    if (friends.some((friend) => friend.account_id === person.account_id)) return "friend";
+    if (inbox.incoming.some(({ account }) => account.account_id === person.account_id)) return "incoming";
+    if (inbox.sent.some(({ account, status }) => status === "pending" && account.account_id === person.account_id)) return "sent";
+    return "none";
+  }
+
+  function eligibleGroups(friend: Friend) {
+    return view.groups.filter((group) => group.canManage && friend.invitable_group_ids.includes(group.id));
+  }
+
+  const invitee = friends?.find((friend) => friend.account_id === inviteeId);
+  const choices = invitee ? eligibleGroups(invitee) : [];
+  const incoming = view.invitations.filter((item) => item.inviter_user_id !== session.device_id
+    && (item.invitee_account_id ? item.invitee_account_id === session.account_id : item.invitee_user_id === session.device_id));
+  const outgoing = view.invitations.filter((item) => item.inviter_user_id === session.device_id
+    || (item.inviter_account_id && item.inviter_account_id === session.account_id && item.invitee_account_id !== session.account_id));
+
+  function openInvite(friend: Friend) {
+    setInviteeId(friend.account_id);
+    setInviteError("");
+    setNotice("");
+    inviteDialog.current?.showModal();
+  }
+
+  async function submitInvite(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const groupId = new FormData(event.currentTarget).get("group");
+    const group = choices.find((choice) => choice.id === groupId);
+    if (!group || !invitee) return;
+    setInviteError("");
+    if (await invite(group.id, invitee.account_id, setInviteError)) {
+      setNotice("Invitation to " + group.name + " sent to @" + invitee.username + ".");
+      inviteDialog.current?.close();
     }
+  }
+
+  function act(action: InvitationAction, item: Invitation) {
+    setPeopleError("");
+    void actOnInvitation(action, item, setPeopleError);
   }
 
   return (
     <section className="people" aria-labelledby="people-heading">
       <div className="people-heading">
         <h2 id="people-heading">People</h2>
-        <button type="button" disabled={pending !== null} onClick={() => void perform("refresh", async () => {
-          await loadRelationships();
-          if (query) await refreshSearch();
-        })}>{pending === "refresh" ? "Refreshing people…" : "Refresh people"}</button>
+        <button type="button" disabled={pending !== null} onClick={() => void perform("refresh", loadRelationships)}>
+          {pending === "refresh" ? "Refreshing people…" : "Refresh people"}
+        </button>
       </div>
       {peopleError && <p role="alert">{peopleError}</p>}
+      {notice && <p role="status">{notice}</p>}
       <div className="people-columns">
         <div>
           <section aria-labelledby="discover-heading" className="people-panel" aria-busy={pending === "search"}>
@@ -106,30 +215,53 @@ export function People({ deviceId, sessionEnded }: { deviceId: string | null; se
             {results?.length === 0 && <p>No matching usernames were found.</p>}
             {Boolean(results?.length) && (
               <ul className="people-list" aria-label="Search results">
-                {results?.map((person) => (
-                  <li key={person.account_id}>
-                    <strong>@{person.username}</strong>
-                    {person.relationship === "none" ? (
-                      <button type="button" disabled={pending !== null} onClick={() => void send(person)}>
-                        {pending === person.account_id ? "Sending…" : "Send request"}
-                      </button>
-                    ) : person.relationship === "incoming" ? (
-                      <a href="#friend-inbox">{relationshipLabels.incoming}</a>
-                    ) : (
-                      <span className="people-state">{relationshipLabels[person.relationship]}</span>
-                    )}
-                  </li>
-                ))}
+                {results?.map((person) => {
+                  const state = relationship(person);
+                  return (
+                    <li key={person.account_id}>
+                      <strong>@{person.username}</strong>
+                      {state === "none" ? (
+                        <button type="button" disabled={pending !== null} onClick={() => void send(person)}>
+                          {pending === person.account_id ? "Sending…" : "Send request"}
+                        </button>
+                      ) : state === "incoming" ? (
+                        <a href="#friend-inbox">{relationshipLabels.incoming}</a>
+                      ) : <span className="people-state">{relationshipLabels[state]}</span>}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </section>
           <section aria-labelledby="friends-heading" className="people-panel" aria-busy={pending === "refresh"}>
             <h3 id="friends-heading">Friends</h3>
-            {friends === undefined && pending === "refresh" && <p>Loading friends…</p>}
+            {friends === undefined && !peopleError && <p>Loading friends…</p>}
             {friends?.length === 0 && <p>No friends yet.</p>}
             {Boolean(friends?.length) && (
+              <div className="actions" role="group" aria-label="Filter friends">
+                {(Object.keys(friendFilters) as (keyof typeof friendFilters)[]).map((value) => (
+                  <button key={value} type="button" aria-pressed={filter === value} onClick={() => setFilter(value)}>
+                    {friendFilters[value]}
+                  </button>
+                ))}
+              </div>
+            )}
+            {Boolean(friends?.length) && visibleFriends?.length === 0 && <p>No friends match this filter.</p>}
+            {Boolean(visibleFriends?.length) && (
               <ul className="people-list" aria-label="Friends">
-                {friends?.map((friend) => <li key={friend.account_id}><strong>@{friend.username}</strong></li>)}
+                {visibleFriends?.map((friend) => (
+                  <li key={friend.account_id}>
+                    <div>
+                      <strong>@{friend.username}</strong>
+                      <span className="people-state friend-presence" data-online={friend.online}>
+                        {friend.online ? "Online" : "Offline"}
+                      </span>
+                    </div>
+                    {eligibleGroups(friend).length > 0 && (
+                      <button type="button" disabled={chatBusy} onClick={() => openInvite(friend)}>Invite to group</button>
+                    )}
+                  </li>
+                ))}
               </ul>
             )}
           </section>
@@ -139,7 +271,7 @@ export function People({ deviceId, sessionEnded }: { deviceId: string | null; se
             aria-busy={pending === "refresh"}>
             <h3 id="inbox-heading">Inbox</h3>
             <h4>Friend requests</h4>
-            {inbox === undefined && pending === "refresh" && <p>Loading friend requests…</p>}
+            {inbox === undefined && !peopleError && <p>Loading friend requests…</p>}
             {inbox?.incoming.length === 0 && <p>No pending friend requests.</p>}
             {Boolean(inbox?.incoming.length) && (
               <ul className="people-list" aria-label="Incoming friend requests">
@@ -149,25 +281,42 @@ export function People({ deviceId, sessionEnded }: { deviceId: string | null; se
                     <div className="actions">
                       <button type="button" disabled={pending !== null} onClick={() => void decide(request_id, "accept")}>Accept</button>
                       <button type="button" disabled={pending !== null} onClick={() => void decide(request_id, "decline")}>Decline</button>
-                      {pending === request_id && <span>Saving…</span>}
                     </div>
                   </li>
                 ))}
               </ul>
             )}
+            <h4>Group invitations</h4>
+            <InvitationRows items={incoming} outgoing={false} {...{ chatBusy, session, view, act }} />
             <h4>Sent</h4>
-            {inbox?.sent.length === 0 && <p>No sent friend requests.</p>}
-            {Boolean(inbox?.sent.length) && (
-              <ul className="people-list" aria-label="Sent friend requests">
-                {inbox?.sent.map(({ request_id, account }) => (
-                  <li key={request_id}><strong>@{account.username}</strong><span className="people-state">Request pending</span></li>
-                ))}
-              </ul>
-            )}
+            <ul className="people-list" aria-label="Sent friend requests">
+              {inbox?.sent.map(({ request_id, account, status }) => (
+                <li key={request_id}><strong>@{account.username}</strong><span className="people-state">{requestStatus[status]}</span></li>
+              ))}
+            </ul>
+            <InvitationRows items={outgoing} outgoing {...{ chatBusy, session, view, act }} />
           </section>
         </div>
       </div>
-      <Devices deviceId={deviceId} sessionEnded={sessionEnded} />
+      <dialog ref={inviteDialog} aria-labelledby="friend-invite-title" onClose={() => setInviteeId(undefined)}>
+        <h3 id="friend-invite-title">Invite to group</h3>
+        {invitee && <p>Invite @{invitee.username}</p>}
+        {inviteError && <p role="alert">{inviteError}</p>}
+        {choices.length === 0 && <p>No eligible groups.</p>}
+        <form onSubmit={(event) => void submitInvite(event)}>
+          {choices.length > 0 && (
+            <label>Group to invite to <select key={inviteeId} name="group" required defaultValue="">
+              <option value="" disabled>Select a group</option>
+              {choices.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}
+            </select></label>
+          )}
+          <div className="actions">
+            {choices.length > 0 && <button disabled={chatBusy}>Send invitation</button>}
+            <button type="button" onClick={() => inviteDialog.current?.close()}>Cancel</button>
+          </div>
+        </form>
+      </dialog>
+      <Devices deviceId={session.device_id} sessionEnded={sessionEnded} />
     </section>
   );
 }

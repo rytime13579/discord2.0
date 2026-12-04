@@ -16,6 +16,11 @@ class DiscoveryResult(AccountView):
     relationship: Relationship
 
 
+class FriendView(AccountView):
+    online: bool
+    invitable_group_ids: list[str]
+
+
 class FriendRequestCreate(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     recipient_id: UUID
@@ -30,6 +35,7 @@ class PendingFriendRequest(BaseModel):
     request_id: UUID
     account: AccountView
     created_at: datetime
+    status: Literal["pending", "accepted", "declined"]
 
 
 class FriendRequestInbox(BaseModel):

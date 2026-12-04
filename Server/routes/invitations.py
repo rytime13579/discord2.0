@@ -54,6 +54,23 @@ def create(
         return details
 
 
+@router.post(
+    "/groups/{group_id}/invitations/friends/{account_id}", status_code=201,
+    summary="Invite an accepted friend to an equal-member group", response_model_exclude_none=True,
+    responses={200: {"model": InvitationResponse}, 403: {}, 404: {}, 409: {}, 429: {}},
+)
+def invite_friend(group_id: GroupId, account_id: UUID, caller: Caller, db: Database, response: Response) -> InvitationResponse:
+    if not caller.is_browser:
+        raise HTTPException(403, "An enrolled browser is required to invite a friend")
+    with invitation_errors():
+        details, created = invitation.create(
+            db, group_id, caller.user_id, InvitationCreateRequest(invitee_account_id=account_id), friend_only=True,
+        )
+        if not created:
+            response.status_code = 200
+        return details
+
+
 @router.get("/invitations", summary="List your invitations", response_model_exclude_none=True, responses=FORBIDDEN)
 def list_for(
     caller: Caller, db: Database, direction: InvitationDirection | None = None,

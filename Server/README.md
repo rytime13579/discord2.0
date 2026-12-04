@@ -19,10 +19,11 @@ The People routes use the browser session cookie. Writes require the configured 
 | Endpoint | Contract |
 | --- | --- |
 | `GET /api/browser/discover?q=...` | Returns up to 25 matching accounts as `{account_id, username, relationship}`, excluding the caller. Search trims and lowercases like sign-in, accepts a leading `@`, and matches username fragments literally. Relationships are `none`, `sent`, `incoming`, and `friend`. |
-| `GET /api/browser/friends` | Returns mutual friends as `{account_id, username}`. |
-| `GET /api/browser/friend-requests` | Returns `incoming` and `sent` arrays of pending requests. Each row has `request_id`, `created_at`, and the other party's `account`. |
+| `GET /api/browser/friends` | Returns accepted friends as `{account_id, username, online, invitable_group_ids}`. Online means at least one unrevoked device has an authenticated, unexpired WebSocket lease. Eligible groups use equal-member policy and require the acting device to be a current member. |
+| `GET /api/browser/friend-requests` | Returns pending `incoming` requests and `sent` requests with their status. Each row has `request_id`, `created_at`, `status`, and the other party's `account`. |
 | `POST /api/browser/friend-requests` | Takes `{recipient_id}` and returns the recipient in discovery format. Repeated sends report `sent`, crossed sends report `incoming`, and sends to a friend report `friend`. A crossed send leaves the original request for the recipient to decide. |
 | `PUT /api/browser/friend-requests/{request_id}/decision` | Takes `{decision: "accept"}` or `{decision: "decline"}`. The recipient can decide from any signed-in device. The same decision returns `204` on retry. A conflicting decision returns `409`. A non-recipient or unknown request returns `404`. A decline allows a new request. |
+| `POST /api/groups/{group_id}/invitations/friends/{account_id}` | Creates an account-addressed invitation from an enrolled browser for an accepted friend. The browser must be an active member of the equal-member group. A friend with an active device already in the group is ineligible. |
 | `GET /api/browser/devices` | Adds nullable `browser_name`, `os_name`, and `label` to each device. Verified enrollment records recognizable browser and OS names from its user agent. |
 | `PATCH /api/browser/devices/{device_id}` | Takes `{label}` and returns the updated device. An enrolled session may name its account's active devices. Labels are trimmed and limited to 64 characters. An empty string or `null` clears the label. |
 

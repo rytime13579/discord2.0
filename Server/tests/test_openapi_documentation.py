@@ -37,6 +37,7 @@ def test_swagger_and_openapi_contract() -> None:
     }
     invitations = {
         (group + "/invitations", "post"): ("201", {200, 403, 404, 409, 422, 429}),
+        (group + "/invitations/friends/{account_id}", "post"): ("201", {200, 403, 404, 409, 422, 429}),
         ("/api/invitations", "get"): ("200", {403, 422}),
         ("/api/invitations/{invitation_id}", "get"): ("200", {403, 404, 422}),
         ("/api/invitations/{invitation_id}/decision", "put"): ("200", {403, 404, 409, 422}),

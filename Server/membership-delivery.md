@@ -106,5 +106,27 @@ again, and only after a newer epoch has been applied. Recovery allocates
 a fresh ID and links it to the closed attempt. The visible history shows
 the newest linked attempt once.
 
-SQLite upgrades to schema version 6 on open. The server uses the existing
-archive and membership tables. This milestone is headless.
+SQLite upgrades to schema version 6 on open.
+
+## Browser delivery retention
+
+Browser-founded publications include the founder's copy of the signed Commit
+and the count of messages the founder drained. PostgreSQL checks the count under
+the lock used for uploads. `GET /api/groups/{group_id}/epochs/{epoch}/messages`
+returns the accepted count and the ordered encrypted envelopes in a single
+snapshot. Access follows the requested epoch's roster. A removed member can
+finish its last entitled epoch and gets an empty removal payload for the
+transition. A newly enrolled device begins at its Welcome.
+
+Each device acknowledges its membership deliveries in epoch order after
+persisting its updated state in IndexedDB. The closing delivery records which
+devices have advanced. The prior epoch's recorded roster determines who must
+acknowledge, including the founder. The server prunes the batch's envelopes and
+Commit payloads after all eligible members have acknowledged. It keeps IDs,
+ordering metadata, and digests so exact upload and publication retries still
+succeed. A pruned batch returns HTTP 410 to an entitled caller.
+
+Sign-out and session expiry leave retention eligibility intact. Explicit
+revocation releases the device's obligations and pauses uploads until a
+founder-issued Remove Commit excludes the device. The archive's retention
+policy leaves personal history in the client's local database.

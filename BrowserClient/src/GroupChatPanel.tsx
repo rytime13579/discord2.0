@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { GroupChat } from "./chat/groupChat";
 import type { ChatView } from "./chat/groupChat";
@@ -10,6 +10,7 @@ export function GroupChatPanel({ session }: { session: BrowserSession }) {
   const [selected, select] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const actionRunning = useRef(false);
 
   useEffect(() => {
     let mounted = true;
@@ -24,8 +25,34 @@ export function GroupChatPanel({ session }: { session: BrowserSession }) {
     return () => { mounted = false; };
   }, [session]);
 
-  async function perform(action: (service: GroupChat) => Promise<void>) {
+  useEffect(() => {
     if (!chat) return;
+    let mounted = true;
+    let syncing = false;
+    async function refresh() {
+      if (!chat || syncing || actionRunning.current) return;
+      syncing = true;
+      try {
+        const next = await chat.sync();
+        if (mounted) setView(next);
+      } catch {
+        // The next reconnect or explicit sync retries durable work.
+      } finally {
+        syncing = false;
+      }
+    }
+    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 5_000);
+    window.addEventListener("online", refresh);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+      window.removeEventListener("online", refresh);
+    };
+  }, [chat]);
+
+  async function perform(action: (service: GroupChat) => Promise<void>) {
+    if (!chat || actionRunning.current) return;
+    actionRunning.current = true;
     setBusy(true);
     setError("");
     try {
@@ -34,6 +61,7 @@ export function GroupChatPanel({ session }: { session: BrowserSession }) {
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "The chat request failed.");
     } finally {
+      actionRunning.current = false;
       setBusy(false);
     }
   }

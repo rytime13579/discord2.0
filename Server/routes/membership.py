@@ -3,8 +3,9 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Response
 from sqlalchemy import select
 
-from ..models import ChatGroup, GroupInvitation, MembershipDelivery
+from ..models import BrowserDevice, ChatGroup, GroupInvitation, MembershipDelivery
 from ..schemas.membership_delivery import MembershipInboxItem
+from ..services.delivery_retention import compact_delivery, device_is_revoked, lock_revocation, prune
 from .groups import Caller, Database
 
 router = APIRouter(
@@ -13,7 +14,7 @@ router = APIRouter(
 )
 
 
-@router.get("")
+@router.get("", responses={403: {"description": "The authenticated device was revoked"}})
 def inbox(caller: Caller, db: Database) -> list[MembershipInboxItem]:
     query = (
         select(MembershipDelivery, ChatGroup, GroupInvitation.package_id)
@@ -23,6 +24,9 @@ def inbox(caller: Caller, db: Database) -> list[MembershipInboxItem]:
         .order_by(MembershipDelivery.group_id, MembershipDelivery.epoch, MembershipDelivery.delivery_id)
     )
     with db.begin():
+        lock_revocation(db)
+        if device_is_revoked(db, caller.user_id):
+            raise HTTPException(403, "Device is revoked")
         return [
             MembershipInboxItem.model_validate({
                 "delivery_id": item.delivery_id, "group_id": item.group_id, "group_name": group.group_name,
@@ -37,15 +41,34 @@ def inbox(caller: Caller, db: Database) -> list[MembershipInboxItem]:
 
 @router.put(
     "/{delivery_id}/ack", status_code=204,
-    responses={404: {"description": "Membership delivery unavailable"}},
+    responses={404: {"description": "Membership delivery unavailable"},
+               409: {"description": "An earlier delivery still needs acknowledgment"}},
 )
 def acknowledge(delivery_id: UUID, caller: Caller, db: Database) -> Response:
     with db.begin():
-        delivery = db.scalar(select(MembershipDelivery).where(
+        lock_revocation(db)
+        group_id = db.scalar(select(MembershipDelivery.group_id).where(
             MembershipDelivery.delivery_id == delivery_id,
             MembershipDelivery.recipient_user_id == caller.user_id,
-        ).with_for_update())
-        if delivery is None:
+        ))
+        if group_id is None or device_is_revoked(db, caller.user_id):
             raise HTTPException(404, "Membership delivery unavailable")
-        delivery.acknowledged = True
+        group = db.get_one(ChatGroup, group_id, with_for_update=True)
+        delivery = db.get_one(MembershipDelivery, delivery_id)
+        if not delivery.acknowledged:
+            browser_group = db.get(BrowserDevice, group.founder_user_id) is not None
+            if browser_group:
+                earlier = db.scalar(select(MembershipDelivery.delivery_id).where(
+                    MembershipDelivery.group_id == group_id,
+                    MembershipDelivery.recipient_user_id == caller.user_id,
+                    MembershipDelivery.epoch < delivery.epoch, ~MembershipDelivery.acknowledged,
+                ).limit(1))
+                if earlier is not None:
+                    raise HTTPException(409, "Acknowledge earlier membership deliveries first")
+            delivery.acknowledged = True
+            if browser_group:
+                if delivery.kind == "welcome":
+                    compact_delivery(delivery)
+                else:
+                    prune(db, group, delivery.epoch)
     return Response(status_code=204)

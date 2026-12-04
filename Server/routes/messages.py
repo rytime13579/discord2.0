@@ -5,13 +5,14 @@ from uuid import UUID
 
 from fastapi import APIRouter, Body, HTTPException, Path, Query
 
+from ..schemas.archive_batch import ArchiveBatch
 from ..schemas.archive_receipt import ArchiveReceipt
 from ..schemas.archive_status import ArchiveStatus
 from ..schemas.archived_message_response import ArchivedMessageResponse
 from ..schemas.encrypted_message_upload import EncryptedMessageUpload
 from ..schemas.transcript_entry import TranscriptEntry
 from ..services import archive
-from .groups import Caller, Database, GroupId, group_errors
+from .groups import Caller, Database, Epoch, GroupId, group_errors
 
 router = APIRouter(tags=["Messages"], responses={401: {"description": "Missing or invalid bearer token"}})
 Index = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -33,6 +34,18 @@ def archive_errors() -> Generator[None, None, None]:
             raise HTTPException(409, "The message epoch has closed", headers={"X-Archive-Rejection": "epoch-closed"}) from None
         except archive.ArchiveNotFound as exc:
             raise HTTPException(404, str(exc)) from exc
+        except archive.ArchivePruned as exc:
+            raise HTTPException(410, str(exc)) from exc
+
+
+@router.get(
+    "/{group_id}/epochs/{epoch}/messages", summary="Read an enrolled device's epoch batch",
+    responses={403: {"description": "Caller lacks membership in this epoch"},
+               404: {"description": "Unknown group"}, 410: {"description": "Acknowledged batch was pruned"}},
+)
+def batch(group_id: GroupId, epoch: Epoch, caller: Caller, db: Database) -> ArchiveBatch:
+    with archive_errors():
+        return archive.batch(db, group_id, caller.user_id, epoch)
 
 
 @router.put("/{group_id}/messages/{message_ref}", summary="Archive an encrypted message",

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 PYTEST = (sys.executable, "-m", "pytest", "-q", "-ra")
 LOCAL_SUITES = ("tests", "Client/tests", "SecurityPY/tests")
 DATABASE_SUITES = ("Server/tests",)
-BROWSER_AUTH_SUITE = (sys.executable, "-m", "BrowserClient.tests.serve_auth")
+BROWSER_INTEGRATION_SUITE = (sys.executable, "-m", "BrowserClient.tests.serve_auth")
 
 
 def check(label: str, command: Sequence[str], env: Mapping[str, str], *, cwd: Path = ROOT) -> bool:
@@ -87,7 +87,7 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
                             SERVER_MIGRATION_TEST_URL=f"{app_url}/chat_demo_migration_test")
             passed = all([
                 check("Server tests with PostgreSQL", [*PYTEST, *DATABASE_SUITES], live_env),
-                check("BrowserClient authentication with PostgreSQL", BROWSER_AUTH_SUITE, live_env),
+                check("BrowserClient integration with PostgreSQL", BROWSER_INTEGRATION_SUITE, live_env),
             ])
         finally:
             if started:
@@ -97,7 +97,7 @@ def run_database_suites(env: Mapping[str, str]) -> bool:
                     print(f"Cleanup failed for the test project {project}: {error}", file=sys.stderr, flush=True)
                     cleaned = False
         if blocked:
-            print("BLOCKED: BrowserClient authentication tests require the PostgreSQL test database.", file=sys.stderr)
+            print("BLOCKED: BrowserClient integration tests require the PostgreSQL test database.", file=sys.stderr)
             _ = check("Server tests without PostgreSQL", [*PYTEST, *DATABASE_SUITES], env)
         return passed and cleaned
 

@@ -108,7 +108,7 @@ def test_database_readiness_and_cleanup(
         return ""
 
     def check(_label: str, command: Sequence[str], env: Mapping[str, str]) -> bool:
-        if tuple(command) == runner.BROWSER_AUTH_SUITE:
+        if tuple(command) == runner.BROWSER_INTEGRATION_SUITE:
             assert env["RUN_POSTGRES_TESTS"] == "1"
             assert env["SERVER_MIGRATION_TEST_URL"].endswith("@127.0.0.1:45123/chat_demo_migration_test")
             phases.append("browser")

@@ -5,10 +5,11 @@ from uuid import uuid4
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 from sqlalchemy import Engine, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from Client.membership.membership_codec import encode_welcome
+from Client.membership.membership_codec import encode_commit, encode_welcome
 from SecurityPY import ClientSecurity, TrustedIdentity
 from Server.core import dependencies
 from Server.core.config import get_settings
@@ -19,6 +20,7 @@ from Server.routes import browser_auth as routes
 from Server.routes.registrations import PeerRateLimit
 from Server.schemas.browser_identity import BrowserSessionView
 from Server.schemas.invitation_response import InvitationResponse
+from Server.schemas.membership_delivery import MembershipInboxItem
 from Server.schemas.public_key_package import PublicKeyPackagePayload, decode_binary, encode_binary
 from Server.services.browser_auth import COOKIE
 
@@ -202,11 +204,15 @@ def test_same_account_devices_have_distinct_packages_leaves_and_delivery(engine:
         joined = peer.join_group(add.welcome, invitation_package.private_package, TrustedIdentity(alice.encode(), founder.signing_public_key))
         assert add.state.own_leaf_index == 0 and joined.own_leaf_index == 1
         delivery_id = str(uuid4())
+        founder_delivery_id = str(uuid4())
         publish_epoch = first.put(group + "/epochs/1", headers=HEADERS, json={
-            "member_user_ids": [alice, bob], "invitation_id": invitation_id,
+            "member_user_ids": [alice, bob], "invitation_id": invitation_id, "previous_message_count": 0,
             "membership": {"leaf_user_ids": [alice, bob], "deliveries": [{
                 "delivery_id": delivery_id, "kind": "welcome", "recipient_user_id": bob,
                 "payload": encode_binary(encode_welcome(add.welcome)),
+            }, {
+                "delivery_id": founder_delivery_id, "kind": "commit", "recipient_user_id": alice,
+                "payload": encode_binary(encode_commit(add.commit)),
             }]},
         })
         assert publish_epoch.status_code == 200, publish_epoch.text
@@ -214,8 +220,13 @@ def test_same_account_devices_have_distinct_packages_leaves_and_delivery(engine:
             assert set(db.scalars(select(EpochMember.user_id).where(EpochMember.epoch == 1))) == {alice, bob}
         inbox = "/api/membership-inbox"
         pending = second.get(inbox)
+        founder_pending = first.get(inbox)
         assert pending.status_code == 200
-        assert pending.json()[0]["delivery_id"] == delivery_id
+        assert founder_pending.status_code == 200
+        inbox_items = TypeAdapter(list[MembershipInboxItem])
+        assert [str(item.delivery_id) for item in inbox_items.validate_json(pending.content)] == [delivery_id]
+        assert [str(item.delivery_id) for item in inbox_items.validate_json(founder_pending.content)] == [founder_delivery_id]
+        assert first.put(f"{inbox}/{founder_delivery_id}/ack", headers=HEADERS).status_code == 204
         assert first.get(inbox).json() == []
         assert first.put(f"{inbox}/{delivery_id}/ack", headers=HEADERS).status_code == 404
         assert second.post("/api/browser/session/renew", headers=HEADERS).status_code == 200

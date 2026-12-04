@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, Text
+from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, Text, false
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.schema import Constraint
 
@@ -15,3 +15,4 @@ class GroupEpoch(Base):
         Text, ForeignKey("chat_groups.group_id"), primary_key=True
     )
     epoch: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    delivery_pruned: Mapped[bool] = mapped_column(server_default=false())

@@ -20,6 +20,7 @@ class MembershipDelivery(Base):
     recipient_user_id: Mapped[str] = mapped_column(Text, ForeignKey("users.user_id"), index=True)
     kind: Mapped[str] = mapped_column(Text)
     payload: Mapped[bytes] = mapped_column(LargeBinary)
+    payload_digest: Mapped[bytes | None] = mapped_column(LargeBinary)
     leaf_user_ids: Mapped[list[str | None]] = mapped_column(JSON)
     invitation_id: Mapped[UUID | None] = mapped_column(ForeignKey("group_invitations.invitation_id"))
     acknowledged: Mapped[bool] = mapped_column(default=False, server_default="false")

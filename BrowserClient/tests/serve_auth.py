@@ -1,4 +1,4 @@
-"""Serve the built browser app and the real FastAPI routes for PostgreSQL-backed tests."""
+"""Serve the built browser app and the real FastAPI routes for PostgreSQL-backed integration tests."""
 
 import os
 from pathlib import Path

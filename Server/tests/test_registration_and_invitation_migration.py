@@ -21,7 +21,8 @@ from Server.models import ApiCredential, ChatGroup, GroupEpoch, GroupInvitation,
 INITIAL = "0001_initial_schema"
 SIGNUP = "0002_registration_invites"
 DELIVERY = "0003_membership_deliveries"
-HEAD = "0004_browser_identity"
+BROWSER = "0004_browser_identity"
+HEAD = "0005_browser_delivery_retention"
 NEW_TABLES = {"registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
               "browser_accounts", "browser_devices", "browser_sessions"}
 
@@ -76,7 +77,9 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
-    assert revision is not None and revision.down_revision == DELIVERY
+    assert revision is not None and revision.down_revision == BROWSER
+    browser = scripts.get_revision(BROWSER)
+    assert browser is not None and browser.down_revision == DELIVERY
     delivery = scripts.get_revision(DELIVERY)
     assert delivery is not None and delivery.down_revision == SIGNUP
     signup = scripts.get_revision(SIGNUP)
@@ -85,7 +88,9 @@ def test_revision_and_metadata() -> None:
     assert NEW_TABLES <= Base.metadata.tables.keys()
 
 
-@pytest.mark.parametrize("previous", [None, INITIAL, SIGNUP, DELIVERY], ids=["fresh", "initial", "signup", "delivery"])
+@pytest.mark.parametrize(
+    "previous", [None, INITIAL, SIGNUP, DELIVERY, BROWSER], ids=["fresh", "initial", "signup", "delivery", "browser"],
+)
 def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
     with migration_engine.begin() as conn:
         cfg = config(conn)
@@ -208,6 +213,8 @@ def test_upgrade_delivery_schema_preserves_data_and_ordered_json(migration_engin
         assert (invitation.inviter_user_id, invitation.invitee_user_id, invitation.status) == ("alice", "bob", "pending")
         assert invitation.expires_at == now + timedelta(hours=1)
         message = db.get_one(Message, ("preserved", message_id))
+        assert not db.get_one(GroupEpoch, ("preserved", 0)).delivery_pruned
+        assert message.payload_digest is None
         assert (message.epoch, message.transcript_index, message.encrypted_sender_data, message.ciphertext) == (
             0, 1, b"metadata", b"ciphertext",
         )

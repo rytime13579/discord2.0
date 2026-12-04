@@ -130,11 +130,11 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
     await Promise.all([send(founder, "first tab"), send(follower, "second tab")]);
     await expect(founder.getByLabel("Message", { exact: true })).toHaveValue("");
     await expect(follower.getByLabel("Message", { exact: true })).toHaveValue("");
-    const transcript = "**/api/groups/" + groupId + "/messages";
+    const transcript = "**/api/groups/" + groupId + "/epochs/1/messages";
     await member.route(transcript, async (route) => {
       const response = await route.fetch();
-      const entries = await response.json() as unknown[];
-      await route.fulfill({ response, json: [...entries, ...entries].reverse() });
+      const batch = await response.json() as { messages: unknown[] };
+      await route.fulfill({ response, json: { ...batch, messages: [...batch.messages, ...batch.messages].reverse() } });
     });
     await member.reload();
     for (const value of ["first encrypted message", "first tab", "second tab"]) {
@@ -155,6 +155,146 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
     await expect(member.getByText("encrypted answer", { exact: true })).toBeVisible();
     await expect(member.getByText("after removal", { exact: true })).toHaveCount(0);
     expect((await member.request.get("/api/groups/" + groupId + "/messages")).status()).toBe(403);
+    expect((await member.request.get("/api/groups/" + groupId + "/epochs/2/messages")).status()).toBe(403);
+  } finally {
+    await first.close();
+    await second.close();
+  }
+});
+
+test("an offline browser catches up through two rotations and resumes a saved acknowledgment", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(90_000);
+  const first = await browser.newContext({ baseURL });
+  const second = await browser.newContext({ baseURL });
+  try {
+    const founder = await first.newPage();
+    const member = await second.newPage();
+    await authenticate(founder, "offline-rotation", true);
+    const device = await authenticate(member, "offline-rotation");
+    await joinPair(founder, member, device, "Offline test room");
+    const group = "/api/groups/" + await founder.getByLabel("Group", { exact: true }).inputValue();
+    await member.getByRole("button", { name: "Sign out" }).click();
+    await expect(member.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+    await member.close();
+
+    for (let index = 1; index <= 14; index++) {
+      if (index === 8) {
+        const renewed = founder.waitForResponse((response) => response.url().endsWith("/api/browser/session/renew"));
+        await founder.getByRole("button", { name: "Renew session" }).click();
+        expect((await renewed).ok()).toBe(true);
+      }
+      const text = "offline message " + index;
+      await send(founder, text);
+      await expect(founder.getByText(text, { exact: true })).toBeVisible();
+    }
+    await expect(founder.getByText("Epoch 3", { exact: true })).toBeVisible();
+    await send(founder, "live epoch");
+    await expect(founder.getByText("live epoch", { exact: true })).toBeVisible();
+    await founder.close();
+    for (const epoch of [1, 2]) {
+      const response = await first.request.get(group + "/epochs/" + epoch + "/messages");
+      expect(response.status()).toBe(200);
+      expect(await response.json()).toMatchObject({ accepted: 7, active_epoch: 3 });
+    }
+
+    const returning = await second.newPage();
+    let firstAck: string | undefined;
+    let forwardedAck: string | undefined;
+    let retryStatus: number | undefined;
+    let lostResponse = false;
+    let held = true;
+    await second.route("**/api/membership-inbox", async (route) => {
+      const response = await route.fetch();
+      const items = await response.json() as unknown[];
+      await route.fulfill({ response, json: [...items, ...items].reverse() });
+    });
+    await second.route("**/api/membership-inbox/*/ack", async (route) => {
+      const url = route.request().url();
+      firstAck ??= url;
+      if (held) return route.abort();
+      if (url === firstAck && !lostResponse) {
+        const response = await route.fetch();
+        if (response.status() === 204) forwardedAck = url;
+        lostResponse = true;
+        return route.abort();
+      }
+      if (url === firstAck) {
+        const response = await route.fetch();
+        retryStatus = response.status();
+        return route.fulfill({ response });
+      }
+      return route.continue();
+    });
+    expect(await authenticate(returning, "offline-rotation")).toBe(device);
+    await expect(returning.getByRole("alert")).toBeVisible();
+    expect(firstAck).toBeDefined();
+    expect((await first.request.get(group + "/epochs/1/messages")).status()).toBe(200);
+    await returning.close();
+
+    held = false;
+    const resumed = await second.newPage();
+    await resumed.goto("/");
+    await expect(resumed.getByRole("alert")).toBeVisible();
+    expect(forwardedAck).toBe(firstAck);
+    expect((await first.request.get(group + "/epochs/1/messages")).status()).toBe(410);
+    expect((await first.request.get(group + "/epochs/2/messages")).status()).toBe(200);
+
+    await sync(resumed);
+    expect(retryStatus).toBe(204);
+    await expect(resumed.getByText("Epoch 3", { exact: true })).toBeVisible();
+    const history = resumed.getByRole("list", { name: "Messages" }).getByRole("listitem");
+    await expect(history).toHaveCount(15);
+    for (let index = 1; index <= 14; index++) {
+      await expect(history.nth(index - 1).getByText("offline message " + index, { exact: true })).toBeVisible();
+    }
+    await expect(history.nth(14)).toContainText("live epoch");
+    expect((await first.request.get(group + "/epochs/2/messages")).status()).toBe(410);
+
+    await send(resumed, "returned device reply");
+    await expect(resumed.getByText("returned device reply", { exact: true })).toBeVisible();
+    const reopened = await first.newPage();
+    await reopened.goto("/");
+    await expect(reopened.getByText("returned device reply", { exact: true })).toBeVisible();
+  } finally {
+    await first.close();
+    await second.close();
+  }
+});
+
+test("revoking an offline device releases retention and the founder removes it on sync", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(60_000);
+  const first = await browser.newContext({ baseURL });
+  const second = await browser.newContext({ baseURL });
+  try {
+    const founder = await first.newPage();
+    const member = await second.newPage();
+    await authenticate(founder, "offline-revocation", true);
+    const device = await authenticate(member, "offline-revocation");
+    await joinPair(founder, member, device, "Revocation test room");
+    const group = "/api/groups/" + await founder.getByLabel("Group", { exact: true }).inputValue();
+    await member.close();
+    for (let index = 1; index <= 7; index++) {
+      const text = "before revocation " + index;
+      await send(founder, text);
+      await expect(founder.getByText(text, { exact: true })).toBeVisible();
+    }
+    await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+    expect((await first.request.get(group + "/epochs/1/messages")).status()).toBe(200);
+
+    await founder.reload();
+    const deviceRow = founder.getByRole("region", { name: "Account" })
+      .getByRole("listitem").filter({ hasText: device });
+    await deviceRow.getByRole("button", { name: "Revoke", exact: true }).click();
+    await expect(deviceRow.filter({ hasText: "Revoked" })).toBeVisible();
+    expect((await first.request.get(group + "/epochs/1/messages")).status()).toBe(410);
+    await sync(founder);
+    await expect(founder.getByText("Epoch 3", { exact: true })).toBeVisible();
+    await expect(founder.getByRole("button", { name: "Remove device" })).toHaveCount(0);
+    await send(founder, "after revocation");
+    await expect(founder.getByText("after revocation", { exact: true })).toBeVisible();
+    expect((await second.request.get("/api/membership-inbox")).status()).toBe(401);
   } finally {
     await first.close();
     await second.close();

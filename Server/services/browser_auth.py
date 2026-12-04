@@ -16,6 +16,7 @@ from ..models import BrowserAccount, BrowserDevice, BrowserSession, User
 from ..models.api_credential import digest_api_token
 from ..schemas.browser_identity import BrowserSessionView, Credentials, DeviceProof
 from ..schemas.public_key_package import encode_binary
+from .delivery_retention import lock_revocation, release_revoked_device
 
 COOKIE = "__Host-chat-session"
 _DEVICE_LABEL = b"6200 browser device v1\x00"
@@ -139,8 +140,10 @@ def discard_session(db: Session, token: str) -> None:
 
 
 def revoke(db: Session, account_id: UUID, device_id: str) -> None:
+    lock_revocation(db, exclusive=True)
     device = db.get(BrowserDevice, device_id, with_for_update=True)
     if device is None or device.account_id != account_id:
         raise HTTPException(404, "Device unavailable")
     if device.revoked_at is None:
         device.revoked_at = now()
+        release_revoked_device(db, device_id)

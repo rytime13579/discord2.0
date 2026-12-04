@@ -4,11 +4,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import ChatGroup, EpochMember, GroupEpoch, Message
+from ..schemas.archive_batch import ArchiveBatch
 from ..schemas.archive_receipt import ArchiveReceipt
 from ..schemas.archived_message_response import ArchivedMessageResponse
 from ..schemas.encrypted_message_upload import EncryptedMessageUpload
 from ..schemas.transcript_entry import TranscriptEntry
-from .groups import Conflict, Forbidden, archived_count, current_epoch
+from .delivery_retention import device_is_revoked, lock_revocation, packet_digest, revoked_members
+from .groups import Conflict, Forbidden, RemovalRequired, archived_count, current_epoch
 from ..schemas.archive_status import ArchiveStatus
 from SecurityPY import EPOCH_MESSAGE_LIMIT
 
@@ -22,6 +24,10 @@ class ArchiveClosed(Exception):
 
 
 class ArchiveFull(Exception):
+    pass
+
+
+class ArchivePruned(Exception):
     pass
 
 
@@ -47,18 +53,21 @@ def upload(
     packet: EncryptedMessageUpload
 ) -> ArchiveReceipt:
     with db.begin():
+        lock_revocation(db)
         group = db.get(ChatGroup, group_id, with_for_update=True)
         if group is None:
             raise ArchiveNotFound("Unknown group")
         if db.get(GroupEpoch, (group_id, packet.epoch)) is None:
             raise ArchiveNotFound("Unknown epoch")
-        if db.get(EpochMember, (group_id, packet.epoch, caller)) is None:
+        if device_is_revoked(db, caller) or db.get(EpochMember, (group_id, packet.epoch, caller)) is None:
             raise Forbidden("Membership in the packet's epoch is required")
 
         message = db.get(Message, (group_id, message_id))
         if message is None:
             if packet.epoch != current_epoch(db, group_id):
                 raise ArchiveClosed
+            if revoked_members(db, group_id, packet.epoch):
+                raise RemovalRequired("Remove revoked devices before uploading more messages")
             if archived_count(db, group_id, packet.epoch) >= EPOCH_MESSAGE_LIMIT:
                 raise ArchiveFull
             message = Message(group_id=group_id, message_id=message_id,
@@ -67,10 +76,36 @@ def upload(
                                         encrypted_sender_data=packet.encrypted_sender_data)
             db.add(message)
             group.next_transcript_index += 1
-        elif (message.epoch != packet.epoch or message.ciphertext != packet.ciphertext or message.encrypted_sender_data != packet.encrypted_sender_data):
+        elif message.epoch != packet.epoch or not matches_packet(message, packet):
             raise Conflict("Message ID already holds a different packet")
 
         return ArchiveReceipt.model_validate(message, from_attributes=True)
+
+
+def matches_packet(message: Message, packet: EncryptedMessageUpload) -> bool:
+    if message.payload_digest is not None:
+        return message.payload_digest == packet_digest(packet.encrypted_sender_data, packet.ciphertext)
+    return message.ciphertext == packet.ciphertext and message.encrypted_sender_data == packet.encrypted_sender_data
+
+
+def batch(db: Session, group_id: str, caller: str, epoch: int) -> ArchiveBatch:
+    with db.begin():
+        lock_revocation(db)
+        if db.get(ChatGroup, group_id, with_for_update={"read": True}) is None:
+            raise ArchiveNotFound("Unknown group")
+        if device_is_revoked(db, caller) or db.get(EpochMember, (group_id, epoch, caller)) is None:
+            raise Forbidden("Membership in the requested epoch is required")
+        if db.get_one(GroupEpoch, (group_id, epoch)).delivery_pruned:
+            raise ArchivePruned("The acknowledged delivery batch was pruned")
+        active = current_epoch(db, group_id)
+        rows = db.scalars(select(Message).where(
+            Message.group_id == group_id, Message.epoch == epoch,
+        ).order_by(Message.transcript_index))
+        messages = [ArchivedMessageResponse.model_validate(row, from_attributes=True) for row in rows]
+        return ArchiveBatch(
+            active_epoch=active, accepted=len(messages), limit=EPOCH_MESSAGE_LIMIT, messages=messages,
+            revoked_device_ids=revoked_members(db, group_id, epoch) if epoch == active else [],
+        )
 
 
 def readable_messages(db: Session, group_id: str, caller: str):
@@ -83,7 +118,7 @@ def readable_messages(db: Session, group_id: str, caller: str):
     epochs = select(EpochMember.epoch).where(
         EpochMember.group_id == group_id, EpochMember.user_id == caller
     )
-    return select(Message).where(Message.group_id == group_id, Message.epoch.in_(epochs))
+    return select(Message).where(Message.group_id == group_id, Message.epoch.in_(epochs), Message.payload_digest.is_(None))
 
 
 def transcript(db: Session, group_id: str, caller: str) -> list[TranscriptEntry]:

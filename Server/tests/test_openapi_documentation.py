@@ -21,12 +21,14 @@ def test_swagger_and_openapi_contract() -> None:
     users = "/api/users"
     group = "/api/groups/{group_id}"
     archive = group + "/messages/{message_ref}"
+    batch = group + "/epochs/{epoch}/messages"
     expected: dict[tuple[str, str], tuple[str, set[int]]] = {
         (users + "/{user_id}", "put"): ("Users", {403, 404, 422}),
         (users, "get"): ("Users", set()),
         (users + "/{user_id}/key-packages/{package_id}", "put"): ("Users", {403, 404, 409, 422}),
         (group, "put"): ("Groups", {403, 409, 422}),
         (group + "/epochs/{epoch}", "put"): ("Groups", {403, 404, 409, 422}),
+        (batch, "get"): ("Messages", {403, 404, 410, 422}),
         (group + "/messages/status", "get"): ("Messages", {403, 404}),
         (group + "/messages", "get"): ("Messages", {403, 404}),
         (archive, "put"): ("Messages", {403, 404, 409, 422}),
@@ -40,8 +42,8 @@ def test_swagger_and_openapi_contract() -> None:
         ("/api/invitations/{invitation_id}/claim", "post"): ("200", {404, 409, 422}),
     }
     membership = {
-        ("/api/membership-inbox", "get"): ("Membership", "200", set[int]()),
-        ("/api/membership-inbox/{delivery_id}/ack", "put"): ("Membership", "204", {404, 422}),
+        ("/api/membership-inbox", "get"): ("Membership", "200", {403}),
+        ("/api/membership-inbox/{delivery_id}/ack", "put"): ("Membership", "204", {404, 409, 422}),
     }
     public = {
         "/api/registration-challenges": {"201", "404", "422", "429"},
@@ -94,3 +96,8 @@ def test_swagger_and_openapi_contract() -> None:
             assert param["type"] == "integer" and param["exclusiveMinimum"] == 0
         assert schema.json()["paths"][archive][method]["responses"]["200"]["content"][
             "application/json"]["schema"]["$ref"] == "#/components/schemas/" + model
+
+    epoch = next(p["schema"] for p in paths[batch]["get"]["parameters"] if p["name"] == "epoch")
+    assert epoch["type"] == "integer" and epoch["minimum"] == 0
+    assert schema.json()["paths"][batch]["get"]["responses"]["200"]["content"][
+        "application/json"]["schema"]["$ref"] == "#/components/schemas/ArchiveBatch"

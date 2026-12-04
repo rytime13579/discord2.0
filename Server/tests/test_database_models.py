@@ -49,6 +49,7 @@ COLUMNS = {
     "group_epochs": {
         "group_id": "TEXT",
         "epoch": "BIGINT",
+        "delivery_pruned": "BOOLEAN",
     },
     "epoch_members": {
         "group_id": "TEXT",
@@ -62,6 +63,7 @@ COLUMNS = {
         "transcript_index": "BIGINT",
         "encrypted_sender_data": "BYTEA",
         "ciphertext": "BYTEA",
+        "payload_digest": "BYTEA",
     },
     "registration_challenges": {
         "challenge_id": "UUID", "user_id": "TEXT", "signing_public_key": "BYTEA",
@@ -74,7 +76,7 @@ COLUMNS = {
     "membership_deliveries": {
         "delivery_id": "UUID", "group_id": "TEXT", "epoch": "BIGINT", "recipient_user_id": "TEXT",
         "kind": "TEXT", "payload": "BYTEA", "leaf_user_ids": "JSON", "invitation_id": "UUID",
-        "acknowledged": "BOOLEAN",
+        "acknowledged": "BOOLEAN", "payload_digest": "BYTEA",
     },
     "group_invitations": {
         "invitation_id": "UUID", "group_id": "TEXT", "inviter_user_id": "TEXT",
@@ -87,7 +89,8 @@ COLUMNS = {
 NULLABLE = {
     "browser_devices": {"revoked_at"},
     "browser_sessions": {"device_id"},
-    "membership_deliveries": {"invitation_id"},
+    "messages": {"payload_digest"},
+    "membership_deliveries": {"invitation_id", "payload_digest"},
     "registration_challenges": {"consumed_at"},
     "group_invitations": {"package_id", "claimed_at", "joined_epoch"},
 }

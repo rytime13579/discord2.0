@@ -15,9 +15,11 @@ Start FastAPI and its database from the repository root with `docker compose up 
 
 Use HTTPS and a same-origin API proxy when hosting the browser build on a network. Set `SERVER_BROWSER_ORIGIN` to the exact public origin. Browser sessions use a host-only Secure cookie and expire after seven days by default. Set `SERVER_BROWSER_SESSION_SECONDS` on FastAPI to choose a shorter lifetime.
 
-Use a separate browser profile to enroll a second device for the same account. Signing out clears the session and preserves the local device key for the next sign-in. Revoking a device blocks its sessions and its key from enrolling again. If the device already belongs to a group, the founder must also publish a Remove Commit to exclude it from later epoch secrets.
+Use a separate browser profile to enroll a second device for the same account. Signing out clears the session and preserves the local device key for the next sign-in. Revocation blocks the device's sessions and removes it from the archive's retention requirements. Its groups pause uploads until the founder publishes a signed Remove Commit. Browser founders do this during sync. A revoked founder cannot sign a Remove Commit, so its group remains paused.
 
 Create a group and invite the other browser using its device ID. In the invited profile, use **Sync chat** and accept the invitation. In the founder profile, sync and select **Enroll device**. Sync again in the invited profile to apply the Welcome. Opening the app or choosing **Sync chat** receives new messages and retries any pending send using its saved envelope.
+
+On reconnect, the browser drains each missed epoch before applying its closing Commit. It saves the updated ratchets and history before acknowledging the transition. A closed batch remains available until every eligible device has acknowledged it or been explicitly revoked. Signing out, closing the browser, and session expiration preserve that obligation. The browser keeps its personal history in IndexedDB after the server prunes the batch.
 
 In PowerShell environments that block script execution, use `npm.cmd` and `npx.cmd` for the commands below.
 
@@ -33,6 +35,6 @@ npx tsc --noEmit --pretty false
 npm test
 ```
 
-On systems that already have Chromium or Edge installed, set `BROWSER_CLIENT_CHROMIUM_PATH` to its executable path to use it for the test run. `npm test` builds the production bundle and serves it on a dynamically assigned loopback port for the Playwright smoke tests. Run `python run_all_tests.py` from the repository root for all Python, PostgreSQL, TypeScript, browser, and interoperability checks. The root runner also launches the built app against a disposable PostgreSQL-backed FastAPI process to test browser signup, reload, expiration, sign-out, and revocation.
+On systems that already have Chromium or Edge installed, set `BROWSER_CLIENT_CHROMIUM_PATH` to its executable path to use it for the test run. `npm test` builds the production bundle and serves it on a dynamically assigned loopback port for the Playwright smoke tests. Run `python run_all_tests.py` from the repository root for all Python, PostgreSQL, TypeScript, browser, and interoperability checks. The runner also launches the built app against a disposable PostgreSQL-backed FastAPI process to test browser authentication, encrypted group chat, offline catch-up, and retention.
 
 See the [desktop client cutover inventory](CUTOVER.md) for the routes, persistence, and coverage that still rely on the Python client.

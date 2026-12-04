@@ -3,11 +3,13 @@ import type { Bytes } from "./internal/bytes.ts";
 import { ed25519PublicKey } from "./internal/crypto.ts";
 import { GroupService } from "./internal/groupServices/groupService.ts";
 import { WelcomeService } from "./internal/groupServices/groupServiceHelpers/welcomeService.ts";
+import type { WelcomeContext } from "./internal/groupServices/groupServiceHelpers/welcomeService.ts";
 import { generatePackages, verifyPackage } from "./internal/groupServices/keyServices/keyPackageService.ts";
 import type { TrustedIdentity } from "./internal/groupServices/keyServices/keyPackageService.ts";
 import { MessageService } from "./internal/messageServices/messageService.ts";
 import type { AddMemberResult } from "./models/groupModels/addMemberResult.ts";
 import type { EpochRotationResult } from "./models/groupModels/epochRotationResult.ts";
+import type { GroupPolicy } from "./models/groupModels/groupPolicy.ts";
 import { copyForMembership, copyForMessage } from "./models/groupModels/managedGroupState.ts";
 import type { ManagedGroupState } from "./models/groupModels/managedGroupState.ts";
 import type { RemoveMemberResult } from "./models/groupModels/removeMemberResult.ts";
@@ -41,7 +43,7 @@ export interface StagedCommit {
   readonly [stageBrand]: true;
 }
 
-type CommitBase = readonly [groupId: string, epoch: number, transcriptHash: Bytes, ownLeafIndex: number, epochMessageCount: number];
+type CommitBase = readonly [groupId: string, epoch: number, transcriptHash: Bytes, ownLeafIndex: number, epochMessageCount: number, policy: GroupPolicy];
 
 interface PendingCommit {
   readonly base: CommitBase;
@@ -51,12 +53,12 @@ interface PendingCommit {
 const pendingCommits = new WeakMap<StagedCommit, PendingCommit>();
 
 function commitBase(group: ManagedGroupState): CommitBase {
-  return [group.groupId, group.epoch, new Uint8Array(group.transcriptHash), group.ownLeafIndex, group.epochMessageCount];
+  return [group.groupId, group.epoch, new Uint8Array(group.transcriptHash), group.ownLeafIndex, group.epochMessageCount, group.policy];
 }
 
-function matchesBase(group: ManagedGroupState, [groupId, epoch, transcriptHash, leafIndex, count]: CommitBase): boolean {
+function matchesBase(group: ManagedGroupState, [groupId, epoch, transcriptHash, leafIndex, count, policy]: CommitBase): boolean {
   return group.groupId === groupId && group.epoch === epoch && equalBytes(group.transcriptHash, transcriptHash)
-    && group.ownLeafIndex === leafIndex && group.epochMessageCount === count;
+    && group.ownLeafIndex === leafIndex && group.epochMessageCount === count && group.policy === policy;
 }
 
 function snapshotPackage(package_: PublicKeyPackage): PublicKeyPackage {
@@ -173,12 +175,19 @@ export class ClientSecurity {
     return updated;
   }
 
-  async joinGroup(welcome: Welcome, privateKeyPackage: PrivateKeyPackage, expectedInviter: TrustedIdentity): Promise<ManagedGroupState> {
+  verifyRemoval(group: ManagedGroupState, commit: SignedCommit): void {
+    this.#checkLocalLeaf(group);
+    this.#groups.verifyRemoval(group, commit);
+  }
+
+  async joinGroup(
+    welcome: Welcome, privateKeyPackage: PrivateKeyPackage, expectedInviter: TrustedIdentity, expected?: WelcomeContext,
+  ): Promise<ManagedGroupState> {
     return this.#welcomes.openWelcome(this.#user(), privateKeyPackage, {
       packageId: welcome.packageId,
       encryptedGroupSecrets: new Uint8Array(welcome.encryptedGroupSecrets),
       encryptedGroupInfo: new Uint8Array(welcome.encryptedGroupInfo),
-    }, snapshotIdentity(expectedInviter));
+    }, snapshotIdentity(expectedInviter), expected === undefined ? undefined : { ...expected });
   }
 
   encryptMessage(group: ManagedGroupState, plaintext: string): EncryptedMessage {

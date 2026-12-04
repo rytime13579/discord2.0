@@ -8,9 +8,13 @@ Start the [HTTPS Compose stack](../README.md#start-the-https-stack) and open its
 
 For frontend development, install locked dependencies with `npm ci` and use `npm run dev` from this directory. Set `BROWSER_CLIENT_API_URL` to a separately started development FastAPI server. The Vite proxy forwards the API and both WebSockets. Configure FastAPI's browser origin as `http://127.0.0.1:5173` for this loopback workflow.
 
-Use a separate browser profile to enroll a second device for the same account. Signing out clears the session and preserves the local device key for the next sign-in. Revocation blocks the device's sessions and removes it from the archive's retention requirements. Its groups pause uploads until the founder publishes a signed Remove Commit. Browser founders do this during sync. A revoked founder cannot sign a Remove Commit, so its group remains paused.
+Use a separate browser profile to enroll a second device for the same account. Signing out clears the session and preserves the local device key for the next sign-in. Revocation blocks the device's sessions and releases its archive retention obligations. In a new group, any remaining active device can publish a signed Remove Commit for the revoked device during sync, including when the revoked device created the group.
 
-Create a group and invite the other browser using its device ID. In the invited profile, use **Sync chat** and accept the invitation. In the founder profile, sync and select **Enroll device**. Sync again in the invited profile to apply the Welcome. Opening the app or choosing **Sync chat** receives new messages and retries any pending send using its saved envelope.
+Create a group, choose an account, and select **Invite account**. An enrolled browser on that account can accept the invitation. Acceptance binds the invitation to that browser and its signed key package. The inviting device can then sync and select **Enroll device**. The accepting browser verifies the Welcome against the inviting device's signing key.
+
+New groups use the equal-member policy. Any active device can add another device or remove a different device. Each active member can change who receives future messages. Removing a device leaves its old leaf slot vacant and excludes it from subsequent epoch keys. Removing every device on an account requires separate device removals. A last remaining device cannot close the group through removal. Existing groups keep their original policy and device-addressed invitation flow.
+
+After the seventh accepted message, the epoch closes to new sends. Each browser verifies its current group state and saves all seven messages before it can request a rotation turn. The device with the longest continuous authenticated WebSocket presence gets the first turn, with ties ordered by device ID. If it disconnects or its three-second turn expires, another ready browser can continue. When everyone has been offline, the first returning eligible browser can catch up and rotate. The next message uses the new epoch.
 
 ## People
 

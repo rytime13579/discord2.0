@@ -32,6 +32,16 @@ const received = bob.decryptMessage(joined, sent.envelope);
 
 The example generates new device keys. Applications should load the enrolled device's signing seed and pin peer signing keys from their trusted identity source. Persist the states returned with a sent or received message. Membership operations that use HPKE are asynchronous. To apply a remote Commit, await `processCommit`, then pass its handle to `mergeCommit` with the current group state.
 
+New groups use the authenticated `equal-member` policy. Any active device can
+add a device, remove a different device, or rotate after seven messages.
+Removal leaves the target's slot vacant and excludes it from subsequent epoch
+keys. Persist `state.policy` when saving a managed state. Existing groups
+retain their legacy policy and transcript format.
+
+Supply the trusted identity of the device that signed the Add to `joinGroup`.
+An application can also supply the expected group ID, epoch, and leaf indices.
+`verifyRemoval` authenticates the signed Remove addressed to the local leaf.
+
 ## Tests and type checking
 
 Run these commands from `SecurityTS/` with Node.js 22.18 or newer.

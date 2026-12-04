@@ -4,13 +4,16 @@ from threading import Barrier
 from uuid import UUID
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import Engine, select, update
 from sqlalchemy.orm import Session
 
 from Server.models import ChatGroup, EpochMember, GroupEpoch
+from Server.schemas.public_key_package import encode_binary
 from .client_account import ClientAccount
+from .legacy_groups import seed_legacy_group
 from .test_user_directory_and_key_packages import (
     alice as alice,
     auth,
@@ -27,6 +30,12 @@ URL = "/api/groups/demo"
 
 def create(c: TestClient, user: str = "alice", name: str = "Chat") -> Response:
     return c.put(URL, headers=auth(user), json={"group_name": name})
+
+
+def register_equal(c: TestClient, leaf: bytes, user: str = "alice", name: str = "Chat") -> Response:
+    return c.put(URL, headers=auth(user), json={
+        "group_name": name, "policy": "equal-member", "founder_leaf_public_key": encode_binary(leaf),
+    })
 
 
 def publish(
@@ -77,10 +86,15 @@ def test_routes_and_authorization(client: TestClient) -> None:
     register(client, "bob")
 
     assert publish(client, 1, ["alice"]).status_code == 404
-    assert create(client, name=" ").status_code == 422
-    assert create(client).status_code == 200
-    assert create(client, user="bob").status_code == 409
-    assert create(client, name="Other").status_code == 409
+    leaf = X25519PrivateKey.generate().public_key().public_bytes_raw()
+    assert register_equal(client, leaf, name=" ").status_code == 422
+    assert create(client).status_code == 422
+    assert register_equal(client, leaf).json()["policy"] == "equal-member"
+    assert register_equal(client, leaf).status_code == 200
+    assert register_equal(client, leaf, user="bob").status_code == 409
+    assert register_equal(client, leaf, name="Other").status_code == 409
+    assert register_equal(client, X25519PrivateKey.generate().public_key().public_bytes_raw()).status_code == 409
+    assert create(client).status_code == 409
     assert publish(client, 1, ["alice", "bob"], "bob").status_code == 403
 
 
@@ -93,9 +107,13 @@ def test_epoch_history_and_retries(client: TestClient, engine: Engine, bob: Clie
         "founder_user_id": "alice",
         "group_name": "Chat",
         "current_epoch": 0,
+        "policy": "legacy",
     }
 
+    seed_legacy_group("demo", "alice", "Chat")
     assert create(client).json() == group
+    leaf = X25519PrivateKey.generate().public_key().public_bytes_raw()
+    assert register_equal(client, leaf).status_code == 409
     assert snapshots(engine) == {0: ["alice"]}
 
     with Session(engine) as db, db.begin():
@@ -142,7 +160,7 @@ def test_invalid_publications_leave_no_partial_rows(
 ) -> None:
     register(client, "alice")
     register(client, "bob")
-    assert create(client).status_code == 200
+    seed_legacy_group("demo", "alice", "Chat")
 
     for epoch, members, status in (
         (2, ["alice"], 409),
@@ -170,8 +188,8 @@ def race(operation: Callable[[int], Response]) -> list[Response]:
 
 @pytest.mark.parametrize("engine", ["postgres"], indirect=True)
 @pytest.mark.parametrize("identical", [True, False], ids=["identical", "conflicting"])
-def test_competing_writes(
-    client: TestClient, engine: Engine, identical: bool, bob: ClientAccount
+def test_competing_group_registrations(
+    client: TestClient, engine: Engine, identical: bool,
 ) -> None:
     register(client, "alice")
     register(client, "bob")
@@ -179,10 +197,19 @@ def test_competing_writes(
     names = ["Chat", "Chat" if identical else "Other"]
     expected = [200, 200] if identical else [200, 409]
 
-    created = race(lambda i: create(client, name=names[i]))
+    leaf = X25519PrivateKey.generate().public_key().public_bytes_raw()
+    created = race(lambda i: register_equal(client, leaf, name=names[i]))
     assert sorted(r.status_code for r in created) == expected
     assert snapshots(engine) == {0: ["alice"]}
 
+
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
+@pytest.mark.parametrize("identical", [True, False], ids=["identical", "conflicting"])
+def test_competing_legacy_roster_writes(
+    client: TestClient, engine: Engine, identical: bool, bob: ClientAccount
+) -> None:
+    seed_legacy_group("demo", "alice", "Chat")
+    expected = [200, 200] if identical else [200, 409]
     rosters = [["alice", "bob"], ["bob", "alice"] if identical else ["alice"]]
     invitation_id = claimed_invitation(client, "demo", bob)
     published = race(lambda i: publish(

@@ -10,9 +10,11 @@ export default defineConfig(scaffold, {
   use: {
     ...scaffold.use,
     baseURL,
+    trace: "retain-on-failure",
     launchOptions: {
       ...scaffold.use?.launchOptions,
-      args: ["--ignore-certificate-errors-spki-list=" + certificateKey],
+      // Exercise HTTPS and WebSocket upgrades over the same loopback TCP transport.
+      args: ["--disable-quic", "--disable-http2", "--ignore-certificate-errors-spki-list=" + certificateKey],
     },
   },
 });

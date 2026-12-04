@@ -28,6 +28,7 @@ def test_swagger_and_openapi_contract() -> None:
         (users + "/{user_id}/key-packages/{package_id}", "put"): ("Users", {403, 404, 409, 422}),
         (group, "put"): ("Groups", {403, 409, 422}),
         (group + "/epochs/{epoch}", "put"): ("Groups", {403, 404, 409, 422}),
+        (group + "/epochs/{epoch}/rotation", "post"): ("Groups", {403, 404, 409, 422}),
         (batch, "get"): ("Messages", {403, 404, 410, 422}),
         (group + "/messages/status", "get"): ("Messages", {403, 404}),
         (group + "/messages", "get"): ("Messages", {403, 404}),
@@ -36,10 +37,10 @@ def test_swagger_and_openapi_contract() -> None:
     }
     invitations = {
         (group + "/invitations", "post"): ("201", {200, 403, 404, 409, 422, 429}),
-        ("/api/invitations", "get"): ("200", {422}),
-        ("/api/invitations/{invitation_id}", "get"): ("200", {404, 422}),
-        ("/api/invitations/{invitation_id}/decision", "put"): ("200", {404, 409, 422}),
-        ("/api/invitations/{invitation_id}/claim", "post"): ("200", {404, 409, 422}),
+        ("/api/invitations", "get"): ("200", {403, 422}),
+        ("/api/invitations/{invitation_id}", "get"): ("200", {403, 404, 422}),
+        ("/api/invitations/{invitation_id}/decision", "put"): ("200", {403, 404, 409, 422}),
+        ("/api/invitations/{invitation_id}/claim", "post"): ("200", {403, 404, 409, 422}),
     }
     membership = {
         ("/api/membership-inbox", "get"): ("Membership", "200", {403}),
@@ -62,6 +63,7 @@ def test_swagger_and_openapi_contract() -> None:
         ("/api/browser/friend-requests", "get"): {"200", "401"},
         ("/api/browser/friend-requests", "post"): {"200", "401", "403", "404", "422"},
         ("/api/browser/friend-requests/{request_id}/decision", "put"): {"204", "401", "403", "404", "409", "422"},
+        ("/api/browser/accounts", "get"),
     }
     history_path = "/api/browser/history/{username}"
     history = {

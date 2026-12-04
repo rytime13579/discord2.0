@@ -18,7 +18,7 @@ export function replaceState(state: ManagedGroupState, changes: Partial<StateFie
   return new ManagedGroupState({
     groupId: state.groupId, title: state.title, epoch: state.epoch, ownLeafIndex: state.ownLeafIndex,
     ratchetTree: state.ratchetTree, privateTreeKeys: state.privateTreeKeysSnapshot(), epochSecrets: state.epochSecrets,
-    senderRatchets, memberSigningKeys: state.memberSigningKeys, transcriptHash: state.transcriptHash, ...changes,
+    senderRatchets, memberSigningKeys: state.memberSigningKeys, transcriptHash: state.transcriptHash, policy: state.policy, ...changes,
   });
 }
 

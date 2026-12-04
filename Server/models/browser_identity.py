@@ -41,3 +41,14 @@ class BrowserSession(Base):
     account_id: Mapped[UUID] = mapped_column(ForeignKey("browser_accounts.account_id"), index=True)
     device_id: Mapped[str | None] = mapped_column(Text, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class BrowserLiveConnection(Base):
+    __tablename__: str = "browser_live_connections"
+
+    connection_id: Mapped[UUID] = mapped_column(primary_key=True)
+    device_id: Mapped[str] = mapped_column(Text, ForeignKey("browser_devices.device_id"), index=True)
+    session_id: Mapped[UUID] = mapped_column(ForeignKey("browser_sessions.session_id", ondelete="CASCADE"), index=True)
+    token_digest: Mapped[bytes] = mapped_column(LargeBinary)
+    connected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

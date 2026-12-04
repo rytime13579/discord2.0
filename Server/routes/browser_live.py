@@ -3,7 +3,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
@@ -11,11 +11,12 @@ from starlette.concurrency import run_in_threadpool
 
 from ..core.config import get_settings
 from ..core import dependencies
-from ..services import browser_auth
+from ..models import BrowserSession
+from ..services import browser_auth, browser_presence
+from ..services.delivery_retention import lock_revocation
 from ..services.live_updates import LiveUpdates, Subscription, account_topic, device_topic
 
 router = APIRouter()
-HEARTBEAT_SECONDS = 15
 
 
 @dataclass(frozen=True)
@@ -25,22 +26,45 @@ class LiveIdentity:
     expires_at: datetime
 
 
-def identity(token: str | None) -> LiveIdentity | None:
-    with dependencies.get_session_factory()() as db:
+def session_identity(session: BrowserSession | None) -> LiveIdentity | None:
+    if session is None or session.device_id is None:
+        return None
+    return LiveIdentity(session.device_id, session.account_id, session.expires_at)
+
+
+def identity(token: str | None, renewal: UUID | None = None) -> LiveIdentity | None:
+    with dependencies.get_session_factory().begin() as db:
+        verified = session_identity(browser_auth.find_session(db, token))
+        if verified is not None and renewal is not None:
+            if not browser_presence.refresh(db, renewal, browser_auth.now()):
+                return None
+        return verified
+
+
+def open_connection(token: str | None, expected: LiveIdentity, connection_id: UUID) -> bool:
+    with dependencies.get_session_factory().begin() as db:
+        lock_revocation(db)
         session = browser_auth.find_session(db, token)
-        if session is None or session.device_id is None:
-            return None
-        return LiveIdentity(session.device_id, session.account_id, session.expires_at)
+        return session is not None and session_identity(session) == expected and browser_presence.connect(
+            db, session, connection_id, browser_auth.now(),
+        )
+
+
+def close_connection(device_id: str, connection_id: UUID) -> None:
+    with dependencies.get_session_factory().begin() as db:
+        browser_presence.disconnect(db, device_id, connection_id, browser_auth.now())
 
 
 async def deliver(
-    websocket: WebSocket, token: str | None, current: LiveIdentity, subscription: Subscription,
+    websocket: WebSocket, token: str | None, current: LiveIdentity, subscription: Subscription, connection_id: UUID,
 ) -> None:
     # Connecting always triggers reconciliation, including after a listener interruption.
     await websocket.send_text("sync")
+    loop = asyncio.get_running_loop()
+    heartbeat_at = loop.time() + browser_presence.HEARTBEAT_SECONDS
     while True:
         remaining = (current.expires_at - browser_auth.now()).total_seconds()
-        timeout = max(0, min(HEARTBEAT_SECONDS, remaining))
+        timeout = max(0, min(heartbeat_at - loop.time(), remaining))
         changed = False
         try:
             _ = await asyncio.wait_for(subscription.changed.wait(), timeout)
@@ -52,11 +76,14 @@ async def deliver(
         if subscription.interrupted:
             await websocket.close(code=1012)
             return
-        verified = await run_in_threadpool(identity, token)
+        heartbeat_due = loop.time() >= heartbeat_at
+        verified = await run_in_threadpool(identity, token, connection_id if heartbeat_due else None)
         if verified is None or (verified.device_id, verified.account_id) != (current.device_id, current.account_id):
             await websocket.close(code=1008)
             return
         current = verified
+        if heartbeat_due:
+            heartbeat_at = loop.time() + browser_presence.HEARTBEAT_SECONDS
         await websocket.send_text("sync" if changed else "heartbeat")
 
 
@@ -78,26 +105,32 @@ async def browser_live(websocket: WebSocket) -> None:
             return
         async with hub.subscribe(device_topic(current.device_id), account_topic(current.account_id)) as subscription:
             # Authentication can change while the database listener is coming up.
-            if await run_in_threadpool(identity, token) != current:
+            connection_id = uuid4()
+            if not await run_in_threadpool(open_connection, token, current, connection_id):
                 await websocket.close(code=1008)
                 return
-            await websocket.accept()
-            sender = asyncio.create_task(deliver(websocket, token, current, subscription))
-            receiver = asyncio.create_task(websocket.receive())
             try:
-                done, _ = await asyncio.wait((sender, receiver), return_when=asyncio.FIRST_COMPLETED)
-                if sender in done:
-                    await sender
-                elif (await receiver)["type"] != "websocket.disconnect":
-                    # Subscriptions are derived from authenticated state. Browsers send no frames.
-                    _ = sender.cancel()
-                    with suppress(asyncio.CancelledError):
+                await websocket.accept()
+                sender = asyncio.create_task(deliver(websocket, token, current, subscription, connection_id))
+                receiver = asyncio.create_task(websocket.receive())
+                try:
+                    done, _ = await asyncio.wait((sender, receiver), return_when=asyncio.FIRST_COMPLETED)
+                    if sender in done:
                         await sender
-                    await websocket.close(code=1008)
+                    elif (await receiver)["type"] != "websocket.disconnect":
+                        # Subscriptions are derived from authenticated state. Browsers send no frames.
+                        _ = sender.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await sender
+                        await websocket.close(code=1008)
+                finally:
+                    for task in (sender, receiver):
+                        _ = task.cancel()
+                    _ = await asyncio.gather(sender, receiver, return_exceptions=True)
             finally:
-                for task in (sender, receiver):
-                    _ = task.cancel()
-                _ = await asyncio.gather(sender, receiver, return_exceptions=True)
+                # A failed cleanup still loses eligibility when the lease expires.
+                with suppress(SQLAlchemyError):
+                    await run_in_threadpool(close_connection, current.device_id, connection_id)
     except (TimeoutError, SQLAlchemyError):
         await websocket.close(code=1013)
     except WebSocketDisconnect:

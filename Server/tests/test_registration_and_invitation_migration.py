@@ -28,10 +28,16 @@ BROWSER = "0004_browser_identity"
 RETENTION = "0005_browser_delivery_retention"
 HISTORY = "0006_personal_history"
 PAIRING = "0007_history_pairing"
-HEAD = "0008_people_and_devices"
-NEW_TABLES = {"registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
-              "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries",
-              "history_pairings", "friend_requests", "friendships"}
+POLICY = "0008_equal_member_policy"
+INVITATIONS = "0009_account_invitations"
+PRESENCE = "0010_browser_presence"
+ROTATION = "0011_epoch_rotation_turns"
+HEAD = "0012_people_and_devices"
+NEW_TABLES = {
+    "registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
+    "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries",
+    "history_pairings", "browser_live_connections", "epoch_rotation_turns", "friend_requests", "friendships",
+}
 
 
 def config(connection: Connection | None = None) -> Config:
@@ -84,7 +90,15 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
-    assert revision is not None and revision.down_revision == PAIRING
+    assert revision is not None and revision.down_revision == ROTATION
+    rotation = scripts.get_revision(ROTATION)
+    assert revision is not None and revision.down_revision == PRESENCE
+    presence = scripts.get_revision(PRESENCE)
+    assert presence is not None and presence.down_revision == INVITATIONS
+    invitations = scripts.get_revision(INVITATIONS)
+    assert invitations is not None and invitations.down_revision == POLICY
+    policy = scripts.get_revision(POLICY)
+    assert policy is not None and policy.down_revision == PAIRING
     pairing = scripts.get_revision(PAIRING)
     assert pairing is not None and pairing.down_revision == HISTORY
     history = scripts.get_revision(HISTORY)
@@ -102,8 +116,11 @@ def test_revision_and_metadata() -> None:
 
 
 @pytest.mark.parametrize(
-    "previous", [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY, PAIRING],
-    ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history", "pairing"],
+    "previous",
+    [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY, PAIRING,
+     POLICY, INVITATIONS, PRESENCE, ROTATION],
+    ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history", "pairing",
+         "policy", "invitations", "presence", "rotation"],
 )
 def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
     with migration_engine.begin() as conn:
@@ -124,6 +141,7 @@ def test_upgrade_paths(migration_engine: Engine, previous: str | None) -> None:
         if previous is not None:
             assert conn.scalar(select(User.display_name)) == "Alice"
             assert conn.scalar(select(ChatGroup.group_name)) == "Original"
+            assert conn.scalar(select(ChatGroup.policy)) == "legacy"
             command.downgrade(cfg, INITIAL)
             assert NEW_TABLES.isdisjoint(inspect(conn).get_table_names())
             assert conn.scalar(select(ChatGroup.group_name)) == "Original"
@@ -245,6 +263,7 @@ def test_upgrade_delivery_schema_preserves_data_and_ordered_json(migration_engin
         assert (group.group_name, group.founder_user_id, group.next_transcript_index) == ("Preserved", "alice", 2)
         invitation = db.get_one(GroupInvitation, invitation_id)
         assert (invitation.inviter_user_id, invitation.invitee_user_id, invitation.status) == ("alice", "bob", "pending")
+        assert invitation.inviter_account_id is None and invitation.invitee_account_id is None
         assert invitation.expires_at == now + timedelta(hours=1)
         message = db.get_one(Message, ("preserved", message_id))
         assert not db.get_one(GroupEpoch, ("preserved", 0)).delivery_pruned

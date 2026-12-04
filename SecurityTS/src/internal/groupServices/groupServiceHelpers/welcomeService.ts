@@ -3,6 +3,8 @@ import type { Bytes } from "../../bytes.ts";
 import { InvalidSignature, sha256, signEd25519, verifyEd25519, x25519PublicKey } from "../../crypto.ts";
 import { openHpke, sealHpke } from "../../hpke.ts";
 import { encodePythonJson, isJsonObject, parsePythonJsonBytes } from "../../pythonJson.ts";
+import { requirePolicy } from "../../../models/groupModels/groupPolicy.ts";
+import type { GroupPolicy } from "../../../models/groupModels/groupPolicy.ts";
 import { ManagedGroupState } from "../../../models/groupModels/managedGroupState.ts";
 import { RatchetTree } from "../../../models/groupModels/ratchetTree.ts";
 import type { TreeNode } from "../../../models/groupModels/ratchetTree.ts";
@@ -26,11 +28,11 @@ function* parents(tree: RatchetTree): IterableIterator<TreeNode> {
   }
 }
 
-function validateSlots(signingKeys: readonly (Bytes | null)[], leaves: readonly Bytes[]): void {
+function validateSlots(signingKeys: readonly (Bytes | null)[], leaves: readonly Bytes[], policy: GroupPolicy): void {
   if (!leaves.length || signingKeys.length !== leaves.length) {
     throw new Error("Welcome roster and tree must have the same nonzero size.");
   }
-  if (signingKeys[0] === null) throw new Error("The founder's slot must be active.");
+  if (policy === "legacy" && signingKeys[0] === null) throw new Error("The founder's slot must be active.");
   const seen = new Set<string>();
   for (const [index, key] of signingKeys.entries()) {
     const leaf = leaves[index]!;
@@ -63,7 +65,7 @@ function restoreTree(leaves: readonly Bytes[], parentKeys: unknown): RatchetTree
 
 export function encodeWelcomeInfo(packageId: string, state: ManagedGroupState, seed: Bytes): Bytes {
   const leaves = Array.from(state.ratchetTree.iterLeaves(), (leaf) => leaf.publicKey);
-  validateSlots(state.memberSigningKeys, leaves);
+  validateSlots(state.memberSigningKeys, leaves, state.policy);
   return encodePythonJson({
     package_id: packageId,
     group_id: state.groupId,
@@ -76,7 +78,15 @@ export function encodeWelcomeInfo(packageId: string, state: ManagedGroupState, s
     parents: Object.fromEntries(Array.from(parents(state.ratchetTree), (node) => [String(node.nodeIndex), bytesToHex(node.publicKey)])),
     transcript_hash: bytesToHex(state.transcriptHash),
     seed_hash: bytesToHex(sha256(seed)),
+    ...(state.policy === "equal-member" ? { policy: state.policy } : {}),
   });
+}
+
+export interface WelcomeContext {
+  readonly groupId: string;
+  readonly epoch: number;
+  readonly ownLeafIndex: number;
+  readonly senderLeafIndex: number;
 }
 
 export class WelcomeService {
@@ -90,7 +100,9 @@ export class WelcomeService {
     };
   }
 
-  async openWelcome(invitee: User, package_: PrivateKeyPackage, welcome: Welcome, inviter: TrustedIdentity): Promise<ManagedGroupState> {
+  async openWelcome(
+    invitee: User, package_: PrivateKeyPackage, welcome: Welcome, inviter: TrustedIdentity, expected?: WelcomeContext,
+  ): Promise<ManagedGroupState> {
     const { packageId } = welcome;
     if (package_.packageId !== packageId) throw new Error("Welcome does not match the supplied private package.");
     const signed = await openHpke(package_.initPrivateKey, welcomeContext(packageId, "info"), welcome.encryptedGroupInfo);
@@ -98,6 +110,7 @@ export class WelcomeService {
     if (!verifyEd25519(inviter.signingPublicKey, signed.slice(0, 64), body)) throw new InvalidSignature("Invalid Welcome signature.");
     const info = parsePythonJsonBytes(body);
     if (!isJsonObject(info) || info.package_id !== packageId) throw new Error("Welcome package mismatch.");
+    const policy = requirePolicy(Object.hasOwn(info, "policy") ? info.policy : "legacy");
     if (typeof info.group_id === "string" && invitee.groups.has(info.group_id)) throw new Error("Group already exists locally.");
     if (!Array.isArray(info.signing_keys) || !Array.isArray(info.leaves)) throw new Error("Welcome signing keys and leaves must be arrays.");
     let signingKeys: (Bytes | null)[];
@@ -110,7 +123,7 @@ export class WelcomeService {
     } catch (cause) {
       throw new Error("Invalid key or transcript encoding in Welcome.", { cause });
     }
-    validateSlots(signingKeys, leaves);
+    validateSlots(signingKeys, leaves, policy);
 
     const { epoch, leaf_index: ownIndex, sender_leaf_index: sender, group_id: groupId, title } = info;
     const signingKey = invitee.signingPublicKey;
@@ -120,7 +133,9 @@ export class WelcomeService {
         || typeof sender !== "number" || !Number.isSafeInteger(sender) || sender < 0 || sender >= ownIndex
         || !signingKeys[sender] || !equalBytes(signingKeys[sender], inviter.signingPublicKey)
         || !signingKeys[ownIndex] || !equalBytes(signingKeys[ownIndex], signingKey)
-        || !equalBytes(leaves[ownIndex]!, ownLeafKey)) {
+        || !equalBytes(leaves[ownIndex]!, ownLeafKey)
+        || (expected !== undefined && (groupId !== expected.groupId || epoch !== expected.epoch
+          || ownIndex !== expected.ownLeafIndex || sender !== expected.senderLeafIndex))) {
       throw new Error("Welcome group state does not match the invite.");
     }
 
@@ -131,7 +146,7 @@ export class WelcomeService {
     }
     const ratchetTree = restoreTree(leaves, info.parents);
     return new ManagedGroupState({
-      groupId, title, epoch, ownLeafIndex: ownIndex, ratchetTree, transcriptHash, memberSigningKeys: signingKeys,
+      groupId, title, epoch, ownLeafIndex: ownIndex, ratchetTree, transcriptHash, memberSigningKeys: signingKeys, policy,
       privateTreeKeys: new Map([[ratchetTree.getLeaf(ownIndex).nodeIndex, package_.leafPrivateKey]]),
       epochSecrets: deriveEpochSecrets(seed),
     });

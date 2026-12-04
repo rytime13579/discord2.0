@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   ClientSecurity, EPOCH_MESSAGE_LIMIT, Proposal, PublicKeyPackage, ServerSecurity,
 } from "discord2-security-ts";
-import type { ApplicationMessage, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
+import type { ApplicationMessage, GroupPolicy, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
 import { bytesToHex, fromPythonHex as hex, utf8 } from "../src/internal/bytes.ts";
 
 interface WireIdentity { userId: string; signingKey: string }
@@ -34,7 +34,7 @@ interface WireCommit {
 }
 interface WireWelcome { version: 1; package_id: string; secrets: string; info: string }
 interface WireMessage { group_id: string; epoch: number; encrypted_sender_data: string; ciphertext: string }
-interface GroupSummary { epoch: number; transcript: string; count: number; roster: (string | null)[] }
+interface GroupSummary { epoch: number; transcript: string; policy: GroupPolicy; count: number; roster: (string | null)[] }
 interface CommitReply extends GroupSummary { commit: WireCommit }
 interface AddReply extends CommitReply { welcome: WireWelcome }
 interface PackageReply { package: WirePackage; identity: WireIdentity }
@@ -118,6 +118,7 @@ function readIdentity(identity: WireIdentity) {
 
 function verifySummary(state: ManagedGroupState, summary: GroupSummary): void {
   assert.equal(state.epoch, summary.epoch);
+  assert.equal(state.policy, summary.policy);
   assert.equal(state.epochMessageCount, summary.count);
   assert.equal(bytesToHex(state.transcriptHash), summary.transcript);
   assert.deepEqual(state.memberSigningKeys.map((key) => key === null ? null : bytesToHex(key)), summary.roster);
@@ -150,6 +151,7 @@ test("Python and TypeScript public APIs interoperate across Add, rotation and re
     let state = await bob.joinGroup(readWelcome(started.welcome), bobPackage.privatePackage, readIdentity(started.identity));
     verifySummary(state, started);
     assert.equal(state.epoch, 1);
+    assert.equal(state.policy, "equal-member");
     assert.equal(started.commit.action, "add");
 
     async function fromTypeScript(plaintext: string, recipients: readonly string[]): Promise<WireMessage> {
@@ -206,10 +208,11 @@ test("Python and TypeScript public APIs interoperate across Add, rotation and re
     await fromPython("carol", 2, "Carol joined using a TypeScript Welcome", ["alice"]);
 
     const dana = await request<PackageReply>("package", { userId: "dana" });
-    const pythonAdd = await request<AddReply>("add", { userId: "alice", package: dana.package, identity: dana.identity });
-    await applyOnBoth(pythonAdd, ["carol"]);
+    const pythonAdd = await request<AddReply>("add", { userId: "carol", package: dana.package, identity: dana.identity });
+    assert.equal(pythonAdd.commit.sender, 2);
+    await applyOnBoth(pythonAdd, ["alice"]);
     verifySummary(state, await request<GroupSummary>("join", {
-      userId: "dana", welcome: pythonAdd.welcome, inviter: started.identity,
+      userId: "dana", welcome: pythonAdd.welcome, inviter: carol.identity,
     }));
     assert.equal(state.epoch, 3);
 
@@ -223,25 +226,28 @@ test("Python and TypeScript public APIs interoperate across Add, rotation and re
     }
     assert.equal(state.rotationDue, true);
 
-    const rotation = await request<CommitReply>("rotate", { userId: "alice" });
+    const rotation = await request<CommitReply>("rotate", { userId: "dana" });
     assert.equal(rotation.commit.action, "rotate");
-    await applyOnBoth(rotation, ["carol", "dana"]);
+    assert.equal(rotation.commit.sender, 3);
+    await applyOnBoth(rotation, ["alice", "carol"]);
     assert.equal(state.epoch, 4);
     assert.equal(state.epochMessageCount, 0);
     await fromTypeScript("TypeScript after rotation", ["alice", "carol", "dana"]);
     await fromPython("alice", 0, "Python after rotation", ["carol", "dana"]);
 
-    const removal = await request<CommitReply>("remove", { userId: "alice", leafIndex: 2 });
+    const removal = await request<CommitReply>("remove", { userId: "carol", leafIndex: 0 });
     assert.equal(removal.commit.action, "remove");
+    assert.equal(removal.commit.sender, 2);
     await applyOnBoth(removal, ["dana"]);
     assert.equal(state.epoch, 5);
     assert.equal(state.epochMessageCount, 0);
-    assert.equal(state.memberSigningKeys[2], null);
-    assert.equal(state.ratchetTree.getLeaf(2).publicKey.length, 0);
-    await request("reject-removal", { userId: "carol", commit: removal.commit });
-    const postRemoval = await fromTypeScript("TypeScript after removal", ["alice", "dana"]);
-    await request("reject-message", { userId: "carol", message: postRemoval, transcript: removal.transcript });
-    await fromPython("dana", 3, "Python after removal", ["alice"]);
+    assert.equal(state.memberSigningKeys[0], null);
+    assert.equal(state.ratchetTree.getLeaf(0).publicKey.length, 0);
+    assert.equal(state.ownLeafIndex, 1);
+    await request("reject-removal", { userId: "alice", commit: removal.commit });
+    const postRemoval = await fromTypeScript("TypeScript after removal", ["carol", "dana"]);
+    await request("reject-message", { userId: "alice", message: postRemoval, transcript: removal.transcript });
+    await fromPython("dana", 3, "Python after removal", ["carol"]);
 
     child.stdin.end();
     assert.deepEqual(await closed, [0, null]);

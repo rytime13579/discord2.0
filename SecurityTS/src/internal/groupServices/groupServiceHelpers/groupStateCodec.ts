@@ -2,12 +2,12 @@ import { equalBytes } from "../../bytes.ts";
 import type { Bytes } from "../../bytes.ts";
 import { x25519PublicKey } from "../../crypto.ts";
 import { encodePythonJson, isJsonObject, parsePythonJson } from "../../pythonJson.ts";
+import type { GroupPolicy } from "../../../models/groupModels/groupPolicy.ts";
 import { ManagedGroupState } from "../../../models/groupModels/managedGroupState.ts";
 import { hasSenderRatchets } from "../../../models/groupModels/groupState.ts";
 import { RatchetTree } from "../../../models/groupModels/ratchetTree.ts";
 import { genesisTranscriptHash } from "./commitCodec.ts";
 
-const VERSION = 1;
 const FIELDS = [
   "version", "group_id", "title", "epoch", "own_leaf_index", "leaf_private_key",
   "epoch_secrets", "founder_signing_public_key", "transcript_hash",
@@ -46,8 +46,8 @@ function checkScope(epoch: unknown, ownLeafIndex: unknown): void {
   }
 }
 
-function checkGenesis(groupId: string, title: string, leaf: Bytes, key: Bytes, transcript: Bytes): void {
-  if (!equalBytes(fixedBytes(transcript), genesisTranscriptHash(groupId, title, leaf, key))) {
+function checkGenesis(groupId: string, title: string, leaf: Bytes, key: Bytes, transcript: Bytes, policy: GroupPolicy): void {
+  if (!equalBytes(fixedBytes(transcript), genesisTranscriptHash(groupId, title, leaf, key, policy))) {
     throw new Error("Epoch-zero genesis transcript hash mismatch.");
   }
 }
@@ -73,9 +73,9 @@ export function encodeEpochZero(state: ManagedGroupState): Bytes {
   }
   if (state.memberSigningKeys.length !== 1) throw new Error("Epoch-zero snapshots require a single founder signing key.");
   const signingKey = fixedBytes(state.requireActiveSigningKey(0));
-  checkGenesis(state.groupId, state.title, leaf.publicKey, signingKey, state.transcriptHash);
+  checkGenesis(state.groupId, state.title, leaf.publicKey, signingKey, state.transcriptHash, state.policy);
   return encodePythonJson({
-    version: VERSION,
+    version: state.policy === "equal-member" ? 2 : 1,
     group_id: state.groupId,
     title: state.title,
     epoch: state.epoch,
@@ -90,6 +90,7 @@ export function encodeEpochZero(state: ManagedGroupState): Bytes {
     },
     founder_signing_public_key: encodeBinary(signingKey),
     transcript_hash: encodeBinary(state.transcriptHash),
+    ...(state.policy === "equal-member" ? { policy: state.policy } : {}),
   });
 }
 
@@ -105,8 +106,10 @@ export function decodeEpochZero(snapshot: Bytes, expectedSigningPublicKey: Bytes
   if (typeof version !== "bigint" && (typeof version !== "number" || !Number.isInteger(version))) {
     throw new Error("Missing or invalid epoch-zero snapshot version.");
   }
-  if (version !== VERSION) throw new Error("Unsupported epoch-zero snapshot version.");
-  const document = fields(parsed, FIELDS);
+  if (version !== 1 && version !== 2) throw new Error("Unsupported epoch-zero snapshot version.");
+  const document = fields(parsed, version === 2 ? [...FIELDS, "policy"] : FIELDS);
+  if (version === 2 && document.policy !== "equal-member") throw new Error("Unsupported group policy for epoch-zero snapshot.");
+  const policy: GroupPolicy = version === 2 ? "equal-member" : "legacy";
   checkScope(document.epoch, document.own_leaf_index);
   const groupId = document.group_id;
   const title = document.title;
@@ -120,7 +123,7 @@ export function decodeEpochZero(snapshot: Bytes, expectedSigningPublicKey: Bytes
   const privateKey = decodeBinary(document.leaf_private_key);
   const leafPublicKey = x25519PublicKey(privateKey);
   const transcriptHash = decodeBinary(document.transcript_hash);
-  checkGenesis(groupId, title, leafPublicKey, signingKey, transcriptHash);
+  checkGenesis(groupId, title, leafPublicKey, signingKey, transcriptHash, policy);
   const saved = fields(document.epoch_secrets, SECRET_FIELDS);
   const epochSecrets = {
     initSecret: decodeBinary(saved.init_secret),
@@ -133,6 +136,6 @@ export function decodeEpochZero(snapshot: Bytes, expectedSigningPublicKey: Bytes
   ratchetTree.insertLeaf(leafPublicKey);
   return new ManagedGroupState({
     groupId, title, epoch: 0, ownLeafIndex: 0, ratchetTree, privateTreeKeys: new Map([[0, privateKey]]),
-    epochSecrets, memberSigningKeys: [signingKey], transcriptHash,
+    epochSecrets, memberSigningKeys: [signingKey], transcriptHash, policy,
   });
 }

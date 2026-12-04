@@ -1,4 +1,5 @@
 from typing import Annotated, ClassVar
+from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, StringConstraints, field_validator
 
@@ -37,6 +38,7 @@ class DeviceProof(BaseModel):
 
 
 class BrowserSessionView(BaseModel):
+    account_id: UUID
     username: str
     device_id: str | None
     device_challenge: str
@@ -64,3 +66,8 @@ class DeviceLabelUpdate(BaseModel):
             except UnicodeEncodeError:
                 raise ValueError("Device label must be valid UTF-8") from None
         return label
+
+
+class BrowserAccountView(BaseModel):
+    account_id: UUID
+    username: str

@@ -3,7 +3,9 @@ from dataclasses import replace
 import pytest
 from cryptography.exceptions import InvalidSignature, InvalidTag
 
+from SecurityPY import ServerSecurity, decode_epoch_zero, encode_epoch_zero
 from SecurityPY.models._user import _User
+from SecurityPY._services.group_services.group_service_helpers.commit_codec import _encode_body, _encode_context
 from SecurityPY._services.group_services.key_services.key_package_service import _generate_packages
 from SecurityPY._services.group_services.key_services.tree_key_service import _TreeKeyService
 from SecurityPY._services.message_services.message_service import MissingSenderGeneration
@@ -44,6 +46,48 @@ def test_add_welcome_and_existing_member_commit() -> None:
         for recipient, recipient_state in pairs:
             if recipient is not sender:
                 assert messages.decrypt(recipient_state, packet) == sender.user_id
+
+
+def test_legacy_snapshot_and_commits_keep_original_policy() -> None:
+    groups = ProtocolGroups(_TreeKeyService())
+    alice, bob, charlie = [_User(name, name.title()) for name in ("alice", "bob", "charlie")]
+    alice_identity = identity(alice)
+    legacy = groups.create_group(alice, "Legacy", policy="legacy")
+    snapshot = encode_epoch_zero(legacy)
+    founder = decode_epoch_zero(snapshot, alice_identity.signing_public_key)
+    assert founder.policy == "legacy" and encode_epoch_zero(founder) == snapshot
+
+    bob_package, = _generate_packages(bob, identity(bob).credential, 1)
+    first = groups.add_member(alice, founder, bob_package, identity(bob))
+    joined = groups.accept_welcome(bob, first.welcome, expected_inviter=alice_identity)
+    assert joined.policy == "legacy"
+    assert first.state.transcript_hash == ServerSecurity.verify_commit(
+        first.commit, policy="legacy", transcript_hash=founder.transcript_hash,
+        expected_signing_key=alice_identity.signing_public_key,
+    )
+    assert ServerSecurity.verify_commit(
+        first.commit, policy="equal-member", transcript_hash=founder.transcript_hash,
+        expected_signing_key=alice_identity.signing_public_key,
+    ) is None
+
+    charlie_package, = _generate_packages(charlie, identity(charlie).credential, 1)
+    second = groups.add_member(bob, joined, charlie_package, identity(charlie))
+    current_alice = groups.apply_commit(first.state, second.commit)
+    current_charlie = groups.accept_welcome(charlie, second.welcome, expected_inviter=identity(bob))
+    assert current_charlie.policy == current_alice.policy == second.state.policy == "legacy"
+    with pytest.raises(ValueError, match="Only the founder"):
+        _ = groups.remove_member(bob, second.state, 0)
+    with pytest.raises(ValueError, match="Only the founder"):
+        _ = groups.rotate_epoch(bob, second.state)
+
+    # A non-founder signature over the legacy context still lacks authority.
+    unauthorized = groups.remove_member(bob, replace(second.state, policy="equal-member"), 0).commit
+    body = _encode_body(_encode_context(current_charlie), unauthorized)
+    signed = replace(unauthorized, signature=bob.signing_key.sign(body + unauthorized.confirmation_tag))
+    with pytest.raises(ValueError, match="Only the founder"):
+        _ = groups.apply_commit(current_charlie, signed)
+    authorized = groups.remove_member(alice, current_alice, 1)
+    assert groups.apply_commit(current_charlie, authorized.commit).member_signing_keys[1] is None
 
 
 def test_ratchet_gaps_and_authentication_failures_preserve_progress(chat: Chat) -> None:

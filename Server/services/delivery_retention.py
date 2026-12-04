@@ -40,7 +40,8 @@ def compact_delivery(delivery: MembershipDelivery) -> None:
 
 def prune(db: Session, group: ChatGroup, closing_epoch: int) -> None:
     """Drop a closed batch's encrypted payloads once its original roster has advanced."""
-    if closing_epoch < 1 or db.get(BrowserDevice, group.founder_user_id) is None:
+    equal_member = group.policy == "equal-member"
+    if closing_epoch < 1 or (not equal_member and db.get(BrowserDevice, group.founder_user_id) is None):
         return
     prior = db.get_one(GroupEpoch, (group.group_id, closing_epoch - 1))
     if prior.delivery_pruned:
@@ -50,7 +51,7 @@ def prune(db: Session, group: ChatGroup, closing_epoch: int) -> None:
         MembershipDelivery.group_id == group.group_id, MembershipDelivery.epoch == closing_epoch,
     )))
     # Older publications can lack a founder delivery. They keep their legacy retention.
-    if all(delivery.recipient_user_id != group.founder_user_id for delivery in deliveries):
+    if not equal_member and all(delivery.recipient_user_id != group.founder_user_id for delivery in deliveries):
         return
 
     missing = db.scalar(
@@ -76,7 +77,7 @@ def prune(db: Session, group: ChatGroup, closing_epoch: int) -> None:
         message.encrypted_sender_data = b""
         message.ciphertext = b""
     for delivery in deliveries:
-        if delivery.kind in {"commit", "rotation"}:
+        if delivery.kind in {"commit", "rotation", "removed"}:
             compact_delivery(delivery)
     prior.delivery_pruned = True
 
@@ -94,6 +95,8 @@ def release_revoked_device(db: Session, device_id: str) -> None:
         for delivery in db.scalars(select(MembershipDelivery).where(
             MembershipDelivery.group_id == group_id, MembershipDelivery.recipient_user_id == device_id,
         )):
-            if delivery.kind == "welcome" and db.get(BrowserDevice, group.founder_user_id) is not None:
+            if delivery.kind == "welcome" and (
+                group.policy == "equal-member" or db.get(BrowserDevice, group.founder_user_id) is not None
+            ):
                 compact_delivery(delivery)
             prune(db, group, delivery.epoch)

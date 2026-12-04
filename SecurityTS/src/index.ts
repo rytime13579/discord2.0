@@ -3,6 +3,7 @@ export type { DecryptedMessage, EncryptedMessage, GeneratedKeyPackage, StagedCom
 export { ServerSecurity } from "./server.ts";
 export { EPOCH_MESSAGE_LIMIT, SenderRatchet } from "./models/groupModels/groupState.ts";
 export type { EpochSecrets } from "./models/groupModels/groupState.ts";
+export type { GroupPolicy } from "./models/groupModels/groupPolicy.ts";
 export { ManagedGroupState } from "./models/groupModels/managedGroupState.ts";
 export { RatchetTree, TreeNode } from "./models/groupModels/ratchetTree.ts";
 export type { AddMemberResult } from "./models/groupModels/addMemberResult.ts";
@@ -14,6 +15,7 @@ export type { SignedCommit } from "./models/keyModels/protocols/commit.ts";
 export { Proposal } from "./models/keyModels/protocols/proposal.ts";
 export type { UpdatePath, UpdatePathNode } from "./models/keyModels/protocols/proposal.ts";
 export type { Welcome } from "./models/keyModels/protocols/welcome.ts";
+export type { WelcomeContext } from "./internal/groupServices/groupServiceHelpers/welcomeService.ts";
 export type { TrustedIdentity } from "./internal/groupServices/keyServices/keyPackageService.ts";
 export { encodeEpochZero, decodeEpochZero } from "./internal/groupServices/groupServiceHelpers/groupStateCodec.ts";
 export { MissingSenderGeneration } from "./internal/messageServices/messageService.ts";

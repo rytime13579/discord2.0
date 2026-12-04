@@ -145,13 +145,18 @@ def run_web_suites(npm: str, env: Mapping[str, str]) -> bool:
     return all(results)
 
 
+class Options(argparse.Namespace):
+    with_browser_deps: bool = False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument(
         "--with-browser-deps", action="store_true",
         help="Ask Playwright to also install Chromium system libraries on supported platforms.",
     )
-    options = parser.parse_args(namespace=TestOptions())
+    options = Options()
+    _ = parser.parse_args(namespace=options)
     npm = which("npm.cmd" if os.name == "nt" else "npm")
     if npm is None:
         print("Install Node.js and npm, then rerun this command.", file=sys.stderr)

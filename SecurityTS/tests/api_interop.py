@@ -18,7 +18,7 @@ from SecurityPY import (
     ServerSecurity,
     TrustedIdentity,
 )
-from SecurityPY.tests.membership_wire import decode_commit, decode_welcome, encode_commit, encode_welcome
+from SecurityPY.membership_wire import decode_commit, decode_welcome, encode_commit, encode_welcome
 
 
 def document(value: object) -> dict[str, object]:
@@ -74,7 +74,7 @@ def json_object(value: bytes) -> object:
 
 def group_summary(state: ManagedGroupState) -> dict[str, object]:
     return {
-        "epoch": state.epoch, "transcript": state.transcript_hash.hex(),
+        "epoch": state.epoch, "transcript": state.transcript_hash.hex(), "policy": state.policy,
         "count": state.epoch_message_count,
         "roster": [key.hex() if key is not None else None for key in state.member_signing_keys],
     }
@@ -186,6 +186,7 @@ class PythonPeers:
             return group_summary(incoming.state)
         if operation == "reject-removal":
             commit = decode_commit(artifact(request["commit"]))
+            device.verify_removal(state, commit)
             try:
                 _ = device.process_commit(state, commit)
             except ValueError as error:

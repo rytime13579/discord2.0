@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { InvalidAuthenticationTag, InvalidSignature } from "../src/internal/crypto.ts";
+import { decodeEpochZero, encodeEpochZero } from "discord2-security-ts";
+import { concatBytes } from "../src/internal/bytes.ts";
+import { InvalidAuthenticationTag, InvalidSignature, signEd25519 } from "../src/internal/crypto.ts";
 import { GroupService } from "../src/internal/groupServices/groupService.ts";
+import { encodeBody, encodeContext } from "../src/internal/groupServices/groupServiceHelpers/commitCodec.ts";
 import { generatePackages } from "../src/internal/groupServices/keyServices/keyPackageService.ts";
 import { MessageService, MissingSenderGeneration } from "../src/internal/messageServices/messageService.ts";
 import { User } from "../src/models/user.ts";
@@ -42,6 +45,39 @@ test("add welcome and existing member commit", async () => {
       if (recipient !== sender) assert.equal(messages.decrypt(recipientState, packet), sender.userId);
     }
   }
+});
+
+test("legacy snapshot and commits keep their original policy", async () => {
+  const groups = new GroupService();
+  const alice = new User("alice", "Alice");
+  const bob = new User("bob", "Bob");
+  const charlie = new User("charlie", "Charlie");
+  const legacy = groups.createGroup(alice, "Legacy", "legacy-test-group", "legacy");
+  const snapshot = encodeEpochZero(legacy);
+  const founder = decodeEpochZero(snapshot, alice.signingPublicKey);
+  assert.equal(founder.policy, "legacy");
+  assert.deepEqual(encodeEpochZero(founder), snapshot);
+
+  const [bobPackage] = generatePackages(bob, identity(bob).credential, 1);
+  const first = await groups.addMember(alice, founder, bobPackage!, identity(bob));
+  const joined = await groups.acceptWelcome(bob, first.welcome, identity(alice));
+  assert.equal(joined.policy, "legacy");
+  const [charliePackage] = generatePackages(charlie, identity(charlie).credential, 1);
+  const second = await groups.addMember(bob, joined, charliePackage!, identity(charlie));
+  const currentAlice = await groups.applyCommit(first.state, second.commit);
+  const currentCharlie = await groups.acceptWelcome(charlie, second.welcome, identity(bob));
+  assert.equal(currentCharlie.policy, "legacy");
+  assert.equal(currentAlice.policy, "legacy");
+  await assert.rejects(groups.removeMember(bob, second.state, 0), /Only the founder/);
+  await assert.rejects(groups.rotateEpoch(bob, second.state), /Only the founder/);
+
+  // A non-founder signature over the legacy context still lacks authority.
+  const unauthorized = await groups.removeMember(bob, replaceState(second.state, { policy: "equal-member" }), 0);
+  const body = encodeBody(encodeContext(currentCharlie), unauthorized.commit);
+  const signature = signEd25519(bob.signingSeed, concatBytes(body, unauthorized.commit.confirmationTag));
+  await assert.rejects(groups.applyCommit(currentCharlie, { ...unauthorized.commit, signature }), /Only the founder/);
+  const { commit } = await groups.removeMember(alice, currentAlice, 1);
+  assert.equal((await groups.applyCommit(currentCharlie, commit)).memberSigningKeys[1], null);
 });
 
 test("ratchet gaps and authentication failures preserve progress", async () => {

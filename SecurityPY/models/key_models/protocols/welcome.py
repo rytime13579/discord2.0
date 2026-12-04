@@ -17,3 +17,13 @@ class Welcome:
     package_id: str
     encrypted_group_secrets: bytes
     encrypted_group_info: bytes
+
+
+@dataclass(frozen=True)
+class WelcomeContext:
+    """Identify the expected signed Welcome group, epoch, and device leaves."""
+
+    group_id: str
+    epoch: int
+    own_leaf_index: int
+    sender_leaf_index: int

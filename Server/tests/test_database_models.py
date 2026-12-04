@@ -29,6 +29,12 @@ COLUMNS = {
                         "revoked_at": "TIMESTAMP WITH TIME ZONE", "browser_name": "TEXT", "os_name": "TEXT", "label": "TEXT"},
     "browser_sessions": {"session_id": "UUID", "token_digest": "BYTEA", "account_id": "UUID",
                          "device_id": "TEXT", "expires_at": "TIMESTAMP WITH TIME ZONE"},
+    "browser_live_connections": {"connection_id": "UUID", "device_id": "TEXT", "session_id": "UUID",
+                                 "token_digest": "BYTEA", "connected_at": "TIMESTAMP WITH TIME ZONE",
+                                 "expires_at": "TIMESTAMP WITH TIME ZONE"},
+    "epoch_rotation_turns": {"group_id": "TEXT", "epoch": "BIGINT", "device_id": "TEXT",
+                             "connected_at": "TIMESTAMP WITH TIME ZONE", "deadline": "TIMESTAMP WITH TIME ZONE",
+                             "token": "UUID", "skipped_device_ids": "JSON"},
     "users": {
         "user_id": "TEXT",
         "display_name": "TEXT",
@@ -53,12 +59,16 @@ COLUMNS = {
         "group_id": "TEXT",
         "group_name": "TEXT",
         "founder_user_id": "TEXT",
+        "policy": "TEXT",
         "next_transcript_index": "BIGINT",
     },
     "group_epochs": {
         "group_id": "TEXT",
         "epoch": "BIGINT",
         "delivery_pruned": "BOOLEAN",
+        "transcript_hash": "BYTEA",
+        "committer_user_id": "TEXT",
+        "previous_message_count": "BIGINT",
     },
     "epoch_members": {
         "group_id": "TEXT",
@@ -89,6 +99,7 @@ COLUMNS = {
     },
     "group_invitations": {
         "invitation_id": "UUID", "group_id": "TEXT", "inviter_user_id": "TEXT",
+        "inviter_account_id": "UUID", "invitee_account_id": "UUID",
         "invitee_user_id": "TEXT", "status": "TEXT", "package_id": "TEXT",
         "created_at": "TIMESTAMP WITH TIME ZONE", "expires_at": "TIMESTAMP WITH TIME ZONE",
         "claimed_at": "TIMESTAMP WITH TIME ZONE", "joined_epoch": "BIGINT",
@@ -96,13 +107,17 @@ COLUMNS = {
 }
 
 NULLABLE = {
+    "group_epochs": {"transcript_hash", "committer_user_id", "previous_message_count"},
     "history_pairings": {"approver_session", "response_key", "ciphertext"},
     "browser_devices": {"revoked_at", "browser_name", "os_name", "label"},
     "browser_sessions": {"device_id"},
+    "epoch_rotation_turns": {"connected_at"},
     "messages": {"payload_digest"},
     "membership_deliveries": {"invitation_id", "payload_digest"},
     "registration_challenges": {"consumed_at"},
-    "group_invitations": {"package_id", "claimed_at", "joined_epoch"},
+    "group_invitations": {
+        "package_id", "claimed_at", "joined_epoch", "invitee_user_id", "inviter_account_id", "invitee_account_id",
+    },
 }
 
 PRIMARY_KEYS = {
@@ -114,6 +129,8 @@ PRIMARY_KEYS = {
     "browser_accounts": ("account_id",),
     "browser_devices": ("device_id",),
     "browser_sessions": ("session_id",),
+    "browser_live_connections": ("connection_id",),
+    "epoch_rotation_turns": ("group_id", "epoch"),
     "users": ("user_id",),
     "key_packages": ("package_id",),
     "package_claims": ("package_id",),
@@ -146,6 +163,10 @@ FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
         (("account_id", "browser_accounts.account_id"),),
         (("account_id", "browser_devices.account_id"), ("device_id", "browser_devices.device_id")),
     },
+    "browser_live_connections": {
+        (("device_id", "browser_devices.device_id"),), (("session_id", "browser_sessions.session_id"),),
+    },
+    "epoch_rotation_turns": {EPOCH_REFERENCE, (("device_id", "browser_devices.device_id"),)},
     "users": set(),
     "key_packages": {
         (("owner_user_id", "users.user_id"),),
@@ -159,6 +180,7 @@ FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
     },
     "group_epochs": {
         (("group_id", "chat_groups.group_id"),),
+        (("committer_user_id", "users.user_id"),),
     },
     "epoch_members": {
         EPOCH_REFERENCE,
@@ -176,6 +198,10 @@ FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
         (("group_id", "chat_groups.group_id"),),
         (("inviter_user_id", "users.user_id"),),
         (("invitee_user_id", "users.user_id"),),
+        (("inviter_account_id", "browser_accounts.account_id"),),
+        (("invitee_account_id", "browser_accounts.account_id"),),
+        (("inviter_account_id", "browser_devices.account_id"), ("inviter_user_id", "browser_devices.device_id")),
+        (("invitee_account_id", "browser_devices.account_id"), ("invitee_user_id", "browser_devices.device_id")),
         (("package_id", "key_packages.package_id"),),
         (("group_id", "group_epochs.group_id"), ("joined_epoch", "group_epochs.epoch")),
     },
@@ -190,6 +216,7 @@ def test_all_models_use_shared_metadata() -> None:
         models.Friendship,
         models.BrowserAccount,
         models.BrowserDevice,
+        models.BrowserLiveConnection,
         models.BrowserSession,
         models.HistoryBackup,
         models.HistoryEntry,
@@ -200,6 +227,7 @@ def test_all_models_use_shared_metadata() -> None:
         models.ChatGroup,
         models.GroupEpoch,
         models.EpochMember,
+        models.EpochRotationTurn,
         models.Message,
         models.RegistrationChallenge,
         models.ApiCredential,

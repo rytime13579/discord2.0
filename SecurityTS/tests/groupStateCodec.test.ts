@@ -31,6 +31,7 @@ test("round trip preserves exact founder state", () => {
   const restored = decodeEpochZero(snapshot, user.signingPublicKey);
   assert.deepEqual([restored.groupId, restored.title], [original.groupId, vector.title]);
   assert.deepEqual([restored.epoch, restored.ownLeafIndex], [0, 0]);
+  assert.equal(restored.policy, "equal-member");
   assert.deepEqual(restored.memberSigningKeys, original.memberSigningKeys);
   assert.deepEqual(restored.memberSigningKeys, [user.signingPublicKey]);
   assert.deepEqual(restored.transcriptHash, original.transcriptHash);
@@ -56,18 +57,27 @@ test("round trip preserves exact founder state", () => {
   assert.deepEqual(restored.epochSecrets, original.epochSecrets);
   assert.deepEqual(encodeEpochZero(restored), snapshot);
 
-  const previousGenesis = '["6200 genesis v1",' + JSON.stringify(original.groupId)
+  const expectedGenesis = '["6200 genesis v2",' + JSON.stringify(original.groupId)
     + ',"\\u00c9tude, \\"6200\\" \\ud83d\\udd11","' + Buffer.from(leaf.publicKey).toString("hex") + '","'
-    + Buffer.from(user.signingPublicKey).toString("hex") + '"]';
-  assert.deepEqual(restored.transcriptHash, new Uint8Array(createHash("sha256").update(previousGenesis).digest()));
+    + Buffer.from(user.signingPublicKey).toString("hex") + '","equal-member"]';
+  assert.deepEqual(restored.transcriptHash, new Uint8Array(createHash("sha256").update(expectedGenesis).digest()));
 });
 
 test("matches the Python epoch-zero snapshot bytes in both directions", () => {
   const snapshot = hex(vector.snapshot);
   assert.deepEqual(encodeEpochZero(groupState(0)), snapshot);
   const restored = decodeEpochZero(snapshot, hex(vector.aliceSigning));
+  assert.equal(restored.policy, "legacy");
   assert.deepEqual(restored.privateTreeKeysSnapshot().get(0), hex(vector.aliceLeaf));
   assert.deepEqual(encodeEpochZero(restored), snapshot);
+});
+
+test("snapshot cannot downgrade policy", () => {
+  const { user, original } = founder();
+  const fields = document(original);
+  delete fields.policy;
+  fields.version = 1;
+  assert.throws(() => decodeEpochZero(utf8(JSON.stringify(fields)), user.signingPublicKey), /genesis transcript hash mismatch/);
 });
 
 test("restored founder can add first member", async () => {
@@ -144,7 +154,8 @@ test("encode rejects inconsistent founder state", () => {
 });
 
 const invalidFields: [string, unknown, RegExp, string][] = [
-  ["version", 2, /Unsupported/, "unsupported version 2"],
+  ["version", 3, /Unsupported/, "unsupported version 3"],
+  ["policy", "legacy", /Unsupported group policy/, "unknown policy for version 2"],
   ["version", true, /invalid epoch-zero snapshot version/, "boolean version"],
   ["epoch", 1, /founder at leaf 0 in epoch 0/, "nonzero epoch"],
   ["epoch", false, /founder at leaf 0 in epoch 0/, "boolean epoch"],

@@ -10,7 +10,7 @@ Public methods list their TypeScript names and Python return types. Model fields
 Use camelCase in TypeScript APIs and preserve the existing field names and bytes at protocol and persistence boundaries.
 
 - [x] `__init__.py` → `src/index.ts`
-  - Both package roots expose the façades, models and results: `AddMemberResult`, `ApplicationMessage`, `ClientSecurity`, `DecryptedMessage`, `EPOCH_MESSAGE_LIMIT`, `EncryptedMessage`, `EpochRotationResult`, `EpochSecrets`, `GeneratedKeyPackage`, `ManagedGroupState`, `MissingSenderGeneration`, `PrivateKeyPackage`, `Proposal`, `PublicKeyPackage`, `RatchetTree`, `RemoveMemberResult`, `SenderRatchet`, `ServerSecurity`, `SignedCommit`, `StagedCommit`, `TreeNode`, `TrustedIdentity`, `UpdatePath`, `UpdatePathNode`, `Welcome`, `decode_epoch_zero` (`decodeEpochZero`), and `encode_epoch_zero` (`encodeEpochZero`).
+  - Both package roots expose the façades, models and results: `AddMemberResult`, `ApplicationMessage`, `ClientSecurity`, `DecryptedMessage`, `EPOCH_MESSAGE_LIMIT`, `EncryptedMessage`, `EpochRotationResult`, `EpochSecrets`, `GeneratedKeyPackage`, `GroupPolicy`, `ManagedGroupState`, `MissingSenderGeneration`, `PrivateKeyPackage`, `Proposal`, `PublicKeyPackage`, `RatchetTree`, `RemoveMemberResult`, `SenderRatchet`, `ServerSecurity`, `SignedCommit`, `StagedCommit`, `TreeNode`, `TrustedIdentity`, `UpdatePath`, `UpdatePathNode`, `Welcome`, `WelcomeContext`, `decode_epoch_zero` (`decodeEpochZero`), and `encode_epoch_zero` (`encodeEpochZero`).
 - [x] `_services/group_services/group_service.py` → `src/internal/groupServices/groupService.ts`
   - `_GroupService` → `GroupService` (internal).
     - `__init__` → `constructor`
@@ -24,7 +24,7 @@ Use camelCase in TypeScript APIs and preserve the existing field names and bytes
   - `decode_epoch_zero` → `decodeEpochZero` → `ManagedGroupState`
   - Internal functions: `_fixed_bytes`, `_encode_binary`, `_decode_binary`, `_unique_object`, `_fields`, `_check_scope`, `_check_genesis`, `_restore_epoch_zero`.
 - [x] `_services/group_services/group_service_helpers/welcome_service.py` → `src/internal/groupServices/groupServiceHelpers/welcomeService.ts`
-  - `_WelcomeInfo` → the object written by `encodeWelcomeInfo` and checked by `openWelcome`. Fields: `package_id`, `group_id`, `title`, `epoch`, `sender_leaf_index`, `leaf_index`, `signing_keys`, `leaves`, `parents`, `transcript_hash`, `seed_hash`.
+  - `_WelcomeInfo` → the object written by `encodeWelcomeInfo` and checked by `openWelcome`. Fields: `package_id`, `group_id`, `title`, `epoch`, `sender_leaf_index`, `leaf_index`, `signing_keys`, `leaves`, `parents`, `transcript_hash`, `seed_hash`, and `policy` for equal-member groups.
   - `_WelcomeService` → `WelcomeService` (internal).
     - `__init__` → `constructor`
     - Internal methods: `_build_welcome`, `_open_welcome`, `_restore_tree`, `_parents`, `_welcome_context`, `_encode`, `_validate_slots`.
@@ -58,6 +58,7 @@ Use camelCase in TypeScript APIs and preserve the existing field names and bytes
     - `remove_member` → `removeMember` → `RemoveMemberResult` (async)
     - `rotate_epoch` → `rotateEpoch` → `EpochRotationResult` (async)
     - `process_commit` → `processCommit` → `StagedCommit` (async)
+    - `verify_removal` → `verifyRemoval` → `None`
     - `merge_commit` → `mergeCommit` → `ManagedGroupState`
     - `join_group` → `joinGroup` → `ManagedGroupState` (async)
     - `encrypt_message` → `encryptMessage` → `EncryptedMessage`
@@ -82,8 +83,10 @@ Use camelCase in TypeScript APIs and preserve the existing field names and bytes
     - Internal methods: `_require_init_secret`, `_has_sender_ratchets`, `_copy_for_message`.
   - `EpochSecrets`. Fields: `init_secret`, `encryption_secret`, `sender_data_secret`, `confirmation_key`, `membership_key`.
   - `SenderRatchet`. Fields: `chain_secret`, `next_generation`.
+- [x] `models/group_models/group_policy.py` → `src/models/groupModels/groupPolicy.ts`
+  - `GroupPolicy` holds `legacy` or `equal-member`. Both implementations encode the same policy into the matching signed Commit context.
 - [x] `models/group_models/managed_group_state.py` → `src/models/groupModels/managedGroupState.ts`
-  - `ManagedGroupState` extends `GroupState`. Fields: `member_signing_keys`, `transcript_hash`.
+  - `ManagedGroupState` extends `GroupState`. Fields: `member_signing_keys`, `transcript_hash`, `policy`.
     - `require_active_signing_key` → `requireActiveSigningKey` → `bytes`
 - [x] `models/group_models/ratchet_tree.py` → `src/models/groupModels/ratchetTree.ts`
   - `RatchetTree`.

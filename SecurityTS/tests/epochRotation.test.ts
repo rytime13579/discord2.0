@@ -119,7 +119,8 @@ test("early rotation and replay do not advance", async () => {
   await assert.rejects(groups.applyCommit(managed(bob, groupId), result.commit), /remaining epoch messages/);
   assert.equal(managed(bob, groupId).epochMessageCount, 6);
   assert.equal(messages.decrypt(managed(bob, groupId), seventh), "seventh");
-  await assert.rejects(groups.rotateEpoch(bob, managed(bob, groupId)), /Only the founder/);
+  const peerRotation = await groups.rotateEpoch(bob, managed(bob, groupId));
+  assert.deepEqual((await groups.applyCommit(managed(alice, groupId), peerRotation.commit)).transcriptHash, peerRotation.state.transcriptHash);
   await assert.rejects(groups.applyCommit(managed(bob, groupId), { ...result.commit, signature: new Uint8Array(64) }), InvalidSignature);
   assert.equal((await groups.applyCommit(managed(bob, groupId), result.commit)).epochMessageCount, 0);
   assert.throws(() => new Proposal(groupId, managed(bob, groupId).epoch, 0, "rotate", null, 1), /membership payload/);

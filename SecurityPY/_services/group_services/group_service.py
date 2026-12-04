@@ -6,11 +6,11 @@ from hmac import compare_digest, digest
 from secrets import token_bytes
 from uuid import uuid4
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from ...models.group_models.add_member_result import AddMemberResult
 from ...models.group_models.epoch_rotation_result import EpochRotationResult
+from ...models.group_models.group_policy import GroupPolicy, require_committer
 from ...models.group_models.group_state import EpochSecrets
 from ...models.group_models.managed_group_state import ManagedGroupState
 from ...models.group_models.ratchet_tree import RatchetTree, TreeNode
@@ -20,7 +20,7 @@ from ...models.key_models.protocols.commit import Commit, SignedCommit
 from ...models.key_models.protocols.proposal import Proposal
 from ...models.key_models.protocols.welcome import Welcome
 from ...models._user import _User
-from .group_service_helpers.commit_codec import _genesis_transcript_hash, _encode_context, _encode_body
+from .group_service_helpers.commit_codec import _genesis_transcript_hash, _encode_context, _encode_body, verify_commit_signature
 from .group_service_helpers.epoch_key_schedule import _derive_epoch_secrets, _derive_next_seed
 from .group_service_helpers.welcome_service import _WelcomeService
 from .key_services.key_package_service import TrustedIdentity, _verify_package, _consume_package
@@ -33,7 +33,7 @@ __all__ = ["_GroupService"]
 """Coordinate group creation and membership changes. Creation stores the founder's
 initial state, and accepting a Welcome stores the invitee's state. Adding or
 removing a member returns a staged state for the committer and a signed Commit for
-other continuing members. Only the founder can remove a member."""
+other continuing members."""
 class _GroupService:
     """Coordinate group creation and membership changes."""
 
@@ -42,7 +42,7 @@ class _GroupService:
         self._welcomes: _WelcomeService = _WelcomeService()
 
     def _create_group(
-        self, creator: _User, title: str, *, group_id: str | None = None,
+        self, creator: _User, title: str, *, group_id: str | None = None, policy: GroupPolicy = "equal-member",
     ) -> ManagedGroupState:
         """Create a group with the given title for the creator, store its epoch-zero state on the creator, and return that state."""
         if group_id is None:
@@ -63,7 +63,8 @@ class _GroupService:
             _private_tree_keys={0: leaf_key},
             _epoch_secrets=_derive_epoch_secrets(seed),
             member_signing_keys=(signing_key,),
-            transcript_hash=_genesis_transcript_hash(group_id, title, public_key, signing_key),
+            transcript_hash=_genesis_transcript_hash(group_id, title, public_key, signing_key, policy),
+            policy=policy,
         )
         creator.groups[group_id] = state
         return state
@@ -78,8 +79,7 @@ class _GroupService:
         """Verify the invitee package against the expected identity and return the committer’s signed Add Commit, Welcome and next state from the supplied state."""
         sender = state.own_leaf_index
         signing_key = committer.signing_key
-        if signing_key.public_key().public_bytes_raw() != state.member_signing_keys[sender]:
-            raise ValueError("The committer does not own this group state.")
+        self._require_local_committer(committer, state, "add")
         if not _verify_package(invitee, expected):
             raise ValueError("The invitee's key package failed verification.")
 
@@ -121,11 +121,8 @@ class _GroupService:
     ) -> EpochRotationResult:
         """Stage a signed key refresh without changing the membership roster."""
         sender = state.own_leaf_index
-        if sender != 0:
-            raise ValueError("Only the founder at leaf 0 may rotate the epoch.")
         signing_key = committer.signing_key
-        if signing_key.public_key().public_bytes_raw() != state.require_active_signing_key(sender):
-            raise ValueError("The committer does not own the founder's signing key.")
+        self._require_local_committer(committer, state, "rotate")
         if not state.rotation_due:
             raise ValueError("The epoch message limit has not been reached.")
 
@@ -162,15 +159,10 @@ class _GroupService:
         state: ManagedGroupState,
         target_leaf_index: int,
     ) -> RemoveMemberResult:
-        """Use the founder and current state to remove the target leaf index and return the signed Remove Commit and staged next state."""
+        """Remove the target leaf and return the signed Commit and staged next state."""
         sender = state.own_leaf_index
-        if sender != 0:
-            raise ValueError("Only the founder at leaf 0 may remove members.")
-
         signing_key = committer.signing_key
-        public_key = signing_key.public_key().public_bytes_raw()
-        if public_key != state.require_active_signing_key(sender):
-            raise ValueError("The committer does not own the founder's signing key.")
+        self._require_local_committer(committer, state, "remove", target_leaf_index)
 
         tree, roster = self._stage_remove(state, target_leaf_index)
         context = _encode_context(state)
@@ -218,9 +210,6 @@ class _GroupService:
         """Return a copied tree and signing roster with the target leaf index marked vacant in both, preserving indices from the supplied state."""
         if type(target_leaf_index) is not int:
             raise ValueError("The removal target must be an integer leaf index.")
-        if target_leaf_index == 0:
-            raise ValueError("The founder cannot remove itself.")
-
         # Reject negative, out-of-range, and already-vacant targets.
         _ = state.require_active_signing_key(target_leaf_index)
 
@@ -230,31 +219,43 @@ class _GroupService:
         roster[target_leaf_index] = None
         return tree, tuple(roster)
 
+    @staticmethod
+    def _require_local_committer(
+        user: _User, state: ManagedGroupState, action: str, target: int | None = None,
+    ) -> None:
+        sender = state.own_leaf_index
+        if user.signing_key.public_key().public_bytes_raw() != state.require_active_signing_key(sender):
+            raise ValueError("The committer does not own this group state.")
+        require_committer(state.policy, sender, action, target)
+
+    @staticmethod
+    def _verify_remote_commit(state: ManagedGroupState, commit: Commit, context: bytes) -> bytes:
+        if not isinstance(commit, SignedCommit):
+            raise ValueError("Expected a signed Commit.")
+        if (commit.group_id, commit.epoch) != (state.group_id, state.epoch):
+            raise ValueError("Commit group or epoch mismatch.")
+        sender = commit.sender_leaf_index
+        if type(sender) is not int or sender == state.own_leaf_index:
+            raise ValueError("Invalid remote committer.")
+        return verify_commit_signature(context, commit, state.require_active_signing_key(sender), state.policy)
+
+    def _verify_removal(self, state: ManagedGroupState, commit: SignedCommit) -> None:
+        """Authenticate a Commit addressed to the removed local leaf."""
+        _ = self._verify_remote_commit(state, commit, _encode_context(state))
+        proposal = commit.proposals[0]
+        if proposal.action != "remove" or proposal.target_leaf_index != state.own_leaf_index:
+            raise ValueError("The Commit does not remove this device.")
+
     def _apply_commit(
         self,
         state: ManagedGroupState,
         commit: Commit,
     ) -> ManagedGroupState:
         """Verify a remote membership Commit against the current state and return the continuing member’s next group state."""
-        if not isinstance(commit, SignedCommit):
-            raise ValueError("Expected a signed Commit.")
-        if (commit.group_id, commit.epoch) != (state.group_id, state.epoch):
-            raise ValueError("Commit group or epoch mismatch.")
-
         sender = commit.sender_leaf_index
-        if type(sender) is not int or sender == state.own_leaf_index:
-            raise ValueError("Invalid remote committer.")
-        sender_key = state.require_active_signing_key(sender)
-
-        if len(commit.proposals) != 1:
-            raise ValueError("Expected exactly one membership proposal.")
-        proposal = commit.proposals[0]
-
         context = _encode_context(state)
-        # The codec checks the proposal's group, epoch, sender, action, and payload.
-        body = _encode_body(context, commit)
-        verifier = Ed25519PublicKey.from_public_bytes(sender_key)
-        verifier.verify(commit.signature, body + commit.confirmation_tag)
+        body = self._verify_remote_commit(state, commit, context)
+        proposal = commit.proposals[0]
 
         roster: tuple[bytes | None, ...]
         if proposal.action == "add":
@@ -270,9 +271,6 @@ class _GroupService:
             roster = (*state.member_signing_keys, invitee.signing_public_key)
 
         elif proposal.action == "remove":
-            if sender != 0:
-                raise ValueError("Only the founder at leaf 0 may remove members.")
-
             target = proposal.target_leaf_index
             if target is None:
                 raise ValueError("The Remove proposal is missing its target.")
@@ -282,8 +280,6 @@ class _GroupService:
             tree, roster = self._stage_remove(state, target)
 
         elif proposal.action == "rotate":
-            if sender != 0:
-                raise ValueError("Only the founder at leaf 0 may rotate the epoch.")
             if not state.rotation_due:
                 raise ValueError("Process the remaining epoch messages before rotating.")
             tree = deepcopy(state.ratchet_tree)
@@ -362,6 +358,7 @@ class _GroupService:
             _epoch_secrets=secrets,
             member_signing_keys=roster,
             transcript_hash=sha256(body + commit.confirmation_tag).digest(),
+            policy=state.policy,
         )
         return updated
 

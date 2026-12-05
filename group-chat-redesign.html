@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Group Chat · Frontend Concept</title>
+<style>
+:root{font:15px/1.5 system-ui,sans-serif;color:#182726;background:#f2f5f3;--muted:#536761;--line:#dce6e1;--green:#19574b;--mint:#e4f3eb}
+*{box-sizing:border-box}body{margin:0}button,input,select{font:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.56}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #54a58f;outline-offset:3px}h1,h2,h3,p{margin:0}h1{font-size:clamp(2.3rem,6vw,3.7rem);letter-spacing:-.065em;line-height:1.06}h2{font-size:1.15rem;letter-spacing:-.02em}h3{font-size:.85rem;color:var(--muted)}small,.muted{color:var(--muted)}.layout{min-height:100vh;display:grid;grid-template-columns:238px minmax(0,1fr)}aside{background:#152b28;color:#effbf6;padding:25px 16px;display:flex;flex-direction:column;gap:24px}.brand{display:flex;align-items:center;gap:10px;font-size:1.15rem;font-weight:750}.mark{background:#b8ecd0;color:#173d32;padding:5px 10px;border-radius:10px}nav{display:grid;gap:5px}aside h2{font-size:.76rem;color:#aac3b9;margin:0 9px 7px;text-transform:uppercase;letter-spacing:.1em}.nav{display:flex;align-items:center;justify-content:space-between;gap:7px;text-align:left;background:transparent;border:0;color:#d5e9e0;padding:9px 11px;border-radius:9px;width:100%}.nav:hover,.nav[aria-current=page]{background:#2b4941;color:white}.profile{margin-top:auto;display:flex;align-items:center;gap:9px}.profile small{color:#aac3b9;display:block}.workspace{min-width:0}.top{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:15px clamp(16px,4vw,52px);background:#fff;border-bottom:1px solid var(--line)}main{max-width:1260px;margin:auto;padding:clamp(20px,5vw,52px)}.stack{display:grid;gap:16px}.card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:19px;min-width:0}.heading,.row,.person,.actions,form.inline{display:flex;align-items:center;gap:10px}.heading,.row{justify-content:space-between}.row{padding:12px 0;border-top:1px solid var(--line);flex-wrap:wrap}.row:first-child{border-top:0}.person{min-width:0;overflow-wrap:anywhere}.person small{display:block}.avatar{flex:none;width:37px;height:37px;display:grid;place-items:center;border-radius:12px;background:var(--mint);color:var(--green);font-size:.8rem;font-weight:750}.avatar.lilac{background:#efe7fa;color:#654782}.avatar.peach{background:#fae9df;color:#834c33}.pill{background:var(--mint);color:#234f43;border-radius:999px;padding:3px 8px;font-size:.77rem;white-space:nowrap}.online{color:#17634f}.actions,form.inline{flex-wrap:wrap}.btn{border:1px solid #cbdad3;border-radius:8px;background:#fff;color:#234239;padding:7px 11px;font-weight:650;font-size:.86rem}.btn:hover,.btn[aria-pressed=true]{background:var(--mint)}.primary,.primary:hover{background:var(--green);color:#fff;border-color:var(--green)}input,select{border:1px solid #bdcfc5;border-radius:8px;padding:8px 10px;min-width:0;background:#fff;color:inherit}form.inline input{flex:1;min-width:130px}form.inline,.filters,.section{margin-top:13px}.empty{padding:10px 0;color:var(--muted)}.status{margin-bottom:14px;color:var(--green)}.status:empty{display:none}.thread{min-height:240px;max-height:55vh;overflow:auto}.message{padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.message p{white-space:pre-wrap}.members{margin-top:10px}dialog{width:min(425px,calc(100% - 28px));border:1px solid var(--line);border-radius:16px;padding:22px;color:inherit}dialog::backdrop{background:#10211bb0}dialog form{display:grid;gap:12px}
+@media(max-width:620px){.layout{grid-template-columns:1fr}aside{gap:12px;padding:14px}aside nav{display:flex;flex-wrap:wrap}.nav{width:auto}.top{flex-wrap:wrap}.card{padding:15px}}
+.group-heading{display:flex;align-items:center;justify-content:space-between;margin:0 2px 5px 0}
+.group-heading h2{margin-bottom:0}
+.add-group{width:32px;height:32px;border:1px solid #58766d;border-radius:8px;background:transparent;color:#effbf6;font-size:1.25rem;line-height:1}
+.add-group:hover{background:#2b4941}
+.page-title{margin:0;font-size:1.35rem;line-height:1.25;letter-spacing:-.025em;overflow-wrap:anywhere}
+.layout:has(.chat-main){height:100dvh;grid-template-rows:minmax(0,1fr)}
+.layout:has(.chat-main) aside{overflow:auto}
+.workspace:has(.chat-main){display:flex;flex-direction:column;min-height:0}
+.top{flex:none;background:#e4eee9;border-bottom-color:#cadbd2}
+.workspace:has(.friends-main,.inbox-main,.settings-main){background:#fff}
+.inbox-main{max-width:none;padding:16px clamp(16px,4vw,52px) 32px}
+.friends-main,.settings-main{max-width:none;padding:0}
+.settings-button{margin-left:auto;border:0;border-radius:8px;padding:5px 9px;background:transparent;color:#effbf6;font-size:1.25rem}
+.settings-button:hover,.settings-button[aria-current=page]{background:#2b4941}
+.recovery-form{display:grid;gap:8px}
+.recovery-form .primary{justify-self:start;margin-top:6px}
+.friends-main .status:not(:empty){margin:0;padding:8px clamp(16px,4vw,52px);border-bottom:1px solid var(--line)}
+.friends-tabs{display:flex;gap:20px;padding:0 clamp(16px,4vw,52px);border-bottom:1px solid var(--line);background:#fff}
+.friends-tab{border:0;border-bottom:3px solid transparent;background:transparent;color:var(--muted);padding:13px 3px 10px;font-weight:650}
+.friends-tab:hover,.friends-tab[aria-selected=true]{color:var(--green)}
+.friends-tab[aria-selected=true]{border-bottom-color:var(--green)}
+.friends-panel{padding:16px clamp(16px,4vw,52px) 32px}
+.friends-summary{display:flex;justify-content:flex-end;margin-bottom:10px}
+.add-friends-card{width:100%}
+.add-friends-card .inline{margin-top:0}
+.chat-main{display:flex;flex:1;flex-direction:column;width:100%;min-height:0;max-width:none;margin:0;padding:0}
+.chat-main .status:not(:empty){margin:0;padding:8px 24px;border-bottom:1px solid var(--line)}
+.chat-main #view{flex:1;min-height:0}
+.chat-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(210px,250px);height:100%;background:#fff}
+.conversation{display:flex;flex-direction:column;min-width:0;min-height:0}
+.chat-layout .thread{flex:1;min-height:0;max-height:none;padding:12px 24px}
+.chat-layout #compose{flex:none;margin:0;padding:12px 24px 0;border-top:1px solid var(--line)}
+.chat-layout .member-panel{overflow:auto;padding:18px 16px;border-left:1px solid var(--line);background:#f6f9f7}
+.chat-note{flex:none;padding:6px 24px 12px;font-size:.82rem}
+.presence{display:inline-flex;align-items:center;gap:5px;font-size:.82rem;color:var(--muted)}
+.presence::before{content:"";width:7px;height:7px;border-radius:50%;background:#7a8883}
+.presence.online{color:#17634f}
+.presence.online::before{background:#23946f}
+@media(max-width:760px){
+  .layout:has(.chat-main){height:auto;grid-template-rows:auto}
+  .chat-layout{grid-template-columns:1fr;height:auto}
+  .conversation{height:max(320px,65dvh)}
+  .chat-layout .member-panel{border-left:0;border-top:1px solid var(--line)}
+  .chat-layout .thread,.chat-layout #compose,.chat-note{padding-inline:16px}
+}
+#create-group{background:#18352e;color:#f5fff9;border-color:#3e6458;max-height:calc(100dvh - 28px)}
+#create-group input:not([type=checkbox]){width:100%;background:#102821;color:#f5fff9;border-color:#698d80}
+#create-group input::placeholder,#create-group small,#create-group .empty{color:#c5dbd1}
+#create-group fieldset{margin:0;padding:0;border:0;min-width:0}
+#create-group legend{padding:0;margin-bottom:6px;font-weight:650}
+.friend-options{max-height:min(240px,34dvh);overflow:auto;margin-top:8px}
+.friend-option{display:flex;align-items:center;gap:12px;padding:9px 4px;border-bottom:1px solid #3e6458;cursor:pointer}
+.friend-option[hidden]{display:none}
+.friend-option input{width:18px;height:18px;flex:none;accent-color:#a8e8c7}
+#create-form .actions{justify-content:flex-end}
+#create-form .primary{background:#b8ecd0;color:#12382d;border-color:#b8ecd0}
+</style>
+</head>
+<body>
+<div class="layout">
+<aside>
+  <div class="brand"><span class="mark" aria-hidden="true">G</span> Group Chat</div>
+  <nav id="navigation" aria-label="Workspace"></nav>
+  <section><div class="group-heading"><h2>Groups</h2><button type="button" class="add-group" id="new-group" aria-label="Create group chat" title="Create group chat">+</button></div><nav id="groups" aria-label="Groups"></nav></section>
+  <div class="profile"><span class="avatar" aria-hidden="true">RM</span><div><strong>Ryan Martin</strong><small>@rytime</small></div><button type="button" class="settings-button" id="settings-button" aria-label="Settings" title="Settings" data-action="navigate" data-id="devices"><span aria-hidden="true">⚙</span></button></div>
+</aside>
+<div class="workspace">
+  <header class="top"><div id="location"><h1 class="page-title" tabindex="-1" id="page-title">Friends</h1></div><span class="pill">Prototype · Sample data</span></header>
+  <main id="main"><div class="status" id="status" role="status"></div><div id="view"></div></main>
+</div>
+</div>
+<dialog id="invite" aria-labelledby="invite-title">
+  <form id="invite-form">
+    <h2 id="invite-title">Invite to group</h2><p id="recipient"></p>
+    <label for="select-group">Group</label><select id="select-group" required></select>
+    <div class="actions"><button class="btn primary">Send invitation</button><button class="btn" type="button" id="close-invite">Cancel</button></div>
+  </form>
+</dialog>
+<dialog id="create-group" aria-labelledby="create-title">
+  <form id="create-form">
+    <h2 id="create-title">Create group chat</h2>
+    <label for="group-name">Group name</label>
+    <input id="group-name" name="groupName" required maxlength="80" autofocus>
+    <fieldset>
+      <legend>Choose friends</legend>
+      <input id="friend-search" type="search" aria-label="Search friends" placeholder="Search by name or username" autocomplete="off">
+      <div id="friend-options" class="friend-options"></div>
+      <p id="friend-search-empty" class="empty" role="status" hidden></p>
+    </fieldset>
+    <div class="actions"><button type="button" class="btn" id="close-create">Cancel</button><button class="btn primary">Create</button></div>
+  </form>
+</dialog>
+<script>
+"use strict";
+const people = {
+  jordank: ["Jordan Kim", "JK", "lilac", true],
+  mayacodes: ["Maya Chen", "MC", "", true],
+  "eli.dev": ["Eli Brooks", "EB", "peach", false],
+  nora: ["Nora Patel", "NP", "peach", true],
+  cedarfox: ["Cameron Reed", "CR", "lilac", false],
+  skye: ["Skye Lewis", "SL", "", true]
+};
+const initial = {
+  friends: {jordank:"friend", mayacodes:"friend", "eli.dev":"friend", nora:"incoming", skye:"sent"},
+  groups: {
+    course: {name:"Course Project", members:["jordank","mayacodes"], canInvite:true, 
+      messages:[["Jordan Kim","I pushed the updated workspace layout."],["Maya Chen","I’ll check the invitation states next."]]},
+    weekend: {name:"Weekend Plans", members:["eli.dev"], canInvite:true, messages:[["Eli Brooks","Saturday still works for me."]]}
+  },
+  invitations: {
+    study: {name:"Study Room", by:"mayacodes", state:"pending"},
+    workshop: {name:"Workshop", by:"eli.dev", state:"pending"}
+  },
+  sent: [], page:"people"
+};
+const key = "group-chat-redesign-concept-v1";
+let state = structuredClone(initial);
+try { const saved = localStorage.getItem(key); if (saved) state = JSON.parse(saved); } catch {}
+let friendsTab = "online";
+let settingsTab = "manage";
+const settingsTabs = {manage:"Manage devices", recover:"Recover history"};
+const friendsTabs = {online:"Online", all:"All friends", add:"Add friends"};
+let query = "";
+let invitee = "";
+const $ = id => document.getElementById(id);
+const escape = value => String(value).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;").replaceAll("'","&#39;");
+function save() { try { localStorage.setItem(key, JSON.stringify(state)); } catch {} }
+function button(label, action, id = "", primary = false) {
+  return `<button type="button" class="btn${primary ? " primary" : ""}" data-action="${action}" data-id="${escape(id)}">${label}</button>`;
+}
+function person(username, detail) {
+  const [name, initials, color] = people[username];
+  return `<div class="person"><span class="avatar ${color}" aria-hidden="true">${initials}</span><div><strong>${name}</strong><small>${detail}</small></div></div>`;
+}
+function row(content, controls = "") {
+  return `<div class="row">${content}${controls ? `<div class="actions">${controls}</div>` : ""}</div>`;
+}
+function list(items, empty) { return items.join("") || `<p class="empty">${empty}</p>`; }
+function pill(label) { return `<span class="pill">${label}</span>`; }
+function eligible(username) {
+  return Object.entries(state.groups).filter(([id, group]) => group.canInvite &&
+    !group.members.includes(username) && !state.sent.some(item => item.group === id && item.username === username));
+}
+function navigation(label, page, extra = "") {
+  return `<button type="button" class="nav" data-action="navigate" data-id="${page}" ${state.page === page ? 'aria-current="page"' : ""}>${escape(label)}${extra}</button>`;
+}
+function workspaceTabs(page, title, tabs, active) {
+  return `<div class="friends-tabs" role="tablist" aria-label="${title}">
+    ${Object.entries(tabs).map(([id,label]) =>
+      `<button class="friends-tab" type="button" role="tab" id="${page}-tab-${id}" data-action="${page}-tab" data-id="${id}" aria-controls="${page}-panel" aria-selected="${active === id}" tabindex="${active === id ? 0 : -1}">${label}</button>`).join("")}
+  </div>`;
+}
+function friendsView() {
+  const friends = Object.keys(people).filter(name => state.friends[name] === "friend");
+  const results = Object.keys(people).filter(name => name.includes(query));
+  const labels = {friend:"Already friends", incoming:"Respond in Inbox", sent:"Request pending"};
+  return `${workspaceTabs("friends","Friends",friendsTabs,friendsTab)}
+  <section class="friends-panel" role="tabpanel" id="friends-panel" aria-labelledby="friends-tab-${friendsTab}" tabindex="0">
+    ${friendsTab !== "add" ? `
+      <div class="friends-summary">${pill(friends.filter(name => people[name][3]).length + " online")}</div>
+      ${list(friends.filter(name => friendsTab === "all" || people[name][3]).map(name =>
+        row(person(name, `@${name} · ${people[name][3] ? '<span class="online">Online</span>' : "Offline"}`),
+        eligible(name).length ? button("Invite to group","invite",name) : pill("No eligible groups"))),
+        friendsTab === "online" ? "No friends are online." : "You haven’t added any friends yet.")}` : `
+    <div class="card add-friends-card">
+      <form class="inline" id="search"><input name="username" type="search" aria-label="Username" placeholder="Search by username" value="${escape(query)}"><button class="btn primary">Search</button></form>
+      ${query ? list(results.map(name => row(person(name, "@" + name),
+        labels[state.friends[name]] ? pill(labels[state.friends[name]]) : button("Send request","request",name,true))), "No matching usernames.") : '<p class="empty">Try @cedarfox or @nora.</p>'}
+    </div>`}
+  </section>`;
+}
+
+function inboxView() {
+  const requests = Object.entries(state.friends);
+  const incoming = requests.filter(([, status]) => status === "incoming");
+  const invitations = Object.entries(state.invitations).filter(([, item]) => ["pending","joining"].includes(item.state));
+  const sent = requests.filter(([, status]) => status === "sent").map(([name]) => row(person(name,"Friend request"),pill("Pending")));
+  return `<div class="stack">
+    <section class="card"><h2>Friend requests</h2>${list(incoming.map(([name]) =>
+      row(person(name,"@" + name),button("Accept","accept-friend",name,true) + button("Decline","decline-friend",name))), "No pending friend requests.")}</section>
+    <section class="card"><h2>Group invitations</h2>${list(invitations.map(([id,item]) => row(
+      `<div><strong>${item.name}</strong><br><small>${item.state === "joining" ?
+        "Completing the join on Firefox on CachyOS" :
+        "Invited by @" + item.by}</small></div>`,
+      item.state === "joining" ? pill("Joining…") : button("Accept","accept-group",id,true) + button("Decline","decline-group",id))), "No pending group invitations.")}</section>
+    <section class="card"><h2>Sent</h2>${list(sent.concat(state.sent.map(item =>
+      row(person(item.username, "Invited to " + escape(state.groups[item.group].name)),pill("Pending")))), "No outgoing requests or invitations.")}</section>
+  </div>`;
+}
+function devicesView() {
+  return `${workspaceTabs("settings","Settings",settingsTabs,settingsTab)}
+    <section class="friends-panel" role="tabpanel" id="settings-panel" aria-labelledby="settings-tab-${settingsTab}" tabindex="0">
+    ${settingsTab === "manage" ? `<div class="card"><h2>Enrolled browsers</h2>
+      ${row('<div><strong>Firefox on CachyOS</strong><br><small>Ryan’s desktop</small></div>',pill("Current device"))}
+      ${row('<div><strong>Chrome on Android</strong><br><small>Pixel 8</small></div>')}
+      ${row('<strong>Safari on macOS</strong>')}
+    </div>` : `<div class="card">
+      <form class="recovery-form" id="recover-history">
+        <p class="muted" id="recovery-help">In the app, use a transfer code from a signed-in browser. Try sample code <strong>DEMO-6200</strong> here to restore a sample message to Course Project.</p>
+        <label for="source-device">Source device</label>
+        <select id="source-device" name="source" required>
+          <option value="">Select a device</option>
+          <option>Chrome on Android · Pixel 8</option>
+          <option>Safari on macOS</option>
+        </select>
+        <label for="transfer-code">Transfer code</label>
+        <input id="transfer-code" name="code" type="password" required maxlength="32" autocomplete="off" aria-describedby="recovery-help">
+        <button class="btn primary">Sync message history</button>
+      </form>
+    </div>`}
+  </section>`;
+}
+
+function presence(online) {
+  return `<span class="presence${online ? " online" : ""}">${online ? "Online" : "Offline"}</span>`;
+}
+function chatView(group) {
+  const currentUser = '<div class="person"><span class="avatar" aria-hidden="true">RM</span><div><strong>Ryan Martin</strong><small>@rytime · You</small></div></div>';
+  return `<div class="chat-layout"><section class="conversation" aria-label="Conversation">
+    <div class="thread" id="thread" tabindex="0" role="log" aria-label="Messages">${list(group.messages.map(([sender,body]) =>
+      `<div class="message"><strong>${escape(sender)}</strong><p>${escape(body)}</p></div>`), "No messages yet.")}</div>
+    <form class="inline" id="compose"><input name="message" aria-label="Message" placeholder="Write a message" required maxlength="2000"><button class="btn primary">Send</button></form>
+    <p class="muted chat-note">Messages are simulated and stored in this browser.</p></section>
+    <section class="member-panel"><div class="heading"><h2>Members</h2>${pill(1 + group.members.length)}</div>
+      <div class="members">${row(currentUser,presence(true))}${group.members.map(name => row(person(name,"@" + name),presence(people[name][3]))).join("")}</div></section></div>`;
+}
+function render(message = "") {
+  const group = state.groups[state.page];
+  const title = group?.name || {people:"Friends",inbox:"Inbox",devices:"Settings"}[state.page];
+  const count = Object.values(state.friends).filter(status => status === "incoming").length +
+    Object.values(state.invitations).filter(item => item.state === "pending").length;
+  $("navigation").innerHTML = navigation("Friends","people") + navigation("Inbox","inbox",count ? pill(count) : "");
+  $("groups").innerHTML = Object.entries(state.groups).map(([id,item]) => navigation(item.name,id)).join("");
+  $("page-title").textContent = title;
+  if (state.page === "devices") $("settings-button").setAttribute("aria-current","page");
+  else $("settings-button").removeAttribute("aria-current");
+  $("main").className = group ? "chat-main" : ({people:"friends-main", inbox:"inbox-main", devices:"settings-main"}[state.page] || "");
+  $("status").textContent = message;
+  $("view").innerHTML = group ? chatView(group) : {people:friendsView,inbox:inboxView,devices:devicesView}[state.page]();
+  const thread = $("thread");
+  if (thread) thread.scrollTop = thread.scrollHeight;
+  save();
+}
+let joinTimer;
+function scheduleJoins() {
+  clearTimeout(joinTimer);
+  const next = Object.entries(state.invitations).find(([, item]) => item.state === "joining");
+  if (!next) return;
+  joinTimer = setTimeout(() => {
+    const [id, item] = next;
+    state.groups[id] = {name:item.name,members:[item.by],canInvite:true,messages:[]};
+    item.state = "joined";
+    state.page = id;
+    render("You joined " + item.name + ".");
+    $("page-title").focus();
+    scheduleJoins();
+  }, 1300);
+}
+document.addEventListener("click", event => {
+  const control = event.target.closest("[data-action]");
+  if (!control) return;
+  const {action,id} = control.dataset;
+  const invitation = state.invitations[id];
+  let message = "";
+  switch (action) {
+    case "navigate": state.page = id; break;
+    case "settings-tab": settingsTab = id; break;
+    case "friends-tab": friendsTab = id; break;
+    case "request": state.friends[id] = "sent"; message = "Friend request sent to @" + id + "."; break;
+    case "accept-friend": state.friends[id] = "friend"; message = "You’re now friends with @" + id + "."; break;
+    case "decline-friend": delete state.friends[id]; message = "Friend request declined."; break;
+    case "accept-group":
+      invitation.state = "joining";
+      message = "Invitation accepted on Firefox on CachyOS.";
+      scheduleJoins();
+      break;
+    case "decline-group": invitation.state = "declined"; message = "Group invitation declined."; break;
+    case "invite":
+      invitee = id;
+      $("recipient").textContent = "Choose a group for @" + id + ".";
+      $("select-group").replaceChildren(...eligible(id).map(([key,item]) => new Option(item.name,key)));
+      $("invite").showModal();
+      return;
+  }
+  render(message);
+  if (action === "navigate") $("page-title").focus();
+  else [...document.querySelectorAll("[data-action]")].find(item =>
+    item.dataset.action === action && item.dataset.id === id)?.focus();
+});
+document.addEventListener("keydown", event => {
+  const tab = event.target.closest(".friends-tab");
+  if (!tab || !["ArrowLeft","ArrowRight","Home","End"].includes(event.key)) return;
+  event.preventDefault();
+  const settings = tab.dataset.action === "settings-tab";
+  const tabs = Object.keys(settings ? settingsTabs : friendsTabs);
+  const index = tabs.indexOf(settings ? settingsTab : friendsTab);
+  const offset = event.key === "ArrowLeft" ? -1 : 1;
+  const destination = {Home:tabs[0], End:tabs.at(-1)}[event.key] || tabs[(index + offset + tabs.length) % tabs.length];
+  $((settings ? "settings" : "friends") + "-tab-" + destination).click();
+});
+document.addEventListener("input", event => {
+  if (event.target.id === "transfer-code") event.target.setCustomValidity("");
+});
+document.addEventListener("submit", event => {
+  event.preventDefault();
+  const data = new FormData(event.target);
+  switch (event.target.id) {
+    case "search":
+      query = String(data.get("username")).trim().toLowerCase().replace(/^@/,"");
+      render();
+      $("search").elements.username.focus();
+      break;
+    case "invite-form": {
+      const group = $("select-group").value;
+      if (!eligible(invitee).some(([id]) => id === group)) return;
+      state.sent.push({username:invitee,group});
+      $("invite").close();
+      render("Invitation to " + state.groups[group].name + " sent to @" + invitee + ".");
+      break;
+    }
+    case "recover-history": {
+      const code = $("transfer-code");
+      if (String(data.get("code")).trim().toUpperCase() !== "DEMO-6200") {
+        code.setCustomValidity("Enter the sample transfer code DEMO-6200.");
+        code.reportValidity();
+        return;
+      }
+      const message = "Here are the notes from our first project meeting.";
+      const messages = state.groups.course.messages;
+      if (!messages.some(([sender, body]) => sender === "Jordan Kim" && body === message)) {
+        messages.unshift(["Jordan Kim",message]);
+      }
+      render("Sample history synced to Course Project.");
+      $("page-title").focus();
+      break;
+    }
+    case "create-form": {
+      const input = $("group-name");
+      const name = String(data.get("groupName")).trim();
+      if (!name) {
+        input.setCustomValidity("Enter a group name.");
+        input.reportValidity();
+        return;
+      }
+      const id = "group-" + crypto.randomUUID();
+      const members = data.getAll("members").filter(username => state.friends[username] === "friend");
+      state.groups[id] = {name,members,canInvite:true,messages:[]};
+      state.page = id;
+      $("create-group").close();
+      render();
+      $("page-title").focus();
+      break;
+    }
+    case "compose": {
+      const message = String(data.get("message")).trim();
+      if (!message) return;
+      state.groups[state.page].messages.push(["Ryan Martin",message]);
+      render();
+      $("compose").elements.message.focus();
+      break;
+    }
+  }
+});
+function filterCreateFriends() {
+  const search = $("friend-search").value.trim().toLowerCase().replace(/^@/,"");
+  const options = $("friend-options").querySelectorAll(".friend-option");
+  for (const option of options) {
+    const username = option.dataset.username;
+    option.hidden = !username.includes(search) && !people[username][0].toLowerCase().includes(search);
+  }
+  const empty = $("friend-search-empty");
+  empty.hidden = [...options].some(option => !option.hidden);
+  empty.textContent = empty.hidden ? "" : options.length ? "No friends match your search." : "You haven’t added any friends yet.";
+}
+$("friend-search").addEventListener("input", filterCreateFriends);
+$("new-group").addEventListener("click", () => {
+  $("create-form").reset();
+  $("group-name").setCustomValidity("");
+  const friends = Object.keys(people).filter(username => state.friends[username] === "friend");
+  $("friend-options").innerHTML = friends.map(username =>
+    `<label class="friend-option" data-username="${escape(username)}"><input type="checkbox" name="members" value="${escape(username)}">${person(username,"@" + escape(username))}</label>`).join("");
+  filterCreateFriends();
+  $("create-group").showModal();
+});
+$("group-name").addEventListener("input", () => $("group-name").setCustomValidity(""));
+$("close-create").addEventListener("click", () => $("create-group").close());
+$("close-invite").addEventListener("click", () => $("invite").close());
+render();
+scheduleJoins();
+</script>
+</body>
+</html>

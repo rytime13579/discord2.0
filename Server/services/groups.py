@@ -8,13 +8,15 @@ from sqlalchemy.orm import Session
 from SecurityPY import EPOCH_MESSAGE_LIMIT, PublicKeyPackage, ServerSecurity
 from SecurityPY.membership_wire import decode_commit, decode_welcome
 
-from ..models import BrowserDevice, ChatGroup, EpochMember, GroupEpoch, GroupInvitation, KeyPackage
+from ..models import BrowserAccount, BrowserDevice, ChatGroup, EpochMember, GroupEpoch, GroupInvitation, KeyPackage
 from ..models import MembershipDelivery, Message, User
 from ..schemas.epoch_roster_update import EpochRosterResponse
 from ..schemas.group_registration import GroupRegistration, GroupResponse
+from ..schemas.group_roster import GroupRoster, GroupRosterMember
 from ..schemas.membership_delivery import MembershipPublication
 from ..schemas.rotation_turn import RotationTurn
-from . import epoch_rotation
+from . import browser_presence, epoch_rotation
+from .browser_auth import now
 from .delivery_retention import device_is_revoked, lock_revocation, revoked_members
 from .live_updates import account_topic, notify, notify_devices
 
@@ -68,6 +70,29 @@ def roster(db: Session, group_id: str, epoch: int) -> list[str]:
         EpochMember.epoch == epoch,
     )
     return sorted(db.scalars(query))
+
+
+def current_roster(db: Session, group_id: str, caller: str) -> GroupRoster:
+    with db.begin():
+        lock_revocation(db)
+        if db.get(ChatGroup, group_id, with_for_update={"read": True}) is None:
+            raise UnknownGroup("Unknown group")
+        epoch = current_epoch(db, group_id)
+        if device_is_revoked(db, caller) or db.get(EpochMember, (group_id, epoch, caller)) is None:
+            raise Forbidden("Current group membership is required")
+
+        online = {device_id for device_id, _ in browser_presence.connected_devices(db, group_id, epoch, now())}
+        rows = db.execute(
+            select(EpochMember.user_id, BrowserAccount.username)
+            .outerjoin(BrowserDevice, BrowserDevice.device_id == EpochMember.user_id)
+            .outerjoin(BrowserAccount, BrowserAccount.account_id == BrowserDevice.account_id)
+            .where(EpochMember.group_id == group_id, EpochMember.epoch == epoch)
+            .order_by(EpochMember.user_id)
+        ).tuples()
+        return GroupRoster(epoch=epoch, members=[
+            GroupRosterMember(device_id=device_id, username=username, online=device_id in online)
+            for device_id, username in rows
+        ])
 
 
 def store_epoch(

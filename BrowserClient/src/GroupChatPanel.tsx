@@ -6,6 +6,7 @@ import { BrowserAuthError } from "./chat/browserAuth";
 import type { BrowserSession } from "./chat/browserAuth";
 import type { Person } from "./chat/people";
 import { CreateGroupDialog } from "./CreateGroupDialog";
+import { GroupMembers } from "./GroupMembers";
 import { HistoryRestore } from "./HistoryRestore";
 import { Settings } from "./Settings";
 import { connectLiveUpdates } from "./chat/liveUpdates";
@@ -311,23 +312,11 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
               <section className="member-panel" aria-labelledby="members-heading">
                 <div className="member-heading">
                   <h2 id="members-heading">Members</h2>
-                  <span className="people-state">{group.members.length}</span>
+                  <span className="people-state">{group.epoch === null ? 0 : group.members.length}</span>
                 </div>
-                <ul className="people-list" aria-label="Group devices">
-                  {group.members.map((id) => (
-                    <li key={id}>
-                      <div className="member-identity">
-                        <span className="workspace-avatar" aria-hidden="true">{id === deviceId ? username.slice(0, 2).toUpperCase() : id.slice(-2).toUpperCase()}</span>
-                        <div>{id === deviceId ? username : id}{id === deviceId && <small>You</small>}</div>
-                      </div>
-                      {group.canManage && id !== deviceId && (
-                        <button type="button" disabled={busy} onClick={() => void perform((service) => service.remove(group.id, id))}>
-                          Remove device
-                        </button>
-                      )}
-                    </li>
-                  ))}
-                </ul>
+                <GroupMembers key={"members-" + group.id} group={group} session={session} active={page === "Chat"}
+                  update={peopleUpdate} busy={busy}
+                  remove={(id) => void perform((service) => service.remove(group.id, id))} />
                 {failedInvitations && failedInvitations.length > 0 && (
                   <section className="invite-failures" aria-labelledby="invite-failures-title">
                     <h3 id="invite-failures-title">Invitations to retry</h3>

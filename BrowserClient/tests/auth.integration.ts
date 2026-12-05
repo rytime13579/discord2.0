@@ -707,9 +707,12 @@ test("the signed-in workspace keeps group chat live across pages and fits narrow
     expect(await founder.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
     await expect(conversation.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
 
-    await members.getByRole("listitem").filter({ hasText: memberId })
-      .getByRole("button", { name: "Remove device" }).click();
+    const removedRow = members.getByRole("list", { name: "Group devices" }).getByRole("listitem").filter({ hasText: memberId });
+    await removedRow.getByRole("button", { name: "Remove device" }).click();
     await expect(member.getByText("Membership ended")).toBeVisible();
+    await expect(removedRow).toHaveCount(0);
+    await expect(member.getByRole("list", { name: "Group devices" }).getByRole("listitem")).toHaveCount(0);
+    expect((await member.request.get("/api/groups/" + groupId + "/roster")).status()).toBe(403);
     await expect(member.getByRole("textbox", { name: "Message" })).toBeDisabled();
     await expect(member.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
     await expect(member.getByRole("list", { name: "Messages" })).toContainText("Reply after returning");
@@ -1422,7 +1425,10 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
       }
       const upstream = socket.connectToServer();
       connected++;
-      drop = () => socket.close({ code: 1012 });
+      drop = async () => {
+        await upstream.close({ code: 1000 });
+        await socket.close({ code: 1012 });
+      };
       upstream.onClose((code) => {
         memberCloseCode = code;
         void socket.close({ code: code ?? 1000 });
@@ -1445,13 +1451,22 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
     }))).toBe(false);
     await anonymous.close();
 
-    await authenticate(founder, "live-chat-pair", true);
+    const founderDevice = await authenticate(founder, "live-chat-pair", true);
     const device = await authenticate(member, "live-chat-pair");
     await authenticate(outsider, "live-outsider", true);
     await expect.poll(() => outsideHints).toBeGreaterThan(0);
     const initialOutsideHints = outsideHints;
     await joinPair(founder, member, "Live test room");
     const group = "/api/groups/" + await activeGroupId(founder);
+    const roster = founder.getByRole("list", { name: "Group devices" });
+    const ownRow = roster.getByRole("listitem").filter({ hasText: founderDevice });
+    const peerRow = roster.getByRole("listitem").filter({ hasText: device });
+    await expect(roster.getByRole("listitem")).toHaveCount(2);
+    await expect(ownRow).toContainText("@live-chat-pair");
+    await expect(ownRow).toContainText("Current device");
+    await expect(peerRow).toContainText("@live-chat-pair");
+    await expect(peerRow.getByText("Online", { exact: true })).toBeVisible();
+    expect((await outsider.request.get(group + "/roster")).status()).toBe(403);
     const beforeSend = memberHints;
     duplicate = true;
     await send(founder, "live without polling");
@@ -1473,12 +1488,15 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
     expect(drop).toBeDefined();
     await drop?.();
     await expect.poll(() => blockedReconnects).toBeGreaterThan(0);
+    await expect(peerRow.getByText("Offline", { exact: true })).toBeVisible();
+    await expect(ownRow.getByText("Online", { exact: true })).toBeVisible();
     await send(founder, "missed while disconnected");
     await expect(founder.getByText("missed while disconnected", { exact: true })).toBeVisible();
     await expect(inbox.getByText("missed while disconnected", { exact: true })).toHaveCount(0);
     const priorConnections = connected;
     paused = false;
     await expect.poll(() => connected).toBeGreaterThan(priorConnections);
+    await expect(peerRow.getByText("Online", { exact: true })).toBeVisible();
     await expect(inbox.getByText("missed while disconnected", { exact: true })).toHaveCount(1);
     await expect(inbox.getByText("live without polling", { exact: true })).toHaveCount(1);
 
@@ -1493,6 +1511,7 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
     await expect(member.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
     await openGroup(founder, "Live test room");
     await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+    await expect(peerRow).toHaveCount(0);
   } finally {
     await first.close();
     await second.close();

@@ -276,6 +276,22 @@ input, select {
 .member-panel h2 { font-size: 1.15rem; margin: 0; }
 .member-identity .workspace-avatar { background: var(--mint); color: var(--green); }
 .member-identity small { display: block; color: var(--muted); }
+.member-presence {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.member-presence::before {
+  content: "";
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: #7a8883;
+}
+.member-presence[data-online="true"] { color: #17634f; }
+.member-presence[data-online="true"]::before { background: #23946f; }
 .member-invite { margin-block-start: 1rem; }
 
 .people-heading, .people-list > li {

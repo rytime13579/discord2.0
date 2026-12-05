@@ -65,7 +65,7 @@ async function createGroup(page: Page, name: string) {
   await page.getByRole("button", { name: "Create group chat" }).click();
   const dialog = page.getByRole("dialog", { name: "Create group chat" });
   await dialog.getByLabel("Group name").fill(name);
-  await dialog.getByRole("button", { name: "Create group", exact: true }).click();
+  await dialog.getByRole("button", { name: "Create", exact: true }).click();
 }
 
 test("profiles share an account and keep separate identities across reload, renewal and revocation", async ({ browser, baseURL }) => {
@@ -219,7 +219,7 @@ test("Friends and Inbox share live requests, invitation eligibility, and presenc
 
     await expect(views(sender).getByRole("button")).toHaveText(["Online", "All friends", "Add friends"]);
     await expect(views(sender).getByRole("button", { name: "Online" })).toHaveAttribute("aria-pressed", "true");
-    await expect(sender.getByText("No friends yet.")).toBeVisible();
+    await expect(sender.getByRole("region", { name: "Online friends" }).getByText("No friends yet.")).toBeVisible();
     await search(sender, "PEOPLE-SENDER");
     await expect(sender.getByText("No matching usernames were found.")).toBeVisible();
     await sender.route("**/api/browser/discover?*", (route) => route.fulfill({
@@ -352,6 +352,154 @@ test("Friends and Inbox share live requests, invitation eligibility, and presenc
     await senderContext.close();
     await recipientContext.close();
     await otherContext.close();
+  }
+});
+
+test("sidebar creation preserves filtered selections and retries only failed invitations in the new group", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser authentication test URL.");
+  test.setTimeout(65_000);
+  const [founderContext, firstContext, secondContext] = await Promise.all(
+    [browser.newContext({ baseURL }), browser.newContext({ baseURL }), browser.newContext({ baseURL })],
+  );
+  const headers = { Origin: baseURL, "X-Chat-CSRF": "1" };
+  const room = "Same group name";
+  try {
+    await founderContext.routeWebSocket("**/api/browser/live", () => {});
+    const founder = await founderContext.newPage();
+    const first = await firstContext.newPage();
+    const second = await secondContext.newPage();
+    await authenticate(founder, "create-founder", true);
+    const firstDevice = await authenticate(first, "create-alex", true);
+    await authenticate(second, "create-briar", true);
+
+    async function makeFriend(friend: Page) {
+      const session = await friend.request.get("/api/browser/session");
+      const { account_id } = await session.json() as { account_id: string };
+      expect((await founder.request.post("/api/browser/friend-requests", {
+        headers, data: { recipient_id: account_id },
+      })).ok()).toBe(true);
+      const requests = await friend.request.get("/api/browser/friend-requests");
+      const { incoming } = await requests.json() as { incoming: { request_id: string }[] };
+      expect(incoming).toHaveLength(1);
+      expect((await friend.request.put("/api/browser/friend-requests/" + incoming[0]!.request_id + "/decision", {
+        headers, data: { decision: "accept" },
+      })).ok()).toBe(true);
+      return account_id;
+    }
+    const alex = await makeFriend(first);
+    const briar = await makeFriend(second);
+    await sync(founder);
+
+    await createGroup(founder, room);
+    const original = await activeGroupId(founder);
+    const originalInvitations = await founder.request.get("/api/invitations");
+    expect(originalInvitations.ok()).toBe(true);
+    expect(await originalInvitations.json()).toEqual([]);
+
+    const registrationStarted = hold();
+    const releaseRegistration = hold();
+    const registrations: { id: string; body: string | null }[] = [];
+    const sent: { id: string; account: string }[] = [];
+    await founder.route(/\/api\/groups\/[0-9a-f-]+$/, async (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      const id = route.request().url().split("/").at(-1)!;
+      registrations.push({ id, body: route.request().postData() });
+      if (registrations.length !== 1) return route.continue();
+      registrationStarted.release();
+      await releaseRegistration.untilReleased;
+      expect((await route.fetch()).ok()).toBe(true);
+      await route.abort();
+    });
+    await founder.route("**/api/groups/*/invitations/friends/*", async (route) => {
+      const parts = new URL(route.request().url()).pathname.split("/");
+      const id = parts.at(-4)!;
+      const account = parts.at(-1)!;
+      sent.push({ id, account });
+      if (account === briar && sent.filter((item) => item.account === briar).length === 1) {
+        return route.fulfill({ status: 503, json: { detail: "Invitations temporarily unavailable" } });
+      }
+      await route.continue();
+    });
+
+    await founder.getByRole("button", { name: "Create group chat" }).click();
+    const dialog = founder.getByRole("dialog", { name: "Create group chat" });
+    await expect(dialog.getByLabel("Group name")).toBeFocused();
+    await dialog.getByLabel("Group name").fill(room);
+    const search = dialog.getByRole("searchbox", { name: "Search friends" });
+    const alexOption = dialog.getByRole("checkbox", { name: "@create-alex" });
+    const briarOption = dialog.getByRole("checkbox", { name: "@create-briar" });
+    await search.fill(" @CREATE-ALEX ");
+    await alexOption.check();
+    await expect(briarOption).toHaveCount(0);
+    await search.fill("briar");
+    await briarOption.check();
+    await expect(alexOption).toHaveCount(0);
+    await search.fill("no matching friend");
+    await expect(dialog.getByText("No friends match your search.")).toBeVisible();
+    await expect(dialog.getByText("2 selected")).toBeVisible();
+    await search.clear();
+    await expect(alexOption).toBeChecked();
+    await expect(briarOption).toBeChecked();
+
+    try {
+      await dialog.getByRole("button", { name: "Create", exact: true }).click();
+      await registrationStarted.untilReleased;
+      await expect(dialog.getByRole("button", { name: "Creating…" })).toBeDisabled();
+      await dialog.locator("form").evaluate((form: HTMLFormElement) => form.requestSubmit());
+      expect(registrations).toHaveLength(1);
+      expect(sent).toEqual([]);
+    } finally {
+      releaseRegistration.release();
+    }
+
+    await expect(dialog.getByRole("alert")).toBeVisible();
+    await dialog.getByRole("button", { name: "Retry registration" }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(registrations).toEqual([registrations[0], registrations[0]]);
+    const created = registrations[0]!.id;
+    expect(created).not.toBe(original);
+    expect(await activeGroupId(founder)).toBe(created);
+    await expect(groups(founder).getByRole("button", { name: room, exact: true })).toHaveCount(2);
+    await expect(founder.getByRole("heading", { level: 1, name: room })).toBeVisible();
+    expect(sent).toEqual([{ id: created, account: alex }, { id: created, account: briar }]);
+
+    const failures = founder.getByRole("region", { name: "Invitations to retry" });
+    await expect(failures.getByRole("listitem")).toHaveCount(1);
+    await expect(failures).toContainText("@create-briar");
+    await expect(failures).toContainText("Invitations temporarily unavailable");
+    const roster = founder.getByRole("list", { name: "Group devices" });
+    await expect(roster.getByRole("listitem")).toHaveCount(1);
+    await openPage(first, "Inbox");
+    await openPage(second, "Inbox");
+    const pending = (page: Page) => page.getByRole("list", { name: "Incoming group invitations" });
+    await expect(pending(first)).toContainText("Invitation pending");
+    await expect(pending(second)).toHaveCount(0);
+
+    await failures.getByRole("button", { name: "Retry invitations" }).click();
+    await expect(failures).toHaveCount(0);
+    await expect(pending(second)).toContainText("Invitation pending");
+    expect(sent).toEqual([{ id: created, account: alex }, { id: created, account: briar }, { id: created, account: briar }]);
+    expect(registrations).toHaveLength(2);
+    await expect(groups(founder).getByRole("button")).toHaveCount(2);
+    const invitations = await founder.request.get("/api/invitations?direction=outgoing");
+    expect(invitations.ok()).toBe(true);
+    const rows = await invitations.json() as { group_id: string; invitee_account_id: string; status: string }[];
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(expect.arrayContaining([alex, briar].map((account) => expect.objectContaining({
+      group_id: created, invitee_account_id: account, status: "pending",
+    }))));
+
+    await first.getByRole("button", { name: "Accept invitation" }).click();
+    await expect(pending(first)).toContainText("Joining");
+    await expect(roster.getByRole("listitem")).toHaveCount(1);
+    await sync(founder);
+    await openPage(founder, "Inbox");
+    await founder.getByRole("button", { name: "Enroll device" }).click();
+    await groups(founder).locator('button[value="' + created + '"]').click();
+    await expect(roster.getByRole("listitem")).toHaveCount(2);
+    await expect(roster).toContainText(firstDevice);
+  } finally {
+    await Promise.all([founderContext.close(), firstContext.close(), secondContext.close()]);
   }
 });
 

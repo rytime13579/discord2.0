@@ -4,6 +4,8 @@ import { GroupChat, GroupEpochPending } from "./chat/groupChat";
 import type { ChatView, Invitation } from "./chat/groupChat";
 import { BrowserAuthError } from "./chat/browserAuth";
 import type { BrowserSession } from "./chat/browserAuth";
+import type { Person } from "./chat/people";
+import { CreateGroupDialog } from "./CreateGroupDialog";
 import { HistoryRestore } from "./HistoryRestore";
 import { Settings } from "./Settings";
 import { connectLiveUpdates } from "./chat/liveUpdates";
@@ -21,8 +23,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
   const [view, setView] = useState<ChatView>({ groups: [], invitations: [] });
   const [selected, select] = useState("");
   const [destination, navigate] = useState<WorkspacePage>();
-  const [createError, setCreateError] = useState("");
-  const createDialog = useRef<HTMLDialogElement>(null);
+  const [inviteFailures, setInviteFailures] = useState(new Map<string, { friend: Person; message: string }[]>());
   const thread = useRef<HTMLDivElement>(null);
   const followThread = useRef(true);
   const [busy, setBusy] = useState(false);
@@ -134,6 +135,9 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
   const page = destination ?? (group ? "Chat" : "Friends");
   const groupId = group?.id;
   const history = group?.history;
+  const failedInvitations = groupId ? inviteFailures.get(groupId)?.filter(({ friend }) =>
+    !view.invitations.some((item) => item.group_id === groupId && item.inviter_user_id === deviceId
+      && item.invitee_account_id === friend.account_id)) : undefined;
 
   useLayoutEffect(() => {
     followThread.current = true;
@@ -144,21 +148,31 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
     if (page === "Chat" && list && followThread.current) list.scrollTop = list.scrollHeight;
   }, [groupId, history, page]);
 
-  function createGroup(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const name = String(new FormData(form).get("group")).trim();
-    if (!name) return;
-    setCreateError("");
-    void perform(async (service) => {
-      select(await service.create(name));
-      navigate("Chat");
-    }, setCreateError).then((created) => {
-      if (created) {
-        form.reset();
-        createDialog.current?.close();
+  async function inviteGroupFriends(service: GroupChat, id: string, invitees: Person[]) {
+    const failures: { friend: Person; message: string }[] = [];
+    for (const friend of invitees) {
+      try {
+        await service.inviteFriend(id, friend.account_id);
+      } catch (problem) {
+        if (problem instanceof BrowserAuthError && problem.status === 401) throw problem;
+        failures.push({ friend, message: problem instanceof Error ? problem.message : "Could not send invitation." });
       }
+    }
+    setInviteFailures((current) => {
+      const next = new Map(current);
+      if (failures.length) next.set(id, failures);
+      else next.delete(id);
+      return next;
     });
+  }
+
+  function createGroup(name: string, id: string, invitees: Person[], report: (message: string) => void) {
+    return perform(async (service) => {
+      const created = await service.create(name, id);
+      select(created);
+      navigate("Chat");
+      if (invitees.length) await inviteGroupFriends(service, created, invitees);
+    }, report);
   }
 
   const actionError = error instanceof GroupEpochPending
@@ -184,11 +198,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
         <section className="group-sidebar">
           <div className="group-heading">
             <h2>Groups</h2>
-            <button className="add-group" type="button" aria-label="Create group chat" title="Create group chat"
-              disabled={!chat || busy} onClick={() => {
-                setCreateError("");
-                createDialog.current?.showModal();
-              }}>+</button>
+            <CreateGroupDialog friends={relationships.data?.friends} busy={!chat || busy} create={createGroup} />
           </div>
           <nav aria-label="Groups">
             {view.groups.map((item) => (
@@ -318,6 +328,20 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                     </li>
                   ))}
                 </ul>
+                {failedInvitations && failedInvitations.length > 0 && (
+                  <section className="invite-failures" aria-labelledby="invite-failures-title">
+                    <h3 id="invite-failures-title">Invitations to retry</h3>
+                    <ul className="people-list">
+                      {failedInvitations.map(({ friend, message }) => (
+                        <li key={friend.account_id}><strong>@{friend.username}</strong><span>{message}</span></li>
+                      ))}
+                    </ul>
+                    <button type="button" disabled={busy || !group.canManage} onClick={() => void perform((service) =>
+                      inviteGroupFriends(service, group.id, failedInvitations.map(({ friend }) => friend)))}>
+                      Retry invitations
+                    </button>
+                  </section>
+                )}
                 {group.canManage && (
                   <form key={group.id} className="member-invite" onSubmit={(event) =>
                     submit(event, "target", (service, value) => service.invite(group.id, value, group.policy))}>
@@ -335,17 +359,6 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
           )}
         </main>
       </div>
-      <dialog className="create-group" ref={createDialog} aria-labelledby="create-group-title">
-        <h2 id="create-group-title">Create group chat</h2>
-        {createError && <p role="alert">{createError}</p>}
-        <form onSubmit={createGroup}>
-          <label>Group name <input name="group" required disabled={busy} /></label>
-          <div className="actions">
-            <button type="button" onClick={() => createDialog.current?.close()}>Cancel</button>
-            <button className="primary" disabled={!chat || busy}>Create group</button>
-          </div>
-        </form>
-      </dialog>
     </div>
   );
 }

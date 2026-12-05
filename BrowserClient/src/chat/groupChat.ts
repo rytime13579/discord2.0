@@ -210,15 +210,19 @@ export class GroupChat {
     return withChatStore(this.deviceId, initial, use);
   }
 
-  async create(name: string): Promise<string> {
+  async create(name: string, id: string = crypto.randomUUID()): Promise<string> {
     return this.run(async (data, save) => {
-      const id = crypto.randomUUID();
-      const state = this.security.createGroup(id, name);
-      const group = newGroup(id, name, state, [this.deviceId], false);
-      data.groups.push(group);
-      await save();
+      let group = data.groups.find((entry) => entry.id === id);
+      if (group) {
+        if (group.name !== name) throw new Error("The saved group has a different name.");
+      } else {
+        const state = this.security.createGroup(id, name);
+        group = newGroup(id, name, state, [this.deviceId], false);
+        data.groups.push(group);
+        await save();
+      }
       await this.register(group, save);
-      return id;
+      return group.id;
     });
   }
 

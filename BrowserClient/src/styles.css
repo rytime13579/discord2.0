@@ -121,6 +121,10 @@ input, select {
 .workspace-sidebar nav { display: grid; gap: 5px; }
 .workspace-sidebar button { color: inherit; background: transparent; }
 .workspace-sidebar nav button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   inline-size: 100%;
   border: 0;
   text-align: start;
@@ -283,7 +287,50 @@ input, select {
   gap: 0.75rem;
 }
 
-.people > .people-heading { justify-content: flex-end; margin-block-end: 1rem; }
+.inbox-count {
+  border-radius: 999px;
+  padding: 2px 8px;
+  background: var(--mint);
+  color: var(--green);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.friends-views {
+  display: flex;
+  gap: clamp(8px, 3vw, 20px);
+  padding-inline: clamp(16px, 4vw, 52px);
+  border-block-end: 1px solid var(--line);
+}
+
+.friends-views button {
+  padding: 12px 3px 9px;
+  border: 0;
+  border-block-end: 3px solid transparent;
+  border-radius: 0;
+  color: var(--muted);
+}
+
+.friends-views button:hover, .friends-views button[aria-pressed="true"] {
+  background: #fff;
+  color: var(--green);
+}
+
+.friends-views button[aria-pressed="true"] { border-block-end-color: var(--green); }
+
+.friend-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  max-inline-size: none;
+}
+
+.people-panel h2 {
+  margin-block: 0 0.75rem;
+  font-size: 1.15rem;
+}
+
+.people-panel h2 + p { margin-block: 0; }
+
 .people-panel {
   background: #fff;
   border: 1px solid var(--line);
@@ -294,7 +341,6 @@ input, select {
 }
 
 .people-panel h3 { margin-block: 0 0.75rem; }
-.people-panel h4 { margin-block: 0.75rem 0.25rem; }
 
 .people-search {
   display: flex;

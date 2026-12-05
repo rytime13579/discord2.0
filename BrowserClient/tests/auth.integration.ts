@@ -140,7 +140,7 @@ test("profiles share an account and keep separate identities across reload, rene
   }
 });
 
-test("friends share requests, invitations, and live presence across browser profiles", async ({ browser, baseURL }) => {
+test("Friends and Inbox share live requests, invitation eligibility, and presence across browser profiles", async ({ browser, baseURL }) => {
   if (!baseURL) throw new Error("Missing browser authentication test URL.");
   test.setTimeout(60_000);
   const senderContext = await browser.newContext({ baseURL });
@@ -154,14 +154,22 @@ test("friends share requests, invitations, and live presence across browser prof
     const recipientDevice = await authenticate(recipient, "people-recipient", true);
     expect(await authenticate(other, "people-recipient")).not.toBe(recipientDevice);
 
+    const views = (page: Page) => page.getByRole("group", { name: "Friends views" });
+    const inboxButton = (page: Page) => page.getByRole("navigation", { name: "Workspace" })
+      .getByRole("button", { name: "Inbox", exact: true });
+    const requests = (page: Page) => page.getByRole("list", { name: "Incoming friend requests" });
+    const sentRequests = sender.getByRole("list", { name: "Sent friend requests" });
     async function search(page: Page, username: string) {
       await openPage(page, "Friends");
+      await views(page).getByRole("button", { name: "Add friends" }).click();
       const discover = page.getByRole("region", { name: "Discover users" });
       await discover.getByLabel("Search by username").fill(username);
       await discover.getByRole("button", { name: "Search", exact: true }).click();
       return discover.getByRole("list", { name: "Search results" });
     }
 
+    await expect(views(sender).getByRole("button")).toHaveText(["Online", "All friends", "Add friends"]);
+    await expect(views(sender).getByRole("button", { name: "Online" })).toHaveAttribute("aria-pressed", "true");
     await expect(sender.getByText("No friends yet.")).toBeVisible();
     await search(sender, "PEOPLE-SENDER");
     await expect(sender.getByText("No matching usernames were found.")).toBeVisible();
@@ -171,30 +179,48 @@ test("friends share requests, invitations, and live presence across browser prof
     await search(sender, "people-recipient");
     await expect(sender.getByRole("alert")).toHaveText("Discovery temporarily unavailable");
 
+    await openPage(recipient, "Inbox");
+    for (const name of ["Friend requests", "Group invitations", "Sent"]) {
+      await expect(recipient.getByRole("region", { name, exact: true })).toBeVisible();
+    }
+    await expect(inboxButton(recipient)).toHaveText("Inbox");
     const results = await search(sender, "  @PEOPLE-RECIP  ");
     await results.getByRole("button", { name: "Send request" }).click();
     await expect(results).toContainText("Request pending");
     await openPage(sender, "Inbox");
-    await expect(sender.getByRole("list", { name: "Sent friend requests" })).toContainText("@people-recipient");
+    await expect(sentRequests).toContainText("@people-recipient");
+    await expect(inboxButton(sender)).toHaveText("Inbox");
 
-    await openPage(recipient, "Inbox");
-    await expect(recipient.getByRole("list", { name: "Incoming friend requests" })).toContainText("@people-sender");
+    await expect(requests(recipient)).toContainText("@people-sender");
+    await expect(inboxButton(recipient)).toHaveAccessibleDescription("1 awaiting your response");
+    await requests(recipient).getByRole("button", { name: "Decline", exact: true }).click();
+    await expect(requests(recipient)).toHaveCount(0);
+    await expect(inboxButton(recipient)).toHaveText("Inbox");
+    await expect(sentRequests).toContainText("Request declined");
+
+    await openPage(sender, "Friends");
+    await results.getByRole("button", { name: "Send request" }).click();
+    await expect(results).toContainText("Request pending");
+    await expect(inboxButton(other)).toHaveAccessibleDescription("1 awaiting your response");
     const otherResults = await search(other, "PEOPLE-SENDER");
     await otherResults.getByRole("button", { name: "Respond in Inbox" }).click();
-    const incoming = other.getByRole("list", { name: "Incoming friend requests" });
-    await incoming.getByRole("button", { name: "Accept", exact: true }).click();
-    await expect(incoming).toHaveCount(0);
+    await requests(other).getByRole("button", { name: "Accept", exact: true }).click();
+    await expect(requests(other)).toHaveCount(0);
     await openPage(other, "Friends");
     await expect(otherResults).toContainText("Already friends");
+    await views(other).getByRole("button", { name: "Online" }).click();
     await expect(other.getByRole("list", { name: "Friends", exact: true })).toContainText("@people-sender");
 
-    await expect(recipient.getByRole("list", { name: "Incoming friend requests" })).toHaveCount(0);
+    await expect(requests(recipient)).toHaveCount(0);
+    await expect(inboxButton(recipient)).toHaveText("Inbox");
     await openPage(recipient, "Friends");
     await expect(recipient.getByRole("list", { name: "Friends", exact: true })).toContainText("@people-sender");
-    await expect(sender.getByRole("list", { name: "Sent friend requests" })).toContainText("Request accepted");
+    await openPage(sender, "Inbox");
+    await expect(sentRequests).toContainText("Request accepted");
     await openPage(sender, "Friends");
-    await expect(sender.getByRole("list", { name: "Friends", exact: true })).toContainText("@people-recipient");
     await expect(results).toContainText("Already friends");
+    await views(sender).getByRole("button", { name: "Online" }).click();
+    await expect(sender.getByRole("list", { name: "Friends", exact: true })).toContainText("@people-recipient");
 
     await createGroup(sender, "Friends group");
     await expect(activeGroup(sender)).toHaveText("Friends group");
@@ -202,27 +228,51 @@ test("friends share requests, invitations, and live presence across browser prof
     const friend = sender.getByRole("list", { name: "Friends", exact: true }).getByRole("listitem");
     await friend.getByRole("button", { name: "Invite to group" }).click();
     const picker = sender.getByRole("dialog", { name: "Invite to group" });
-    await picker.getByLabel("Group to invite to").selectOption({ label: "Friends group" });
+    const choice = picker.getByLabel("Group to invite to");
+    await choice.selectOption({ label: "Friends group" });
     await picker.getByRole("button", { name: "Send invitation" }).click();
     await expect(picker).toHaveCount(0);
+    await expect(friend.getByRole("button", { name: "Invite to group" })).toHaveCount(0);
+    await createGroup(sender, "Another eligible group");
+    await expect(activeGroup(sender)).toHaveText("Another eligible group");
+    await openPage(sender, "Friends");
+    await friend.getByRole("button", { name: "Invite to group" }).click();
+    await expect(choice.getByRole("option")).toHaveText(["Select a group", "Another eligible group"]);
+    await picker.getByRole("button", { name: "Cancel" }).click();
+
     await openPage(sender, "Inbox");
     await openPage(recipient, "Inbox");
     const sent = sender.getByRole("list", { name: "Sent group invitations" });
     await expect(sent).toContainText("Invitation pending");
     await expect(recipient.getByRole("list", { name: "Incoming group invitations" })).toContainText("@people-sender");
     await expect(recipient.getByRole("button", { name: "Accept invitation" })).toBeVisible();
+    await expect(inboxButton(recipient)).toHaveAccessibleDescription("1 awaiting your response");
     await openPage(other, "Inbox");
     const acceptance = other.waitForRequest((request) => request.method() === "PUT" && request.url().endsWith("/decision"));
     await other.getByRole("button", { name: "Accept invitation" }).click();
-    await expect(sent).toContainText("Accepted, awaiting enrollment");
+    await expect(sent).toContainText("Joining");
+    await expect(other.getByRole("list", { name: "Incoming group invitations" })).toContainText("Joining");
     await expect(recipient.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
+    await expect(inboxButton(recipient)).toHaveText("Inbox");
+    await expect(inboxButton(sender)).toHaveText("Inbox");
     const accepted = await acceptance;
     expect((await recipient.request.put(accepted.url(), {
       headers: { Origin: baseURL, "X-Chat-CSRF": "1" }, data: accepted.postDataJSON(),
     })).status()).toBe(409);
 
+    const delivery = "**/api/membership-inbox";
+    await other.route(delivery, (route) => route.fulfill({ json: [] }));
+    const enrolledRemotely = other.waitForResponse(async (response) => response.url().endsWith("/api/invitations")
+      && response.ok() && (await response.json() as { status: string }[]).some(({ status }) => status === "completed"));
     await sender.getByRole("button", { name: "Enroll device" }).click();
+    await enrolledRemotely;
     await expect(sent).toContainText("Enrollment complete");
+    const otherInvitations = other.getByRole("list", { name: "Incoming group invitations" });
+    await expect(otherInvitations).toContainText("Joining");
+    await expect(groups(other).getByRole("button", { name: "Friends group" })).toHaveCount(0);
+    await other.unroute(delivery);
+    await sync(other);
+    await expect(otherInvitations).toContainText("Enrollment complete");
     await openGroup(other, "Friends group");
     await expect(other.getByText("Epoch 1", { exact: true })).toBeVisible();
     await expect(groups(recipient).getByRole("button", { name: "Friends group" })).toHaveCount(0);
@@ -232,20 +282,22 @@ test("friends share requests, invitations, and live presence across browser prof
     await expect(other.getByText("Only the accepting device joined", { exact: true })).toBeVisible();
 
     await openPage(sender, "Friends");
-    const filters = sender.getByRole("group", { name: "Filter friends" });
+    const filters = views(sender);
     await expect(friend.getByText("Online", { exact: true })).toBeVisible();
-    await filters.getByRole("button", { name: "Online", exact: true }).click();
     await recipient.close();
     await expect(friend).toContainText("@people-recipient");
     await other.close();
     await expect(friend).toHaveCount(0);
-    await filters.getByRole("button", { name: "Offline", exact: true }).click();
+    await expect(sender.getByText("No friends are online.")).toBeVisible();
+    await filters.getByRole("button", { name: "All friends", exact: true }).click();
     await expect(friend.getByText("Offline", { exact: true })).toBeVisible();
+    await filters.getByRole("button", { name: "Online", exact: true }).click();
+    await expect(friend).toHaveCount(0);
     const returning = await otherContext.newPage();
     await returning.goto("/");
     await expect(profile(returning)).toContainText("people-recipient");
-    await expect(friend).toHaveCount(0);
-    await filters.getByRole("button", { name: "All friends" }).click();
+    await expect(friend.getByText("Online", { exact: true })).toBeVisible();
+    await filters.getByRole("button", { name: "All friends", exact: true }).click();
     await expect(friend.getByText("Online", { exact: true })).toBeVisible();
   } finally {
     await senderContext.close();

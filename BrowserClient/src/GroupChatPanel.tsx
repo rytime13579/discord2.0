@@ -7,7 +7,7 @@ import type { BrowserSession } from "./chat/browserAuth";
 import { Devices } from "./Devices";
 import { HistoryRestore } from "./HistoryRestore";
 import { connectLiveUpdates } from "./chat/liveUpdates";
-import { People } from "./People";
+import { getInvitationInbox, People, useRelationships } from "./People";
 
 type WorkspacePage = "Friends" | "Inbox" | "Settings" | "Chat";
 
@@ -29,6 +29,10 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
   const [error, setError] = useState<string | GroupEpochPending>("");
   const [peopleUpdate, setPeopleUpdate] = useState(0);
   const actionRunning = useRef(false);
+  const relationships = useRelationships(peopleUpdate);
+  const invitations = getInvitationInbox(session, view);
+  const inboxCount = (relationships.data?.inbox.incoming.length ?? 0)
+    + invitations.incoming.filter(({ canDecide }) => canDecide).length;
   const { username, device_id: deviceId, device_challenge: challenge } = session;
 
   useEffect(() => {
@@ -168,7 +172,13 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
         <nav aria-label="Workspace">
           {(["Friends", "Inbox"] as const).map((item) => (
             <button key={item} type="button" aria-current={page === item ? "page" : undefined}
-              onClick={() => navigate(item)}>{item}</button>
+              aria-description={item === "Inbox" && inboxCount > 0 ? inboxCount + " awaiting your response" : undefined}
+              onClick={() => navigate(item)}>
+              {item}
+              {item === "Inbox" && inboxCount > 0 && (
+                <span className="inbox-count" aria-hidden="true">{inboxCount}</span>
+              )}
+            </button>
           ))}
         </nav>
         <section className="group-sidebar">
@@ -208,8 +218,9 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
         <main className="workspace-content">
           {accountError && <p className="workspace-alert" role="alert">{accountError}</p>}
           {chatError && <p className="workspace-alert" role="alert">{chatError}</p>}
-          <People session={session} page={page === "Friends" || page === "Inbox" ? page : undefined}
-            openInbox={() => navigate("Inbox")} view={view} update={peopleUpdate} chatBusy={!chat || busy}
+          <People page={page === "Friends" || page === "Inbox" ? page : undefined}
+            openInbox={() => navigate("Inbox")} groups={view.groups} relationships={relationships}
+            invitations={invitations} chatBusy={!chat || busy}
             invite={(id, accountId, report) => perform((service) => service.inviteFriend(id, accountId), report)}
             actOnInvitation={(action: "accept" | "decline" | "enroll", invitation: Invitation, report) =>
               perform((service) => service[action](invitation), report)} />

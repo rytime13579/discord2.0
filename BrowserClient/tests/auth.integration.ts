@@ -296,6 +296,12 @@ test("Friends and Inbox share live requests, invitation eligibility, and presenc
     await expect(recipient.getByRole("list", { name: "Incoming group invitations" })).toContainText("@people-sender");
     await expect(recipient.getByRole("button", { name: "Accept invitation" })).toBeVisible();
     await expect(inboxButton(recipient)).toHaveAccessibleDescription("1 awaiting your response");
+    const publication = "**/api/groups/*/epochs/1";
+    const delivery = "**/api/membership-inbox";
+    await sender.route(publication, (route) => route.fulfill({
+      status: 503, json: { detail: "Publication temporarily unavailable" },
+    }));
+    await other.route(delivery, (route) => route.fulfill({ json: [] }));
     await openPage(other, "Inbox");
     const acceptance = other.waitForRequest((request) => request.method() === "PUT" && request.url().endsWith("/decision"));
     await other.getByRole("button", { name: "Accept invitation" }).click();
@@ -309,11 +315,10 @@ test("Friends and Inbox share live requests, invitation eligibility, and presenc
       headers: { Origin: baseURL, "X-Chat-CSRF": "1" }, data: accepted.postDataJSON(),
     })).status()).toBe(409);
 
-    const delivery = "**/api/membership-inbox";
-    await other.route(delivery, (route) => route.fulfill({ json: [] }));
     const enrolledRemotely = other.waitForResponse(async (response) => response.url().endsWith("/api/invitations")
       && response.ok() && (await response.json() as { status: string }[]).some(({ status }) => status === "completed"));
-    await sender.getByRole("button", { name: "Enroll device" }).click();
+    await sender.unroute(publication);
+    await sync(sender);
     await enrolledRemotely;
     await expect(sent).toContainText("Enrollment complete");
     const otherInvitations = other.getByRole("list", { name: "Incoming group invitations" });
@@ -321,6 +326,8 @@ test("Friends and Inbox share live requests, invitation eligibility, and presenc
     await expect(groups(other).getByRole("button", { name: "Friends group" })).toHaveCount(0);
     await other.unroute(delivery);
     await sync(other);
+    await expect(activeGroup(other)).toHaveText("Friends group");
+    await openPage(other, "Inbox");
     await expect(otherInvitations).toContainText("Enrollment complete");
     await openGroup(other, "Friends group");
     await expect(other.getByText("Epoch 1", { exact: true })).toBeVisible();
@@ -493,8 +500,6 @@ test("sidebar creation preserves filtered selections and retries only failed inv
     await expect(pending(first)).toContainText("Joining");
     await expect(roster.getByRole("listitem")).toHaveCount(1);
     await sync(founder);
-    await openPage(founder, "Inbox");
-    await founder.getByRole("button", { name: "Enroll device" }).click();
     await groups(founder).locator('button[value="' + created + '"]').click();
     await expect(roster.getByRole("listitem")).toHaveCount(2);
     await expect(roster).toContainText(firstDevice);
@@ -629,12 +634,10 @@ async function joinPair(founder: Page, member: Page, name: string) {
   await member.getByRole("button", { name: "Accept invitation" }).click();
   await expect(member.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
   await sync(founder);
-  await openPage(founder, "Inbox");
-  await founder.getByRole("button", { name: "Enroll device" }).click();
   await openGroup(founder, name);
   await expect(founder.getByText("Epoch 1", { exact: true })).toBeVisible();
   await sync(member);
-  await openGroup(member, name);
+  await expect(activeGroup(member)).toHaveText(name);
   await expect(member.getByText("Epoch 1", { exact: true })).toBeVisible();
 }
 
@@ -900,12 +903,12 @@ test("the first device back after everyone signs out drains seven messages and s
   }
 });
 
-test("a continuing member enrolls a device, rotates while the creator is offline, and removes the creator", async ({ browser, baseURL }) => {
+test("a queued invitation survives reload and a different reconnecting member completes it", async ({ browser, baseURL }) => {
   if (!baseURL) throw new Error("Missing browser test URL.");
   test.setTimeout(75_000);
   const contexts = await Promise.all([1, 2, 3, 4].map(() => browser.newContext({ baseURL })));
   try {
-    const [creator, member, newcomer, sibling] = await Promise.all(contexts.map((context) => context.newPage())) as [Page, Page, Page, Page];
+    let [creator, member, newcomer, sibling] = await Promise.all(contexts.map((context) => context.newPage())) as [Page, Page, Page, Page];
     const creatorId = await authenticate(creator, "equal-creator", true);
     const memberConnected = firstLiveSync(member);
     const memberId = await authenticate(member, "equal-creator");
@@ -918,21 +921,62 @@ test("a continuing member enrolls a device, rotates while the creator is offline
     await Promise.all([sync(newcomer), sync(sibling)]);
     await Promise.all([openPage(newcomer, "Inbox"), openPage(sibling, "Inbox")]);
     await expect(sibling.getByRole("button", { name: "Accept invitation" })).toBeVisible();
+    const inviteDecision = newcomer.waitForResponse((response) => response.request().method() === "PUT"
+      && response.url().endsWith("/decision") && response.ok());
+    const groupId = await activeGroupId(member);
+    await Promise.all([creator.close(), member.close()]);
     await newcomer.getByRole("button", { name: "Accept invitation" }).click();
-    await expect(newcomer.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
+    const decision = await (await inviteDecision).json() as { invitation_id: string };
+    const invitationPath = "/api/invitations/" + decision.invitation_id;
+    const inbox = newcomer.getByRole("list", { name: "Incoming group invitations" });
+    await expect(inbox).toContainText("Joining");
+    await newcomer.reload();
+    await openPage(newcomer, "Inbox");
+    await expect(inbox).toContainText("Joining");
+    expect(await (await newcomer.request.get(invitationPath)).json()).toMatchObject({
+      status: "accepted", invitee_user_id: newcomerId,
+    });
     await sync(sibling);
     await expect(sibling.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
-    await sync(member);
-    await openPage(member, "Inbox");
-    await member.getByRole("button", { name: "Enroll device" }).click();
-    await openGroup(member, "Equal member room");
-    await expect(member.getByText("Epoch 2", { exact: true })).toBeVisible();
-    await sync(newcomer);
-    await openGroup(newcomer, "Equal member room");
+
+    const epochPath = "**/api/groups/" + groupId + "/epochs/2";
+    const creatorReady = hold();
+    const memberReady = hold();
+    const creatorCommitted = hold();
+    creator = await contexts[0]!.newPage();
+    member = await contexts[1]!.newPage();
+    await creator.route(epochPath, async (route) => {
+      creatorReady.release();
+      await memberReady.untilReleased;
+      const response = await route.fetch();
+      creatorCommitted.release();
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await member.route(epochPath, async (route) => {
+      memberReady.release();
+      await creatorCommitted.untilReleased;
+      await route.continue();
+    }, { times: 1 });
+    const competing = member.waitForResponse((response) => response.request().method() === "PUT"
+      && response.url().endsWith("/" + groupId + "/epochs/2"));
+    try {
+      await creator.goto("/");
+      await creatorReady.untilReleased;
+      await member.goto("/");
+      expect((await competing).status()).toBe(409);
+    } finally {
+      memberReady.release();
+      creatorCommitted.release();
+    }
+    await expect(newcomer.getByRole("heading", { level: 1, name: "Equal member room" })).toBeVisible();
     await expect(newcomer.getByText("Epoch 2", { exact: true })).toBeVisible();
+    expect(await activeGroupId(newcomer)).toBe(groupId);
+    expect(await (await newcomer.request.get(invitationPath)).json()).toMatchObject({
+      status: "completed", committer_user_id: creatorId, invitee_user_id: newcomerId,
+    });
     expect(await (await sibling.request.get("/api/membership-inbox")).json()).toEqual([]);
 
-    const groupId = await activeGroupId(member);
+    await expect(member.getByText("Epoch 2", { exact: true })).toBeVisible();
     const group = "/api/groups/" + groupId;
     await creator.close();
     await sendBeforeRotation(member);
@@ -979,6 +1023,10 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
     const founderDevice = await authenticate(founder, "chat-pair", true);
     const device = await authenticate(member, "chat-peer", true);
     expect(founderDevice).not.toBe(device);
+    // A signup rate-limit delay can outlast the first browser's test session.
+    if ((await founder.request.get("/api/browser/session")).status() === 401) {
+      expect(await authenticate(founder, "chat-pair")).toBe(founderDevice);
+    }
     const founderCookie = (await first.cookies()).find(({ name }) => name === cookieName);
     const memberCookie = (await second.cookies()).find(({ name }) => name === cookieName);
     expect(founderCookie?.value).toBeDefined();
@@ -1681,8 +1729,6 @@ test("group creation and invitation acceptance recover their saved state after l
     expect(offers).toEqual([offers[0], offers[0]]);
     await expect(groups(member).getByRole("button")).toHaveCount(0);
     await sync(founder);
-    await openPage(founder, "Inbox");
-    await founder.getByRole("button", { name: "Enroll device" }).click();
     await openGroup(founder, "Persistent setup");
     await expect(founder.getByText("Epoch 1", { exact: true })).toBeVisible();
     await member.reload();

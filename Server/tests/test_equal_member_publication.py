@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,7 +12,9 @@ from sqlalchemy.orm import Session
 
 from SecurityPY import ClientSecurity, GeneratedKeyPackage, SignedCommit, TrustedIdentity, Welcome
 from SecurityPY.membership_wire import decode_welcome, encode_commit, encode_welcome
-from Server.models import BrowserDevice, ChatGroup, GroupEpoch, MembershipDelivery
+from Server.models import BrowserAccount, BrowserDevice, ChatGroup, GroupEpoch, GroupInvitation, MembershipDelivery
+from Server.schemas.invitation_claim_response import InvitationClaimResponse
+from Server.schemas.invitation_response import InvitationResponse
 from Server.schemas.membership_delivery import MembershipInboxItem
 from Server.schemas.public_key_package import PublicKeyPackagePayload, encode_binary
 
@@ -94,6 +96,7 @@ def test_equal_members_publish_authenticated_transitions(
     bob_state = peer.join_group(first.welcome, key.private_package, TrustedIdentity(b"alice", founder.signing_public_key))
 
     invitation, key = prepare_invitation(client, "bob", "charlie", guest)
+    assert claim(client, invitation, "alice").status_code == 404
     second = peer.add_member(bob_state, key.public_package, TrustedIdentity(b"charlie", guest.signing_public_key))
     old, new = ["alice", "bob"], ["alice", "bob", "charlie"]
     body = publication(second.commit, old, new, invitation=invitation, welcome=second.welcome)
@@ -191,3 +194,77 @@ def test_equal_members_publish_authenticated_transitions(
         0: ["alice"], 1: ["alice", "bob"], 2: ["alice", "bob", "charlie"], 3: ["bob", "charlie"],
         4: ["bob", "charlie"],
     }
+
+
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
+def test_account_invitation_can_be_completed_by_another_member(
+    client: TestClient, engine: Engine, alice: ClientAccount, bob: ClientAccount,
+) -> None:
+    guest = ClientAccount("guest", "Guest")
+    sibling = ClientAccount("sibling", "Sibling")
+    with Session(engine) as db:
+        for device in (guest, sibling):
+            register_test_account(db, device)
+    _ = browser_account(engine, "alice", "bob")
+    recipient_account = uuid4()
+    with Session(engine) as db, db.begin():
+        db.add(BrowserAccount(account_id=recipient_account, username="guest-account", password_hash=b"h", password_salt=b"s"))
+        db.flush()
+        for device in (guest, sibling):
+            db.add(BrowserDevice(device_id=device.user_id, account_id=recipient_account,
+                                 signing_public_key=device.signing_key.public_key().public_bytes_raw()))
+
+    founder, peer, receiver = alice.security(), bob.security(), guest.security()
+    genesis = founder.create_group("demo", "Chat")
+    assert register_equal(client, genesis.ratchet_tree.get_leaf(0).public_key).status_code == 200
+    pair_id, pair_key = prepare_invitation(client, "alice", "bob", peer)
+    pair = founder.add_member(genesis, pair_key.public_package, TrustedIdentity(b"bob", peer.signing_public_key))
+    initial = publication(pair.commit, ["alice"], ["alice", "bob"], invitation=pair_id, welcome=pair.welcome)
+    assert publish(client, 1, "alice", initial).status_code == 200
+    peer_state = peer.join_group(pair.welcome, pair_key.private_package, TrustedIdentity(b"alice", founder.signing_public_key))
+
+    invite_response = client.post(GROUP + "/invitations", headers=auth("alice"),
+                                  json={"invitee_account_id": str(recipient_account)})
+    assert invite_response.status_code == 201
+    invitation_id = InvitationResponse.model_validate_json(invite_response.content).invitation_id
+    assert claim(client, invitation_id, "bob").status_code == 404
+    key, = receiver.generate_key_packages()
+    payload = PublicKeyPackagePayload.model_validate(key.public_package, from_attributes=True).model_dump(mode="json")
+    assert accept(client, invitation_id, payload, "guest").status_code == 200
+    assert accept(client, invitation_id, payload, "sibling").status_code == 409
+    assert claim(client, invitation_id, "sibling").status_code == 403
+    with Session(engine) as db, db.begin():
+        saved = db.get_one(GroupInvitation, invitation_id)
+        saved.created_at = datetime.now(UTC) - timedelta(days=2)
+        saved.expires_at = datetime.now(UTC) - timedelta(days=1)
+
+    responses = race(lambda i: claim(client, invitation_id, ("alice", "bob")[i]))
+    assert [response.status_code for response in responses] == [200, 200]
+    assert responses[0].json() == responses[1].json()
+    approved = InvitationClaimResponse.model_validate_json(responses[1].content)
+    assert approved.invitee_user_id == "guest"
+    assert approved.key_package.model_dump(mode="json") == payload
+    assert claim(client, invitation_id, "bob").json() == responses[1].json()
+
+    addition = peer.add_member(peer_state, key.public_package, TrustedIdentity(b"guest", receiver.signing_public_key))
+    old = ["alice", "bob"]
+    new = [*old, "guest"]
+    committed = publication(addition.commit, old, new, invitation=invitation_id, welcome=addition.welcome)
+    assert publish(client, 2, "guest", committed).status_code == 403
+    assert publish(client, 2, "bob", committed | {"member_user_ids": [*old, "sibling"]}).status_code == 409
+    assert publish(client, 2, "bob", committed).status_code == 200
+    assert publish(client, 2, "bob", committed).status_code == 200
+    competing = founder.add_member(pair.state, key.public_package, TrustedIdentity(b"guest", receiver.signing_public_key))
+    loser = publish(client, 2, "alice", publication(
+        competing.commit, old, new, invitation=invitation_id, welcome=competing.welcome,
+    ))
+    assert loser.status_code == 409 and loser.headers["X-Archive-Rejection"] == "epoch-changed"
+    assert InvitationClaimResponse.model_validate_json(claim(client, invitation_id, "alice").content).completed is True
+
+    path = f"/api/invitations/{invitation_id}"
+    completion = InvitationResponse.model_validate_json(client.get(path, headers=auth("guest")).content)
+    assert (completion.status, completion.joined_epoch, completion.committer_user_id) == ("completed", 2, "bob")
+    assert completion.committer_signing_public_key_b64 == encode_binary(peer.signing_public_key)
+    other = InvitationResponse.model_validate_json(client.get(path, headers=auth("sibling")).content)
+    assert other.committer_signing_public_key_b64 is None
+    assert client.get(INBOX, headers=auth("sibling")).json() == []

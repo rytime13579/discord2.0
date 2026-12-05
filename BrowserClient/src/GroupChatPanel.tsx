@@ -74,7 +74,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
   }, [chat, deviceId, challenge, sessionEnded]);
 
   useEffect(() => {
-    const retryAt = view.rotationRetryAt;
+    const retryAt = view.retryAt;
     if (!chat || retryAt === undefined) return;
     let mounted = true;
     const timer = window.setTimeout(() => {
@@ -88,7 +88,18 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
       mounted = false;
       window.clearTimeout(timer);
     };
-  }, [chat, view.rotationRetryAt, sessionEnded]);
+  }, [chat, view.retryAt, sessionEnded]);
+
+  const joinedGroupId = view.joinedGroupId;
+  const joinedGroupActive = view.groups.some((group) => group.id === joinedGroupId && group.epoch !== null);
+  useEffect(() => {
+    if (!chat || !joinedGroupId) return;
+    if (joinedGroupActive) {
+      select(joinedGroupId);
+      navigate("Chat");
+    }
+    void chat.acknowledgeOpenedGroup(joinedGroupId).catch(() => {});
+  }, [chat, joinedGroupId, joinedGroupActive]);
 
   async function perform(action: (service: GroupChat) => Promise<void>, report?: (message: string) => void) {
     if (!chat || actionRunning.current) return false;

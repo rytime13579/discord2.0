@@ -72,6 +72,14 @@ def roster(db: Session, group_id: str, epoch: int) -> list[str]:
     return sorted(db.scalars(query))
 
 
+def may_complete_invitation(db: Session, group: ChatGroup, invitation: GroupInvitation, caller: str) -> bool:
+    # Callers also require current membership under the group lock.
+    return invitation.inviter_user_id == caller or (
+        group.policy == "equal-member" and invitation.invitee_account_id is not None
+        and db.get(BrowserDevice, caller) is not None
+    )
+
+
 def current_roster(db: Session, group_id: str, caller: str) -> GroupRoster:
     with db.begin():
         lock_revocation(db)
@@ -267,12 +275,12 @@ def publish(
                 invitation = db.get(GroupInvitation, invitation_id, with_for_update=True)
                 if (
                     equal_member and invitation is not None and invitation.group_id == group_id
-                    and invitation.inviter_user_id != caller
+                    and not may_complete_invitation(db, group, invitation, caller)
                 ):
-                    raise Forbidden("Only the inviting device can publish this Add Commit")
+                    raise Forbidden("This device cannot complete the invitation")
                 if (
                     invitation is None or invitation.status != "claimed"
-                    or invitation.group_id != group_id or invitation.inviter_user_id != caller
+                    or invitation.group_id != group_id or not may_complete_invitation(db, group, invitation, caller)
                     or invitation.invitee_user_id not in added
                 ):
                     raise Conflict("Invitation does not match this member addition")

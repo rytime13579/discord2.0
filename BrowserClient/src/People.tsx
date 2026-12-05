@@ -76,11 +76,13 @@ export function getInvitationInbox(session: BrowserSession, view: ChatView) {
     const group = view.groups.find(({ id }) => id === item.group_id);
     const awaitingEnrollment = item.status === "accepted" || item.status === "claimed";
     const awaitingDelivery = !sent && item.status === "completed"
-      && item.invitee_user_id === session.device_id && !group;
+      && item.invitee_user_id === session.device_id
+      && (group?.epoch == null ? group?.joinedEpoch !== item.joined_epoch
+        : group.epoch < (item.joined_epoch ?? 0));
     (sent ? outgoing : incoming).push({
       item,
       canDecide: !sent && item.status === "pending" && (!group || group.epoch === null),
-      canEnroll: sent && item.inviter_user_id === session.device_id && awaitingEnrollment,
+      canEnroll: sent && !item.invitee_account_id && item.inviter_user_id === session.device_id && awaitingEnrollment,
       status: awaitingDelivery ? "Joining" : invitationStatus[item.status],
     });
   }

@@ -210,14 +210,15 @@ export class GroupChat {
     return withChatStore(this.deviceId, initial, use);
   }
 
-  async create(name: string): Promise<void> {
-    await this.run(async (data, save) => {
+  async create(name: string): Promise<string> {
+    return this.run(async (data, save) => {
       const id = crypto.randomUUID();
       const state = this.security.createGroup(id, name);
       const group = newGroup(id, name, state, [this.deviceId], false);
       data.groups.push(group);
       await save();
       await this.register(group, save);
+      return id;
     });
   }
 

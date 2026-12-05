@@ -4,8 +4,8 @@ import { GroupChat, GroupEpochPending } from "./chat/groupChat";
 import type { ChatView, Invitation } from "./chat/groupChat";
 import { BrowserAuthError } from "./chat/browserAuth";
 import type { BrowserSession } from "./chat/browserAuth";
-import { Devices } from "./Devices";
 import { HistoryRestore } from "./HistoryRestore";
+import { Settings } from "./Settings";
 import { connectLiveUpdates } from "./chat/liveUpdates";
 import { getInvitationInbox, People, useRelationships } from "./People";
 
@@ -224,12 +224,10 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
             invite={(id, accountId, report) => perform((service) => service.inviteFriend(id, accountId), report)}
             actOnInvitation={(action: "accept" | "decline" | "enroll", invitation: Invitation, report) =>
               perform((service) => service[action](invitation), report)} />
-          <div className="workspace-page settings-page" hidden={page !== "Settings"}>
-            {children}
-            <Devices deviceId={deviceId} sessionEnded={sessionEnded} />
+          <Settings visible={page === "Settings"} deviceId={deviceId} sessionEnded={sessionEnded} account={children}>
             <fieldset disabled={!chat || busy}>
               <section className="people-panel" aria-label="Personal history">
-                <h3>Personal history</h3>
+                <h2>Personal history</h2>
                 {view.personalHistory ? (
                   <>
                     <p>History key version {view.personalHistory.version}</p>
@@ -255,16 +253,16 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                     <button>Unlock personal history</button>
                   </form>
                 )}
-                {chat && <HistoryRestore key={view.personalHistory ? "unlocked" : "locked"} account={username}
-                  unlocked={Boolean(view.personalHistory)}
-                  restore={async (secret) => {
-                    await chat.recoverHistory(secret);
-                    setView(await chat.sync());
-                  }}
-                  recoverySecret={() => chat.historyRecoverySecret()} />}
               </section>
+              {chat && <HistoryRestore key={view.personalHistory ? "unlocked" : "locked"} account={username}
+                unlocked={Boolean(view.personalHistory)}
+                restore={async (secret) => {
+                  await chat.recoverHistory(secret);
+                  setView(await chat.sync());
+                }}
+                recoverySecret={() => chat.historyRecoverySecret()} />}
             </fieldset>
-          </div>
+          </Settings>
           {group && (
             <div className="chat-layout" hidden={page !== "Chat"}>
               <section key={group.id} className="conversation" aria-label="Conversation">

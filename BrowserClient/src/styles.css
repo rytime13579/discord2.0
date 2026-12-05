@@ -211,8 +211,6 @@ input, select {
   min-inline-size: 0;
 }
 
-.settings-page > [aria-label="Account"] { margin-block-end: 1rem; }
-
 .chat-layout {
   flex: 1;
   display: grid;
@@ -296,14 +294,14 @@ input, select {
   line-height: 1.5;
 }
 
-.friends-views {
+.workspace-tabs {
   display: flex;
   gap: clamp(8px, 3vw, 20px);
   padding-inline: clamp(16px, 4vw, 52px);
   border-block-end: 1px solid var(--line);
 }
 
-.friends-views button {
+.workspace-tabs button {
   padding: 12px 3px 9px;
   border: 0;
   border-block-end: 3px solid transparent;
@@ -311,12 +309,28 @@ input, select {
   color: var(--muted);
 }
 
-.friends-views button:hover, .friends-views button[aria-pressed="true"] {
+.workspace-tabs button:hover,
+.workspace-tabs button[aria-pressed="true"], .workspace-tabs button[aria-selected="true"] {
   background: #fff;
   color: var(--green);
 }
 
-.friends-views button[aria-pressed="true"] { border-block-end-color: var(--green); }
+.workspace-tabs button[aria-pressed="true"], .workspace-tabs button[aria-selected="true"] {
+  border-block-end-color: var(--green);
+}
+
+.history-recovery {
+  display: grid;
+  gap: 1rem;
+}
+
+.history-recovery h2, .history-recovery h3, .history-recovery p { margin: 0; }
+.history-recovery form, .history-recovery label { max-inline-size: 32rem; }
+.history-recovery form button { justify-self: start; }
+.history-recovery h3 { margin-block-end: 0.5rem; }
+.history-recovery h3 + p { color: var(--muted); margin-block-end: 0.65rem; }
+.history-recovery .actions { margin-block-start: 0.75rem; }
+.history-recovery label + .actions { margin-block-start: 0.5rem; }
 
 .friend-search {
   display: grid;

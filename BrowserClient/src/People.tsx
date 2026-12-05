@@ -228,7 +228,7 @@ export function People({ page, openInbox, groups, relationships, invitations, ch
 
   return (
     <section className="people" hidden={!page} aria-label={page}>
-      <div className="friends-views" role="group" aria-label="Friends views" hidden={page !== "Friends"}>
+      <div className="workspace-tabs" role="group" aria-label="Friends views" hidden={page !== "Friends"}>
         {friendViews.map((name) => (
           <button key={name} type="button" aria-pressed={friendView === name} onClick={() => setFriendView(name)}>
             {name}

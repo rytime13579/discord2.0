@@ -56,6 +56,11 @@ async function openPage(page: Page, name: "Friends" | "Inbox" | "Settings") {
   await page.getByRole("complementary", { name: "Workspace sidebar" }).getByRole("button", { name, exact: true }).click();
 }
 
+async function openSettings(page: Page, tab: "Manage devices" | "Recover history") {
+  await openPage(page, "Settings");
+  await page.getByRole("tablist", { name: "Settings" }).getByRole("tab", { name: tab }).click();
+}
+
 async function createGroup(page: Page, name: string) {
   await page.getByRole("button", { name: "Create group chat" }).click();
   const dialog = page.getByRole("dialog", { name: "Create group chat" });
@@ -73,8 +78,8 @@ test("profiles share an account and keep separate identities across reload, rene
     const one = await authenticate(first, "shared-account", true);
     const two = await authenticate(second, "shared-account");
     expect(two).not.toBe(one);
-    await openPage(first, "Settings");
-    await openPage(second, "Settings");
+    await openSettings(first, "Manage devices");
+    await openSettings(second, "Manage devices");
     const firstDevices = first.getByRole("region", { name: "Devices" });
     const firstRow = firstDevices.getByRole("listitem").filter({ hasText: one });
     const secondRow = firstDevices.getByRole("listitem").filter({ hasText: two });
@@ -84,9 +89,14 @@ test("profiles share an account and keep separate identities across reload, rene
     await firstRow.getByLabel("Device label").fill("  Primary browser  ");
     await firstRow.getByRole("button", { name: "Save label" }).click();
     await expect(firstRow.getByText("Primary browser", { exact: true })).toBeVisible();
+    await firstRow.getByRole("button", { name: "Edit label" }).click();
+    await expect(firstRow.getByLabel("Device label")).toHaveValue("Primary browser");
+    await firstRow.getByLabel("Device label").fill("Work browser");
+    await firstRow.getByRole("button", { name: "Save label" }).click();
+    await expect(firstRow.getByText("Work browser", { exact: true })).toBeVisible();
     const secondDevices = second.getByRole("region", { name: "Devices" });
     await secondDevices.getByRole("button", { name: "Refresh devices" }).click();
-    await expect(secondDevices.getByText("Primary browser", { exact: true })).toBeVisible();
+    await expect(secondDevices.getByText("Work browser", { exact: true })).toBeVisible();
     const unnamed = secondDevices.getByRole("listitem").filter({ hasText: two });
     await expect(unnamed).toContainText("Browser device");
     await expect(unnamed).toContainText("Current device");
@@ -123,7 +133,7 @@ test("profiles share an account and keep separate identities across reload, rene
     await expect(first.getByRole("button", { name: "Sign out" })).toBeEnabled();
     await first.reload();
     await openPage(first, "Settings");
-    await expect(firstRow.getByText("Primary browser", { exact: true })).toBeVisible();
+    await expect(firstRow.getByText("Work browser", { exact: true })).toBeVisible();
     await secondRow.getByRole("button", { name: "Revoke" }).click();
     await expect(secondRow).toContainText("Revoked");
     await second.reload();
@@ -138,6 +148,45 @@ test("profiles share an account and keep separate identities across reload, rene
     await firstContext.close();
     await secondContext.close();
   }
+});
+
+test("Settings tabs are keyboard accessible and revoking the current device clears the session", async ({ page }) => {
+  await page.routeWebSocket("**/api/browser/live", () => {});
+  const device = await authenticate(page, "settings-current-device", true);
+  await openPage(page, "Settings");
+
+  const tabs = page.getByRole("tablist", { name: "Settings" });
+  const manage = tabs.getByRole("tab", { name: "Manage devices" });
+  const recover = tabs.getByRole("tab", { name: "Recover history" });
+  const devices = page.getByRole("tabpanel", { name: "Manage devices" });
+  const history = page.getByRole("tabpanel", { name: "Recover history" });
+  await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
+  await expect(tabs.getByRole("tab")).toHaveText(["Manage devices", "Recover history"]);
+  await expect(manage).toHaveAttribute("aria-selected", "true");
+  await expect(devices.getByRole("region", { name: "Devices" })).toBeVisible();
+  await expect(history).toBeHidden();
+
+  await manage.press("ArrowRight");
+  await expect(recover).toBeFocused();
+  await expect(recover).toHaveAttribute("aria-selected", "true");
+  await expect(devices).toBeHidden();
+  await expect(history.getByRole("button", { name: "Request history pairing" })).toBeVisible();
+  await recover.press("Home");
+  await expect(manage).toBeFocused();
+
+  const current = devices.getByRole("listitem").filter({ hasText: device });
+  await expect(current).toContainText("Current device");
+  const revoked = page.waitForResponse((response) => response.request().method() === "DELETE"
+    && response.url().endsWith("/api/browser/devices/" + device));
+  await current.getByRole("button", { name: "Revoke" }).click();
+  expect((await revoked).status()).toBe(204);
+  const signIn = page.getByRole("button", { name: "Sign in", exact: true });
+  await expect(signIn).toBeEnabled();
+  await expect(tabs).toHaveCount(0);
+  expect((await page.context().cookies()).find((cookie) => cookie.name === cookieName)).toBeUndefined();
+  expect((await page.request.get("/api/browser/session")).status()).toBe(401);
+  await page.reload();
+  await expect(signIn).toBeEnabled();
 });
 
 test("Friends and Inbox share live requests, invitation eligibility, and presence across browser profiles", async ({ browser, baseURL }) => {
@@ -1070,7 +1119,7 @@ test("personal history retries encrypted uploads and restores both key versions 
   };
   const saved = (page: Page) => page.getByRole("list", { name: "Saved messages" });
   async function unlock(page: Page) {
-    await openPage(page, "Settings");
+    await openSettings(page, "Recover history");
     await page.getByLabel("History passphrase").fill(passphrase);
     await page.getByRole("button", { name: "Unlock personal history" }).click();
     await expect(saved(page)).toBeAttached();
@@ -1109,7 +1158,7 @@ test("personal history retries encrypted uploads and restores both key versions 
     });
     await openGroup(founder, "History test room");
     await send(founder, "first private history message");
-    await openPage(founder, "Settings");
+    await openSettings(founder, "Recover history");
     await expect(founder.getByRole("region", { name: "Personal history" }).getByRole("alert")).toBeVisible();
     expect(uploads[0]?.body).not.toContain("first private history message");
     expect(uploads[0]?.body).not.toContain(passphrase);
@@ -1129,9 +1178,11 @@ test("personal history retries encrypted uploads and restores both key versions 
     expect(duplicates).toContain(uploads[0]?.url);
     expect(await entries(member)).toHaveLength(2);
     for (const page of [founder, member]) {
+      await openSettings(page, "Manage devices");
       const renewed = page.waitForResponse((response) => response.url().endsWith("/api/browser/session/renew"));
       await page.getByRole("button", { name: "Renew session" }).click();
       expect((await renewed).ok()).toBe(true);
+      await openSettings(page, "Recover history");
     }
 
     // The unlocked member cannot see the replacement backup until the founder is closed.
@@ -1144,7 +1195,7 @@ test("personal history retries encrypted uploads and restores both key versions 
     await expect(founder.getByText("History key version 2")).toBeVisible();
     await openGroup(founder, "History test room");
     await send(founder, "second private history message");
-    await openPage(founder, "Settings");
+    await openSettings(founder, "Recover history");
     await expect(saved(founder).getByText("second private history message", { exact: true })).toBeVisible();
     await openGroup(founder, "History test room");
     await founder.getByRole("button", { name: "Remove device" }).click();
@@ -1169,7 +1220,7 @@ test("personal history retries encrypted uploads and restores both key versions 
 
     const restored = await fresh.newPage();
     await authenticate(restored, account);
-    await openPage(restored, "Settings");
+    await openSettings(restored, "Recover history");
     await restored.getByLabel("History passphrase").fill("incorrect history passphrase");
     await restored.getByRole("button", { name: "Unlock personal history" }).click();
     await expect(restored.getByText("Could not unlock the history backup with this passphrase.")).toBeVisible();
@@ -1313,7 +1364,7 @@ test("restores both history key versions through trusted pairing and a saved rec
   try {
     const trusted = await trustedContext.newPage();
     await authenticate(trusted, account, true);
-    await openPage(trusted, "Settings");
+    await openSettings(trusted, "Recover history");
     await trusted.getByLabel("History passphrase").fill(passphrase);
     await trusted.getByRole("button", { name: "Unlock personal history" }).click();
     await expect(trusted.getByText("History key version 1")).toBeVisible();
@@ -1322,20 +1373,32 @@ test("restores both history key versions through trusted pairing and a saved rec
     expect(secret).toMatch(/^ghr1\.[A-Za-z0-9_-]{43}$/);
     await createGroup(trusted, "Pairing history room");
     await send(trusted, "history under original key");
-    await openPage(trusted, "Settings");
+    await openSettings(trusted, "Recover history");
     await expect(saved(trusted).getByText("history under original key", { exact: true })).toBeVisible();
     await trusted.getByRole("button", { name: "Rotate history key" }).click();
     await expect(trusted.getByText("History key version 2")).toBeVisible();
     await openGroup(trusted, "Pairing history room");
     await send(trusted, "history under rotated key");
-    await openPage(trusted, "Settings");
+    await openSettings(trusted, "Recover history");
     await expect(saved(trusted).getByText("history under rotated key", { exact: true })).toBeVisible();
 
     const paired = await pairingContext.newPage();
     await authenticate(paired, account);
-    await openPage(paired, "Settings");
-    await paired.getByRole("button", { name: "Request history pairing" }).click();
-    const code = await paired.getByLabel("New browser pairing code").inputValue();
+    await openSettings(paired, "Recover history");
+    const requestPairing = paired.getByRole("button", { name: "Request history pairing" });
+    const pairingCode = paired.getByLabel("New browser pairing code");
+    await requestPairing.click();
+    const cancelled = await pairingCode.inputValue();
+    await openSettings(paired, "Manage devices");
+    await expect(pairingCode).toBeHidden();
+    await openSettings(paired, "Recover history");
+    await expect(pairingCode).toHaveValue(cancelled);
+    await paired.getByRole("button", { name: "Cancel history pairing" }).click();
+    await expect(pairingCode).toHaveCount(0);
+    await expect(saved(paired)).toHaveCount(0);
+    await requestPairing.click();
+    const code = await pairingCode.inputValue();
+    expect(code).not.toBe(cancelled);
     expect(code).toMatch(/^[a-f0-9-]{36}\.[a-f0-9]{32}$/);
     const entered = trusted.getByLabel("Pairing code from new browser");
     const verify = trusted.getByRole("button", { name: "Verify pairing code" });
@@ -1371,7 +1434,7 @@ test("restores both history key versions through trusted pairing and a saved rec
     await paired.close();
     const recovered = await recoveryContext.newPage();
     await authenticate(recovered, account);
-    await openPage(recovered, "Settings");
+    await openSettings(recovered, "Recover history");
     const recovery = recovered.getByLabel("Recovery secret", { exact: true });
     await recovery.fill("ghr1." + "A".repeat(43));
     await recovered.getByRole("button", { name: "Restore with recovery secret" }).click();

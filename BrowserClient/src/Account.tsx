@@ -68,7 +68,7 @@ export function Account({ securityAvailable }: { securityAvailable: boolean }) {
   if (session) {
     return (
       <GroupChatPanel key={session.device_id} session={session} sessionEnded={clearSession} accountError={error}>
-        <section aria-label="Account">
+        <section className="people-panel" aria-label="Account">
           <h2>Account</h2>
           <p>Device ID <code>{session.device_id}</code></p>
           <div className="actions">

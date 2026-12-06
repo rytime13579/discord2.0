@@ -10,6 +10,18 @@ class GroupRosterMember(BaseModel):
     account_id: UUID | None = None
 
 
+class GroupRosterAccount(BaseModel):
+    account_id: UUID
+    username: str
+    online: bool
+
+
+class GroupSenderIdentity(BaseModel):
+    device_id: str
+    username: str
+
+
 class GroupRoster(BaseModel):
     epoch: int
     members: list[GroupRosterMember]
+    accounts: list[GroupRosterAccount] | None = None

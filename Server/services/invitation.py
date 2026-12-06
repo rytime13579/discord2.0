@@ -111,20 +111,20 @@ def friend_invitable_groups(db: Session, caller: str, accounts: list[UUID], now:
 
     issuer = aliased(BrowserDevice)
     invitee = aliased(BrowserDevice)
+    target_account = func.coalesce(GroupInvitation.invitee_account_id, invitee.account_id)
     active = db.execute(
-        select(GroupInvitation.invitee_account_id, GroupInvitation.group_id)
+        select(target_account, GroupInvitation.group_id)
         .join(latest, latest.c.group_id == GroupInvitation.group_id)
         .outerjoin(EpochMember, current_members & (EpochMember.user_id == GroupInvitation.inviter_user_id))
-        .join(issuer, issuer.device_id == GroupInvitation.inviter_user_id)
+        .outerjoin(issuer, issuer.device_id == GroupInvitation.inviter_user_id)
         .outerjoin(invitee, invitee.device_id == GroupInvitation.invitee_user_id)
-        .where(GroupInvitation.invitee_account_id.in_(accounts), GroupInvitation.group_id.in_(groups),
+        .where(target_account.in_(accounts), GroupInvitation.group_id.in_(groups),
                GroupInvitation.status.in_(ACTIVE), ~expires_before(now), invitee.revoked_at.is_(None),
-               or_(GroupInvitation.status != "pending",
+               or_(and_(GroupInvitation.status != "pending", GroupInvitation.invitee_account_id.is_not(None)),
                    and_(issuer.revoked_at.is_(None), EpochMember.user_id.is_not(None))))
     ).tuples()
     for account, group in active:
-        if account is not None:
-            blocked[account].add(group)
+        blocked[account].add(group)
     return {account: [group for group in groups if group not in excluded] for account, excluded in blocked.items()}
 
 
@@ -138,7 +138,7 @@ def notify_parties(db: Session, row: GroupInvitation) -> None:
 
 
 def create(
-    db: Session, group_id: str, caller: str, data: InvitationCreateRequest, *, friend_only: bool = False,
+    db: Session, group_id: str, caller: str, data: InvitationCreateRequest, *, browser_origin: bool,
 ) -> tuple[InvitationResponse, bool]:
     with db.begin():
         caller_account = account_for(db, caller)
@@ -147,17 +147,25 @@ def create(
             raise Unavailable("Group or invitee unavailable")
         require_inviter(db, group, caller)
         invitee, invitee_account = data.invitee_user_id, data.invitee_account_id
+        if browser_origin and group.policy == "equal-member" and invitee is not None:
+            if db.get(User, invitee) is None or device_is_revoked(db, invitee):
+                raise Unavailable("Group or invitee unavailable")
+            device = db.get(BrowserDevice, invitee)
+            if device is None:
+                raise Forbidden("Only accepted friends can be invited to this group")
+            invitee, invitee_account = None, device.account_id
         if invitee_account is not None:
             if caller_account is None or group.policy != "equal-member":
                 raise Forbidden("Account invitations require an enrolled browser in an equal-member group")
             if db.get(BrowserAccount, invitee_account) is None:
                 raise Unavailable("Group or invitee unavailable")
-            if friend_only:
-                if caller_account == invitee_account or db.get(Friendship, tuple(sorted((caller_account, invitee_account)))) is None:
-                    raise Forbidden("Only accepted friends can be invited from Friends")
+            if caller_account == invitee_account or db.get(Friendship, tuple(sorted((caller_account, invitee_account)))) is None:
+                raise Forbidden("Only accepted friends can be invited to this group")
             if db.get(GroupAccountMember, (group_id, invitee_account)) is not None:
                 raise Conflict("This account already belongs to the group")
-            target = GroupInvitation.invitee_account_id == invitee_account
+            target = or_(GroupInvitation.invitee_account_id == invitee_account, GroupInvitation.invitee_user_id.in_(
+                select(BrowserDevice.device_id).where(BrowserDevice.account_id == invitee_account),
+            ))
         else:
             if invitee is None or db.get(User, invitee) is None or device_is_revoked(db, invitee):
                 raise Unavailable("Group or invitee unavailable")
@@ -177,17 +185,18 @@ def create(
         scope = (GroupInvitation.group_id == group_id) & target
         now = datetime.now(UTC)
         expire_matching(db, scope, now)
-        existing = db.scalar(
-            select(GroupInvitation).where(scope, GroupInvitation.status.in_(ACTIVE))
-        )
-        if existing is not None and group.policy == "equal-member" and (
-            ((existing.status == "pending" or existing.invitee_account_id is None)
-             and (device_is_revoked(db, existing.inviter_user_id) or not is_member(db, group_id, existing.inviter_user_id)))
-            or (existing.invitee_user_id is not None and device_is_revoked(db, existing.invitee_user_id))
-        ):
-            existing.status = "expired"
-            db.flush()
-            existing = None
+        active = db.scalars(select(GroupInvitation).where(scope, GroupInvitation.status.in_(ACTIVE)))
+        existing = None
+        for row in active:
+            if group.policy == "equal-member" and (
+                ((row.status == "pending" or row.invitee_account_id is None)
+                 and (device_is_revoked(db, row.inviter_user_id) or not is_member(db, group_id, row.inviter_user_id)))
+                or (row.invitee_user_id is not None and device_is_revoked(db, row.invitee_user_id))
+            ):
+                row.status = "expired"
+            else:
+                existing = row
+        db.flush()
         if existing is not None:
             if existing.inviter_user_id != caller or existing.invitee_account_id != invitee_account:
                 raise Conflict("The invitee already has an active invitation")

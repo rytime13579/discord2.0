@@ -58,6 +58,7 @@ interface Publication {
     member_user_ids: string[];
     invitation_id: string | null;
     device_join_request_id?: string;
+    removed_account_id?: string;
     previous_message_count: number;
     rotation_token?: string;
     membership: { leaf_user_ids: Roster; deliveries: Delivery[] };
@@ -116,11 +117,16 @@ interface DeviceJoinRequest {
   package_id: string;
   joined_epoch: number | null;
 }
+export interface GroupRoster {
+  epoch: number;
+  members: { device_id: string; username: string | null; online: boolean; account_id?: string | null }[];
+  accounts?: { account_id: string; username: string; online: boolean }[];
+}
+
 export interface ChatView {
   groups: { id: string; name: string; epoch: number | null; members: string[]; canManage: boolean; joinedEpoch?: number;
     policy: GroupPolicy | undefined; history: History[]; waiting?: "approval" | "joining" }[];
   invitations: Invitation[];
-  accounts?: { account_id: string; username: string }[];
   chatError?: string;
   retryAt?: number;
   joinedGroupId?: string;
@@ -192,7 +198,6 @@ function validateTransitionRoster(current: Roster, next: Roster, commit: SignedC
 export class GroupChat {
   private personalHistory?: PersonalHistory;
   private invitations: Invitation[] = [];
-  private accounts: ChatView["accounts"];
   private accountGroups: AccountGroup[] | undefined;
   private activeSync: Promise<ChatView> | undefined;
   private syncAgain = false;
@@ -261,9 +266,8 @@ export class GroupChat {
     });
   }
 
-  invite(groupId: string, target: string, policy: GroupPolicy | undefined): Promise<void> {
-    return request(groupPath(groupId) + "/invitations", "POST",
-      policy === "equal-member" ? { invitee_account_id: target } : { invitee_user_id: target });
+  inviteDevice(groupId: string, deviceId: string): Promise<void> {
+    return request(groupPath(groupId) + "/invitations", "POST", { invitee_user_id: deviceId });
   }
 
   inviteFriend(groupId: string, accountId: string): Promise<void> {
@@ -433,6 +437,27 @@ export class GroupChat {
     });
   }
 
+  async removeMember(groupId: string, accountId: string): Promise<void> {
+    await this.run(async (data, save) => {
+      const { group, state } = await this.prepareTransition(data, groupId, save);
+      const current = await request<GroupRoster>(groupPath(groupId) + "/roster");
+      const localDevices = nonempty(group.roster);
+      if (current.epoch !== state.epoch || current.members.length !== localDevices.length
+          || current.members.some(({ device_id }) => !localDevices.includes(device_id))) {
+        throw new GroupEpochPending(groupId, state.epoch);
+      }
+      if (!current.accounts?.some(({ account_id }) => account_id === accountId)) return;
+      const devices = new Set(current.members.filter(({ account_id }) => account_id === accountId)
+        .map(({ device_id }) => device_id));
+      if (devices.has(this.deviceId)) throw new Error("A removal must retain the publishing device.");
+      if (!devices.size) {
+        await request(groupPath(groupId) + "/accounts/" + encodeURIComponent(accountId), "DELETE");
+        return;
+      }
+      await this.removeFromRoster(group, state, devices, save, accountId);
+    });
+  }
+
   async send(groupId: string, text: string): Promise<void> {
     await this.run(async (data, save) => {
       await this.syncData(data, save);
@@ -512,9 +537,6 @@ export class GroupChat {
         refreshingInvitations = false;
         await this.completeAccountInvitations(data, save);
         await this.completeDeviceJoins(data, save);
-        if (data.groups.some((group) => group.state?.policy === "equal-member")) {
-          this.accounts = await request<ChatView["accounts"]>("/api/browser/accounts");
-        }
       } catch (error) {
         if (error instanceof BrowserAuthError && error.status === 401) throw error;
         if (transientRequestFailure(error)) {
@@ -542,7 +564,6 @@ export class GroupChat {
       return {
         groups: this.groupViews(data),
         invitations: this.invitations,
-        ...(this.accounts ? { accounts: this.accounts } : {}),
         ...(Number.isFinite(retryAt) ? { retryAt } : {}),
         ...(data.joinedGroupId ? { joinedGroupId: data.joinedGroupId } : {}),
         chatError,
@@ -670,15 +691,25 @@ export class GroupChat {
     return { group, state: restore(group.state) };
   }
 
-  private async removeFromRoster(group: Group, state: ManagedGroupState, deviceId: string, save: Save): Promise<void> {
-    const result = await this.security.removeMember(state, group.roster.indexOf(deviceId));
-    const roster = group.roster.map((id) => id === deviceId ? null : id);
-    await this.stage(group, result.state, result.commit, roster, save);
+  private async removeFromRoster(
+    group: Group, state: ManagedGroupState, target: string | ReadonlySet<string>, save: Save, accountId?: string,
+  ): Promise<void> {
+    const devices = typeof target === "string" ? new Set([target]) : target;
+    const leaves: number[] = [];
+    const roster = group.roster.map((id, index) => {
+      if (id === null || !devices.has(id)) return id;
+      leaves.push(index);
+      return null;
+    });
+    const result = await this.security.removeMember(state, leaves.length === 1 ? leaves[0]! : leaves);
+    await this.stage(group, result.state, result.commit, roster, save,
+      accountId ? { removedAccountId: accountId } : undefined);
   }
 
   private async stage(
     group: Group, next: ManagedGroupState, commit: SignedCommit, roster: Roster, save: Save,
-    transition?: { id: string; recipient: string; welcome: Welcome; deviceJoin?: true } | { rotationToken: string },
+    transition?: { id: string; recipient: string; welcome: Welcome; deviceJoin?: true }
+      | { rotationToken: string } | { removedAccountId: string },
   ): Promise<boolean> {
     const addition = transition && "id" in transition ? transition : undefined;
     const rotation = commit.proposals[0]?.action === "rotate";
@@ -695,6 +726,7 @@ export class GroupChat {
     group.publication = { next: snapshot(next), body: {
       member_user_ids: nonempty(roster), invitation_id: addition && !addition.deviceJoin ? addition.id : null,
       ...(addition?.deviceJoin ? { device_join_request_id: addition.id } : {}),
+      ...(transition && "removedAccountId" in transition ? { removed_account_id: transition.removedAccountId } : {}),
       previous_message_count: this.accepted(group, next.epoch - 1),
       membership: { leaf_user_ids: roster, deliveries },
       ...(transition && "rotationToken" in transition ? { rotation_token: transition.rotationToken } : {}),

@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import timedelta
 from threading import Barrier
 from uuid import UUID, uuid4
 
@@ -13,17 +14,20 @@ from sqlalchemy.orm import Session
 from SecurityPY import TrustedIdentity
 from SecurityPY.membership_wire import decode_commit, encode_commit
 from Server.main import app
-from Server.models import DeviceJoinRequest, GroupAccountMember, GroupEpoch
+from Server.models import DeviceJoinRequest, GroupAccountMember, GroupEpoch, GroupInvitation
 from Server.schemas.group_access import DeviceJoinView, DeviceJoinWork
+from Server.schemas.group_roster import GroupRoster, GroupRosterAccount, GroupSenderIdentity
 from Server.schemas.invitation_response import InvitationResponse
 from Server.schemas.membership_delivery import MembershipInboxItem
 from Server.schemas.public_key_package import PublicKeyPackagePayload, encode_binary
+from Server.services.browser_auth import now
 
 from .client_account import ClientAccount
 from .test_browser_auth import ACCOUNT, HEADERS, ORIGIN, approval_proof, auth, bind, browser_settings as browser_settings
 from .test_equal_member_publication import INBOX, publication
 from .test_group_registration_and_epoch_roster import race
 from .test_message_archive import packet
+from .test_people import decide, inbox, send
 from .test_user_directory_and_key_packages import engine as engine
 
 GROUP = "/api/groups/access"
@@ -57,7 +61,7 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
         TestClient(app, base_url=ORIGIN) as third,
         TestClient(app, base_url=ORIGIN) as fourth,
     ):
-        founder, _ = browser(owner, "signup", ACCOUNT)
+        founder, owner_account = browser(owner, "signup", ACCOUNT)
         peer, peer_account = browser(member, "signup", member_account)
         extra, _ = browser(second, "signin", member_account)
         revoked, _ = browser(third, "signin", member_account)
@@ -74,8 +78,23 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
         })
         assert result.status_code == 200, result.text
 
+        invite_path = GROUP + "/invitations"
+        friend_path = f"{invite_path}/friends/{peer_account}"
+        account_target = {"invitee_account_id": str(peer_account)}
+        device_target = {"invitee_user_id": peer.user_id}
+        for pending_friendship in (False, True):
+            if pending_friendship:
+                assert send(owner, peer_account).relationship == "sent"
+            assert owner.post(friend_path, headers=HEADERS).status_code == 403
+            for target in (account_target, device_target):
+                assert owner.post(invite_path, headers=HEADERS, json=target).status_code == 403
+        request, = inbox(member).incoming
+        assert decide(member, request.request_id, "accept") == 204
+
         invite = owner.post(GROUP + "/invitations", headers=HEADERS, json={"invitee_account_id": str(peer_account)})
+        assert invite.status_code == 201, invite.text
         invitation = InvitationResponse.model_validate_json(invite.content)
+        assert owner.post(invite_path, headers=HEADERS, json=device_target).json() == invite.json()
         package, = recipient.generate_key_packages()
         path = f"/api/invitations/{invitation.invitation_id}"
         assert member.put(path + "/decision", headers=HEADERS, json={
@@ -155,6 +174,10 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
         }
         clients = (owner, member)
         publications = (second_body, competitor_body)
+        stale = committer.remove_member(first.state, 1)
+        stale_body = publication(stale.commit, original, [founder.user_id, None]) | {
+            "removed_account_id": str(peer_account),
+        }
         results = race(lambda i: clients[i].put(GROUP + "/epochs/2", headers=HEADERS, json=publications[i]))
         assert sorted(result.status_code for result in results) == [200, 409]
         winner = next(i for i, result in enumerate(results) if result.status_code == 200)
@@ -167,6 +190,30 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
         assert len(TypeAdapter(list[MembershipInboxItem]).validate_json(second.get(INBOX).content)) == 1
         conflict = owner.put(GROUP + "/epochs/2", headers=HEADERS, json=third_body)
         assert conflict.status_code == 409 and conflict.headers["X-Archive-Rejection"] == "epoch-changed"
+        assert owner.put(GROUP + "/epochs/2", headers=HEADERS, json=stale_body).status_code == 409
+        partial = committer.remove_member(epoch_two, 1)
+        assert owner.put(GROUP + "/epochs/3", headers=HEADERS, json=publication(
+            partial.commit, second_roster, [founder.user_id, None, extra.user_id],
+        ) | {"removed_account_id": str(peer_account)}).status_code == 422
+        rows = GroupRoster.model_validate_json(owner.get(GROUP + "/roster").content)
+        assert [row for row in rows.accounts or [] if row.account_id == peer_account] == [
+            GroupRosterAccount(account_id=peer_account, username=member_account["username"], online=False),
+        ]
+        assert {row.device_id for row in rows.members if row.account_id == peer_account} == {
+            peer.user_id, extra.user_id,
+        }
+        assert owner.put(GROUP + "/epochs/3", headers=HEADERS, json=publication(
+            partial.commit, second_roster, [None, peer.user_id, extra.user_id],
+        ) | {"removed_account_id": str(owner_account)}).status_code == 422
+
+        # Old device-addressed invitations may still exist alongside account membership.
+        old_invite = uuid4()
+        created = now()
+        with Session(engine) as db, db.begin():
+            db.add(GroupInvitation(
+                invitation_id=old_invite, group_id="access", inviter_user_id=founder.user_id,
+                invitee_user_id=pending.user_id, status="pending", created_at=created, expires_at=created + timedelta(hours=1),
+            ))
 
         assert member.delete(f"/api/browser/devices/{revoked.user_id}", headers=HEADERS).status_code == 204
         assert third.get(INBOX).status_code == 401
@@ -178,9 +225,20 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
 
         removal = committer.remove_member(epoch_two, (1, 2))
         assert decode_commit(encode_commit(removal.commit)) == removal.commit
-        assert owner.put(GROUP + "/epochs/3", headers=HEADERS, json=publication(
+        removal_body = publication(
             removal.commit, second_roster, [founder.user_id, None, None],
-        )).status_code == 200
+        ) | {"removed_account_id": str(peer_account)}
+        for _ in range(2):
+            assert owner.put(GROUP + "/epochs/3", headers=HEADERS, json=removal_body).status_code == 200
+        assert owner.get(JOINS).json() == []
+        assert fourth.post(JOINS, headers=HEADERS, json=public_package(join_packages[2].public_package)).status_code == 403
+        sender_view = TypeAdapter(list[GroupSenderIdentity])
+        historical = sender_view.validate_json(owner.get(GROUP + "/sender-identities").content)
+        assert {row.device_id for row in historical if row.username == member_account["username"]} == {
+            peer.user_id, extra.user_id,
+        }
+        assert sender_view.validate_json(member.get(GROUP + "/sender-identities").content) == historical
+        assert fourth.get(GROUP + "/sender-identities").status_code == 403
         for device_client in (member, second, fourth):
             assert device_client.get("/api/groups").json() == []
             assert device_client.get(GROUP + "/epochs/3/messages").status_code == 403
@@ -196,6 +254,7 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
             assert db.get(GroupAccountMember, ("access", peer_account)) is None
             assert db.get_one(DeviceJoinRequest, third_join.request_id).status == "cancelled"
             assert db.get_one(DeviceJoinRequest, fourth_join.request_id).status == "cancelled"
+            assert db.get_one(GroupInvitation, old_invite).status == "expired"
             assert db.get(GroupEpoch, ("access", 4)) is None
 
 

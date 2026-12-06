@@ -17,7 +17,7 @@ from SecurityPY.membership_wire import decode_welcome, encode_commit, encode_wel
 from Server.core import dependencies
 from Server.core.config import get_settings
 from Server.main import app
-from Server.models import BrowserAccount, BrowserDevice, BrowserSession, DeviceJoinRequest, EpochMember, GroupAccountMember, GroupInvitation, KeyPackage
+from Server.models import BrowserAccount, BrowserDevice, BrowserSession, DeviceJoinRequest, EpochMember, Friendship, GroupAccountMember, GroupInvitation, KeyPackage
 from Server.models.api_credential import digest_api_token
 from Server.routes import browser_auth as routes
 from Server.routes.registrations import PeerRateLimit
@@ -247,6 +247,9 @@ def test_account_invitation_acceptance_binds_one_browser(engine: Engine) -> None
         assert first.post(group + "/invitations", headers=HEADERS, json=address).status_code == 403
         assert issuer.post(group + "/invitations", headers=HEADERS,
                            json=address | {"invitee_user_id": device_ids[0]}).status_code == 422
+        with Session(engine) as db, db.begin():
+            low, high = sorted((issuer_session.account_id, first_session.account_id))
+            db.add(Friendship(account_low=low, account_high=high))
         invited = issuer.post(group + "/invitations", headers=HEADERS, json=address)
         assert invited.status_code == 201, invited.text
         details = InvitationResponse.model_validate_json(invited.content)

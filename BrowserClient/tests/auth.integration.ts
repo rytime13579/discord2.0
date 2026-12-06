@@ -383,7 +383,7 @@ test("sidebar creation preserves filtered selections and retries only failed inv
     const first = await firstContext.newPage();
     const second = await secondContext.newPage();
     await authenticate(founder, "create-founder", true);
-    const firstDevice = await authenticate(first, "create-alex", true);
+    await authenticate(first, "create-alex", true);
     await authenticate(second, "create-briar", true);
 
     async function makeFriend(friend: Page) {
@@ -481,7 +481,7 @@ test("sidebar creation preserves filtered selections and retries only failed inv
     await expect(failures.getByRole("listitem")).toHaveCount(1);
     await expect(failures).toContainText("@create-briar");
     await expect(failures).toContainText("Invitations temporarily unavailable");
-    const roster = founder.getByRole("list", { name: "Group devices" });
+    const roster = founder.getByRole("list", { name: "Group members" });
     await expect(roster.getByRole("listitem")).toHaveCount(1);
     await openPage(first, "Inbox");
     await openPage(second, "Inbox");
@@ -509,7 +509,7 @@ test("sidebar creation preserves filtered selections and retries only failed inv
     await sync(founder);
     await groups(founder).locator('button[value="' + created + '"]').click();
     await expect(roster.getByRole("listitem")).toHaveCount(2);
-    await expect(roster).toContainText(firstDevice);
+    await expect(roster).toContainText("@create-alex");
   } finally {
     await Promise.all([founderContext.close(), firstContext.close(), secondContext.close()]);
   }
@@ -623,13 +623,39 @@ async function savedGroup(page: Page, device: string, groupId: string) {
   }, { device, groupId });
 }
 
-async function inviteAccount(inviter: Page, invitee: Page) {
-  const session = await invitee.request.get("/api/browser/session");
-  expect(session.ok()).toBe(true);
-  const { account_id } = await session.json() as { account_id: string };
-  const target = inviter.getByLabel("Account to invite");
+function writeHeaders(page: Page) {
+  return { Origin: new URL(page.url()).origin, "X-Chat-CSRF": "1" };
+}
+
+async function requestFriend(inviter: Page, accountId: string) {
+  const response = await inviter.request.post("/api/browser/friend-requests", {
+    headers: writeHeaders(inviter), data: { recipient_id: accountId },
+  });
+  expect(response.ok()).toBe(true);
+}
+
+async function befriend(inviter: Page, invitee: Page) {
+  const [sender, recipient] = await Promise.all([browserIdentity(inviter), browserIdentity(invitee)]);
+  await requestFriend(inviter, recipient.account_id);
+  const response = await invitee.request.get("/api/browser/friend-requests");
+  expect(response.ok()).toBe(true);
+  const { incoming } = await response.json() as { incoming: { request_id: string; account: { account_id: string } }[] };
+  const entry = incoming.find(({ account }) => account.account_id === sender.account_id);
+  expect(entry).toBeDefined();
+  const accepted = await invitee.request.put("/api/browser/friend-requests/" + entry!.request_id + "/decision", {
+    headers: writeHeaders(invitee), data: { decision: "accept" },
+  });
+  expect(accepted.ok()).toBe(true);
+}
+
+async function inviteAccount(inviter: Page, invitee: Page, friendsAlready = false) {
+  if (!friendsAlready) await befriend(inviter, invitee);
+  const { account_id } = await browserIdentity(invitee);
+  await sync(inviter);
+  const target = inviter.getByLabel("Friend to invite");
+  await expect(target.locator(`option[value="${account_id}"]`)).toHaveCount(1);
   await target.selectOption(account_id);
-  await inviter.getByRole("button", { name: "Invite account" }).click();
+  await inviter.getByRole("button", { name: "Invite friend", exact: true }).click();
   await expect(target).toHaveValue("");
 }
 
@@ -638,6 +664,13 @@ async function browserIdentity(page: Page): Promise<BrowserIdentity> {
   const session = await page.request.get("/api/browser/session");
   expect(session.ok()).toBe(true);
   return await session.json() as BrowserIdentity;
+}
+
+async function keepSession(page: Page, username: string) {
+  // A signup in another context can wait for the shared rate limit and outlast this session.
+  const response = await page.request.get("/api/browser/session");
+  if (response.status() === 401) await authenticate(page, username);
+  else expect(response.ok()).toBe(true);
 }
 
 function deviceRow(page: Page, deviceId: string) {
@@ -697,7 +730,8 @@ test("the signed-in workspace keeps group chat live across pages and fits narrow
       if (socket.url().endsWith("/api/browser/live")) memberConnections++;
     });
     const founderId = await authenticate(founder, "workspace-navigation", true);
-    const memberId = await authenticate(member, "workspace-navigation");
+    const memberId = await authenticate(member, "workspace-navigation-peer", true);
+    await keepSession(founder, "workspace-navigation");
     expect(memberId).not.toBe(founderId);
 
     await expect(title(member)).toHaveText("Friends");
@@ -751,8 +785,9 @@ test("the signed-in workspace keeps group chat live across pages and fits narrow
     expect(await founder.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
     await expect(conversation.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
 
-    const removedRow = members.getByRole("list", { name: "Group devices" }).getByRole("listitem").filter({ hasText: memberId });
-    await removedRow.getByRole("button", { name: "Remove device" }).click();
+    const removedRow = members.getByRole("list", { name: "Group members" }).getByRole("listitem")
+      .filter({ has: founder.getByText("@workspace-navigation-peer", { exact: true }) });
+    await removedRow.getByRole("button", { name: "Remove member" }).click();
     await expect(member.getByText("Membership ended")).toBeVisible();
     await expect(removedRow).toHaveCount(0);
     await expect(member.getByRole("list", { name: "Group devices" }).getByRole("listitem")).toHaveCount(0);
@@ -856,11 +891,12 @@ for (const winner of ["rotation", "removal"] as const) {
       const member = await memberContext.newPage();
       const creatorLive = firstLiveSync(creator);
       const account = `race-${winner}`;
-      const creatorId = await authenticate(creator, account, true);
+      await authenticate(creator, account, true);
       await creatorLive;
       const memberLive = firstLiveSync(member);
-      await authenticate(member, account);
+      await authenticate(member, winner === "removal" ? account + "-peer" : account, winner === "removal");
       await memberLive;
+      if (winner === "removal") await keepSession(creator, account);
       await joinPair(creator, member, `Race with ${winner}`);
       const group = "/api/groups/" + await activeGroupId(creator);
       await sendBeforeRotation(creator);
@@ -882,8 +918,9 @@ for (const winner of ["rotation", "removal"] as const) {
       const accepted = member.waitForResponse((response) =>
         response.request().method() === "PUT" && response.url().endsWith(group + "/epochs/2") && response.ok());
       if (winner === "removal") {
-        const row = member.getByRole("list", { name: "Group devices" }).getByRole("listitem").filter({ hasText: creatorId });
-        await row.getByRole("button", { name: "Remove device" }).click();
+        const row = member.getByRole("list", { name: "Group members" }).getByRole("listitem")
+          .filter({ has: member.getByText("@" + account, { exact: true }) });
+        await row.getByRole("button", { name: "Remove member" }).click();
       }
       await accepted;
       const conflict = creator.waitForResponse((response) => response.url().endsWith(group + "/epochs/2"));
@@ -952,10 +989,12 @@ test("a queued invitation survives reload and a different reconnecting member co
     let [creator, member, newcomer, sibling] = await Promise.all(contexts.map((context) => context.newPage())) as [Page, Page, Page, Page];
     const creatorId = await authenticate(creator, "equal-creator", true);
     const memberConnected = firstLiveSync(member);
-    const memberId = await authenticate(member, "equal-creator");
+    const memberId = await authenticate(member, "equal-member", true);
     await memberConnected;
     const newcomerId = await authenticate(newcomer, "equal-newcomer", true);
     expect(await authenticate(sibling, "equal-newcomer")).not.toBe(newcomerId);
+    await keepSession(creator, "equal-creator");
+    await keepSession(member, "equal-member");
     await joinPair(creator, member, "Equal member room");
 
     await inviteAccount(member, newcomer);
@@ -1030,9 +1069,9 @@ test("a queued invitation survives reload and a different reconnecting member co
     await returning.goto("/");
     await expect(returning.getByText("message eight", { exact: true })).toBeVisible();
 
-    const creatorRow = member.getByRole("list", { name: "Group devices" })
-      .getByRole("listitem").filter({ hasText: creatorId });
-    await creatorRow.getByRole("button", { name: "Remove device" }).click();
+    const creatorRow = member.getByRole("list", { name: "Group members" })
+      .getByRole("listitem").filter({ hasText: "@equal-creator" });
+    await creatorRow.getByRole("button", { name: "Remove member" }).click();
     await expect(member.getByText("Epoch 4", { exact: true })).toBeVisible();
     await expect(returning.getByText("Membership ended")).toBeVisible();
     await send(member, "After non-creator removal");
@@ -1169,7 +1208,7 @@ test("browser group chat persists ratchets, reuses the encrypted outbox and excl
       expect(accepted.status()).toBe(200);
       await route.abort();
     });
-    await founder.getByRole("button", { name: "Remove device" }).click();
+    await founder.getByRole("button", { name: "Remove member" }).click();
     await expect(founder.getByRole("alert")).toBeVisible();
     await founder.reload();
     await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
@@ -1349,6 +1388,7 @@ test("personal history retries encrypted uploads and restores both key versions 
   const first = await browser.newContext({ baseURL });
   const second = await browser.newContext({ baseURL });
   const fresh = await browser.newContext({ baseURL });
+  const moderatorContext = await browser.newContext({ baseURL });
   const passphrase = "separate test history passphrase";
   const account = "history-restore";
   const api = "/api/browser/history/" + account;
@@ -1367,10 +1407,18 @@ test("personal history retries encrypted uploads and restores both key versions 
   try {
     let founder = await first.newPage();
     const member = await second.newPage();
+    const moderator = await moderatorContext.newPage();
+    await authenticate(moderator, "history-room-member", true);
     await authenticate(founder, account, true);
-    const device = await authenticate(member, account);
+    await authenticate(member, account);
+    await keepSession(moderator, "history-room-member");
     await joinPair(founder, member, "History test room");
     const group = "/api/groups/" + await activeGroupId(founder);
+    await inviteAccount(founder, moderator);
+    await openPage(moderator, "Inbox");
+    await moderator.getByRole("button", { name: "Accept invitation" }).click();
+    await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+    await expect(moderator.getByText("Epoch 2", { exact: true })).toBeVisible();
     await send(founder, "message saved while locked");
     await expect(founder.getByText("message saved while locked", { exact: true })).toBeVisible();
     expect(await entries(founder)).toEqual([]);
@@ -1417,7 +1465,7 @@ test("personal history retries encrypted uploads and restores both key versions 
     await expect(saved(member).getByText("first private history message", { exact: true })).toHaveCount(1);
     expect(duplicates).toContain(uploads[0]?.url);
     expect(await entries(member)).toHaveLength(2);
-    for (const page of [founder, member]) {
+    for (const page of [founder, member, moderator]) {
       await openSettings(page, "Manage devices");
       const renewed = page.waitForResponse((response) => response.url().endsWith("/api/browser/session/renew"));
       await page.getByRole("button", { name: "Renew session" }).click();
@@ -1427,7 +1475,7 @@ test("personal history retries encrypted uploads and restores both key versions 
 
     // The unlocked member cannot see the replacement backup until the founder is closed.
     await member.route("**" + api + "/backup", (route) => route.abort());
-    const memberArchive = "**" + group + "/epochs/1/messages";
+    const memberArchive = "**" + group + "/epochs/2/messages";
     await member.route(memberArchive, (route) => route.fulfill({
       status: 503, json: { detail: "Group archive temporarily unavailable" },
     }));
@@ -1437,9 +1485,11 @@ test("personal history retries encrypted uploads and restores both key versions 
     await send(founder, "second private history message");
     await openSettings(founder, "Recover history");
     await expect(saved(founder).getByText("second private history message", { exact: true })).toBeVisible();
+    await openGroup(moderator, "History test room");
+    await moderator.getByRole("button", { name: "Remove member" }).click();
+    await expect(moderator.getByText("Epoch 3", { exact: true })).toBeVisible();
     await openGroup(founder, "History test room");
-    await founder.getByRole("button", { name: "Remove device" }).click();
-    await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
+    await expect(founder.getByText("Membership ended")).toBeVisible();
     await founder.close();
     await expect(member.getByText("History key version 1")).toBeVisible();
     await member.unroute("**" + api + "/backup");
@@ -1453,7 +1503,7 @@ test("personal history retries encrypted uploads and restores both key versions 
     await expect(member.getByRole("alert")).toHaveCount(0);
     await openGroup(member, "History test room");
     await expect(member.getByText("Membership ended")).toBeVisible();
-    expect((await member.request.get(group + "/epochs/1/messages")).status()).toBe(410);
+    expect((await member.request.get(group + "/epochs/2/messages")).status()).toBe(410);
     const ciphertexts = await entries(member);
     expect(ciphertexts.map((entry) => entry.key_version)).toEqual([1, 1, 2]);
     expect(JSON.stringify(ciphertexts)).not.toContain("private history message");
@@ -1474,6 +1524,7 @@ test("personal history retries encrypted uploads and restores both key versions 
     await first.close();
     await second.close();
     await fresh.close();
+    await moderatorContext.close();
   }
 });
 
@@ -1540,21 +1591,18 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
     }))).toBe(false);
     await anonymous.close();
 
-    const founderDevice = await authenticate(founder, "live-chat-pair", true);
+    await authenticate(founder, "live-chat-pair", true);
     const device = await authenticate(member, "live-chat-pair");
     await authenticate(outsider, "live-outsider", true);
     await expect.poll(() => outsideHints).toBeGreaterThan(0);
     const initialOutsideHints = outsideHints;
     await joinPair(founder, member, "Live test room");
     const group = "/api/groups/" + await activeGroupId(founder);
-    const roster = founder.getByRole("list", { name: "Group devices" });
-    const ownRow = roster.getByRole("listitem").filter({ hasText: founderDevice });
-    const peerRow = roster.getByRole("listitem").filter({ hasText: device });
-    await expect(roster.getByRole("listitem")).toHaveCount(2);
+    const roster = founder.getByRole("list", { name: "Group members" });
+    const ownRow = roster.getByRole("listitem");
+    await expect(ownRow).toHaveCount(1);
     await expect(ownRow).toContainText("@live-chat-pair");
-    await expect(ownRow).toContainText("Current device");
-    await expect(peerRow).toContainText("@live-chat-pair");
-    await expect(peerRow.getByText("Online", { exact: true })).toBeVisible();
+    await expect(ownRow.getByText("Online", { exact: true })).toBeVisible();
     expect((await outsider.request.get(group + "/roster")).status()).toBe(403);
     const beforeSend = memberHints;
     duplicate = true;
@@ -1577,7 +1625,12 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
     expect(drop).toBeDefined();
     await drop?.();
     await expect.poll(() => blockedReconnects).toBeGreaterThan(0);
-    await expect(peerRow.getByText("Offline", { exact: true })).toBeVisible();
+    const peerOnline = async () => {
+      const response = await founder.request.get(group + "/roster");
+      const { members } = await response.json() as { members: { device_id: string; online: boolean }[] };
+      return members.find(({ device_id }) => device_id === device)?.online;
+    };
+    await expect.poll(peerOnline).toBe(false);
     await expect(ownRow.getByText("Online", { exact: true })).toBeVisible();
     await send(founder, "missed while disconnected");
     await expect(founder.getByText("missed while disconnected", { exact: true })).toBeVisible();
@@ -1585,7 +1638,7 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
     const priorConnections = connected;
     paused = false;
     await expect.poll(() => connected).toBeGreaterThan(priorConnections);
-    await expect(peerRow.getByText("Online", { exact: true })).toBeVisible();
+    await expect.poll(peerOnline).toBe(true);
     await expect(inbox.getByText("missed while disconnected", { exact: true })).toHaveCount(1);
     await expect(inbox.getByText("live without polling", { exact: true })).toHaveCount(1);
 
@@ -1600,7 +1653,8 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
     await expect(member.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
     await openGroup(founder, "Live test room");
     await expect(founder.getByText("Epoch 2", { exact: true })).toBeVisible();
-    await expect(peerRow).toHaveCount(0);
+    await expect.poll(peerOnline).toBeUndefined();
+    await expect(ownRow).toHaveCount(1);
   } finally {
     await first.close();
     await second.close();
@@ -1988,6 +2042,8 @@ test("account groups wait for browser approval and a verified Welcome before ena
     await expect(joining.getByRole("list", { name: "Saved messages" })).toContainText(older);
     await openGroup(joining, room);
     await expect(joining.getByRole("list", { name: "Messages" })).toContainText(older);
+    await expect(joining.getByRole("list", { name: "Messages" }).getByRole("listitem")
+      .filter({ hasText: older }).locator("strong")).toHaveText(issuerAccount);
     expect((await joining.request.get(groupPath + "/epochs/1/messages")).status()).toBe(403);
   } finally {
     requestGate.release();
@@ -2075,6 +2131,8 @@ test("a joined browser restores personal history into the open conversation", as
     await expect(rows(joining)).toHaveText([shared]);
     allowRestore.release();
     await expect(rows(joining)).toHaveText([first, second, shared]);
+    await expect(joining.getByRole("list", { name: "Messages", exact: true }).locator("li strong"))
+      .toHaveText([account, account, account]);
 
     const transcript = await joining.request.get(groupPath + "/messages");
     expect(transcript.ok()).toBe(true);
@@ -2133,5 +2191,117 @@ test("revoking a browser cancels its queued device join", async ({ browser, base
     await expect(owner.getByText("The approved browser still has access", { exact: true })).toBeVisible();
   } finally {
     await Promise.all([ownerContext.close(), joiningContext.close()]);
+  }
+});
+
+test("account members share presence and sender labels and are removed together", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(90_000);
+  const contexts = await Promise.all(Array.from({ length: 6 }, () => browser.newContext({ baseURL })));
+  const [owner, peer, sibling, pending, remaining, outsider] = await Promise.all(
+    contexts.map((context) => context.newPage()),
+  ) as [Page, Page, Page, Page, Page, Page];
+  const room = "Account roster";
+  const peerName = "roster-account-peer";
+  const remainingName = "roster-account-friend";
+  try {
+    await authenticate(owner, "roster-account-owner", true);
+    await authenticate(peer, peerName, true);
+    await authenticate(remaining, remainingName, true);
+    const outsideDevice = await authenticate(outsider, "roster-account-outsider", true);
+    await keepSession(owner, "roster-account-owner");
+    await keepSession(peer, peerName);
+    await keepSession(remaining, remainingName);
+    const outsideAccount = (await browserIdentity(outsider)).account_id;
+    await befriend(owner, peer);
+    await befriend(owner, remaining);
+    await createGroup(owner, room);
+    await expect(activeGroup(owner)).toHaveText(room);
+    const id = await activeGroupId(owner);
+    const path = "/api/groups/" + id;
+    const dropdown = owner.getByLabel("Friend to invite");
+    const options = dropdown.getByRole("option");
+    await expect(options).toHaveText(["Select a friend", remainingName, peerName]);
+    for (const pendingRequest of [false, true]) {
+      if (pendingRequest) await requestFriend(owner, outsideAccount);
+      const endpoint = path + "/invitations";
+      for (const [url, data] of [
+        [endpoint, { invitee_account_id: outsideAccount }],
+        [endpoint, { invitee_user_id: outsideDevice }],
+        [endpoint + "/friends/" + outsideAccount, undefined],
+      ] as const) {
+        const rejected = await owner.request.post(url, { headers: writeHeaders(owner), data });
+        expect(rejected.status()).toBe(403);
+      }
+    }
+
+    async function inviteAndAccept(invitee: Page, epoch: number) {
+      await inviteAccount(owner, invitee, true);
+      await expect(options).toHaveCount(3 - epoch);
+      await openPage(invitee, "Inbox");
+      await invitee.getByRole("button", { name: "Accept invitation" }).click();
+      await expect(owner.getByText("Epoch " + epoch, { exact: true })).toBeVisible();
+      await expect(invitee.getByText("Epoch " + epoch, { exact: true })).toBeVisible();
+    }
+    await inviteAndAccept(peer, 1);
+    await inviteAndAccept(remaining, 2);
+    await expect(options).toHaveText(["Select a friend"]);
+
+    const siblingId = await authenticate(sibling, peerName);
+    await approveBrowser(peer, siblingId);
+    await openGroup(peer, room);
+    await expect(sibling.getByText("Epoch 3", { exact: true })).toBeVisible();
+    await expect(owner.getByText("Epoch 3", { exact: true })).toBeVisible();
+
+    const panel = owner.getByRole("region", { name: "Members" });
+    const roster = panel.getByRole("list", { name: "Group members" });
+    const peerRow = roster.getByRole("listitem").filter({ hasText: "@" + peerName });
+    await expect(peerRow).toHaveCount(1);
+    await expect(peerRow.getByText("Online", { exact: true })).toBeVisible();
+    await expect(roster.getByRole("listitem")).toHaveCount(3);
+    await expect(panel.locator(".people-state")).toHaveText("3");
+    await send(peer, "From the first enrolled browser");
+    await send(sibling, "From the second enrolled browser");
+    const messages = owner.getByRole("list", { name: "Messages" });
+    const senderLabel = (text: string) => messages.getByRole("listitem").filter({ hasText: text }).locator("strong");
+    await expect(senderLabel("From the first enrolled browser")).toHaveText(peerName);
+    await expect(senderLabel("From the second enrolled browser")).toHaveText(peerName);
+
+    const pendingId = await authenticate(pending, peerName);
+    const joinsPath = path + "/device-joins";
+    for (const page of [owner, peer, sibling, remaining]) {
+      await page.route("**" + joinsPath, (route) => route.fulfill({ json: [] }));
+    }
+    const queued = pending.waitForResponse((response) => response.url().endsWith(joinsPath)
+      && response.request().method() === "POST" && response.ok());
+    await approveBrowser(peer, pendingId);
+    const pendingPackage = (await queued).request().postDataJSON() as object;
+    expect(await (await owner.request.get(joinsPath)).json()).toMatchObject([{ device_id: pendingId }]);
+
+    await createGroup(peer, "Other membership");
+    await expect(activeGroup(peer)).toHaveText("Other membership");
+    await openGroup(peer, room);
+    await peerRow.getByRole("button", { name: "Remove member" }).click();
+    await expect(owner.getByText("Epoch 4", { exact: true })).toBeVisible();
+    await expect(peerRow).toHaveCount(0);
+    await expect(panel.locator(".people-state")).toHaveText("2");
+    await expect(senderLabel("From the first enrolled browser")).toHaveText(peerName);
+    await expect(senderLabel("From the second enrolled browser")).toHaveText(peerName);
+    for (const page of [peer, sibling]) {
+      await openGroup(page, room);
+      await expect(page.getByText("Membership ended")).toBeVisible();
+      expect((await page.request.get(path + "/roster")).status()).toBe(403);
+    }
+    expect(await (await owner.request.get(joinsPath)).json()).toEqual([]);
+    expect((await pending.request.post(joinsPath, { headers: writeHeaders(pending), data: pendingPackage })).status()).toBe(403);
+    expect(await (await peer.request.get("/api/groups")).json()).toMatchObject([{ group_name: "Other membership" }]);
+    await expect(options).toHaveText(["Select a friend", peerName]);
+
+    await send(owner, "After account removal");
+    await expect(remaining.getByText("After account removal", { exact: true })).toBeVisible();
+    await send(remaining, "Still enrolled");
+    await expect(messages).toContainText("Still enrolled");
+  } finally {
+    await Promise.all(contexts.map((context) => context.close()));
   }
 });

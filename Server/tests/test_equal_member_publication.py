@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from SecurityPY import ClientSecurity, GeneratedKeyPackage, SignedCommit, TrustedIdentity, Welcome
 from SecurityPY.membership_wire import decode_welcome, encode_commit, encode_welcome
-from Server.models import BrowserAccount, BrowserDevice, ChatGroup, GroupEpoch, GroupInvitation, MembershipDelivery
+from Server.models import BrowserAccount, BrowserDevice, ChatGroup, Friendship, GroupEpoch, GroupInvitation, MembershipDelivery
 from Server.schemas.invitation_claim_response import InvitationClaimResponse
 from Server.schemas.invitation_response import InvitationResponse
 from Server.schemas.membership_delivery import MembershipInboxItem
@@ -212,6 +212,8 @@ def test_account_invitation_can_be_completed_by_another_member(
     with Session(engine) as db, db.begin():
         db.add(BrowserAccount(account_id=recipient_account, username="guest-account", password_hash=b"h", password_salt=b"s"))
         db.flush()
+        low, high = sorted((db.get_one(BrowserDevice, "alice").account_id, recipient_account))
+        db.add(Friendship(account_low=low, account_high=high))
         for device in (guest, sibling):
             db.add(BrowserDevice(device_id=device.user_id, account_id=recipient_account,
                                  signing_public_key=device.signing_key.public_key().public_bytes_raw(), group_approved=True))

@@ -10,7 +10,7 @@ from Server.core.dependencies import CurrentIdentity, browser_cookie, get_curren
 from ..schemas.epoch_roster_update import EpochRosterResponse, EpochRosterUpdate
 from ..schemas.group_access import AccountGroupView, DeviceJoinView, DeviceJoinWork
 from ..schemas.group_registration import GroupRegistration, GroupResponse
-from ..schemas.group_roster import GroupRoster
+from ..schemas.group_roster import GroupRoster, GroupSenderIdentity
 from ..schemas.public_key_package import PublicKeyPackagePayload
 from ..schemas.rotation_turn import RotationReadiness, RotationTurn
 from ..services import browser_auth, device_joins, directory, groups
@@ -102,6 +102,15 @@ def roster(group_id: GroupId, caller: Caller, db: Database, response: Response) 
     return result
 
 
+@router.get("/{group_id}/sender-identities", summary="Read usernames for verified historical group devices",
+            responses={403: {"description": "Group participation is required"}})
+def sender_identities(group_id: GroupId, caller: Caller, db: Database, response: Response) -> list[GroupSenderIdentity]:
+    with group_errors():
+        result = groups.sender_identities(db, group_id, caller.user_id)
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
 @router.post("/{group_id}/epochs/{epoch}/rotation", summary="Request a rotation turn after applying the full epoch",
              responses={403: {"description": "An active equal-member browser is required"},
                         404: {"description": "Unknown group"},
@@ -136,4 +145,5 @@ def publish(
             db, group_id, epoch, caller.user_id, data.member_user_ids, data.invitation_id, data.membership,
             data.previous_message_count, device_join_request_id=data.device_join_request_id,
             coordinated_rotation=caller.is_browser, rotation_token=data.rotation_token,
+            removed_account_id=data.removed_account_id,
         )

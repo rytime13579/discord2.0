@@ -14,13 +14,13 @@ from ..models import GroupAccountMember, GroupEpoch, GroupInvitation, KeyPackage
 from ..models import MembershipDelivery, Message, User
 from ..schemas.epoch_roster_update import EpochRosterResponse
 from ..schemas.group_registration import GroupRegistration, GroupResponse
-from ..schemas.group_roster import GroupRoster, GroupRosterMember
+from ..schemas.group_roster import GroupRoster, GroupRosterAccount, GroupRosterMember, GroupSenderIdentity
 from ..schemas.membership_delivery import MembershipPublication
 from ..schemas.rotation_turn import RotationTurn
 from . import browser_presence, epoch_rotation, group_access
 from .browser_auth import now
 from .delivery_retention import lock_revocation, revoked_members
-from .live_updates import account_topic, notify, notify_devices
+from .live_updates import account_topic, notify, notify_devices, notify_group
 
 
 class Forbidden(Exception):
@@ -86,7 +86,8 @@ def remove_account_without_leaves(db: Session, group_id: str, account_id: UUID, 
         group = db.get(ChatGroup, group_id, with_for_update=True)
         if group is None or group.policy != "equal-member":
             raise UnknownGroup("Unknown equal-member group")
-        members = set(roster(db, group_id, current_epoch(db, group_id)))
+        epoch = current_epoch(db, group_id)
+        members = set(roster(db, group_id, epoch))
         if caller not in members or not authorized_device(db, group, caller):
             raise Forbidden("Current group membership is required")
         if group_access.device_ids(db, account_id, members):
@@ -95,6 +96,7 @@ def remove_account_without_leaves(db: Session, group_id: str, account_id: UUID, 
         if member is not None:
             group_access.remove_account(db, member)
             notify(db, (account_topic(account_id),))
+            notify_group(db, group_id, epoch)
 
 
 def may_complete_invitation(db: Session, group: ChatGroup, invitation: GroupInvitation, caller: str) -> bool:
@@ -123,13 +125,43 @@ def current_roster(db: Session, group_id: str, caller: str) -> GroupRoster:
             .where(EpochMember.group_id == group_id, EpochMember.epoch == epoch)
             .order_by(EpochMember.user_id)
         ).tuples()
-        return GroupRoster(epoch=epoch, members=[
+        members = [
             GroupRosterMember(
                 device_id=device_id, username=username, online=device_id in online,
                 **({"account_id": account_id} if group.policy == "equal-member" else {}),
             )
             for device_id, username, account_id in rows
+        ]
+        if group.policy != "equal-member":
+            return GroupRoster(epoch=epoch, members=members)
+        online_accounts = {member.account_id for member in members if member.online}
+        accounts = db.scalars(
+            select(BrowserAccount).join(GroupAccountMember, GroupAccountMember.account_id == BrowserAccount.account_id)
+            .where(GroupAccountMember.group_id == group_id).order_by(BrowserAccount.username)
+        )
+        return GroupRoster(epoch=epoch, members=members, accounts=[
+            GroupRosterAccount(account_id=account.account_id, username=account.username,
+                               online=account.account_id in online_accounts)
+            for account in accounts
         ])
+
+
+def sender_identities(db: Session, group_id: str, caller: str) -> list[GroupSenderIdentity]:
+    with db.begin():
+        lock_revocation(db)
+        through_epoch = db.scalar(select(func.max(EpochMember.epoch)).where(
+            EpochMember.group_id == group_id, EpochMember.user_id == caller,
+        ))
+        if through_epoch is None or not group_access.device_allowed(db, caller):
+            raise Forbidden("Group participation is required")
+        rows = db.execute(
+            select(EpochMember.user_id, BrowserAccount.username)
+            .join(BrowserDevice, BrowserDevice.device_id == EpochMember.user_id)
+            .join(BrowserAccount, BrowserAccount.account_id == BrowserDevice.account_id)
+            .where(EpochMember.group_id == group_id, EpochMember.epoch <= through_epoch)
+            .distinct().order_by(EpochMember.user_id)
+        ).tuples()
+        return [GroupSenderIdentity(device_id=device_id, username=username) for device_id, username in rows]
 
 
 def store_epoch(
@@ -236,6 +268,7 @@ def publish(
     device_join_request_id: UUID | None = None,
     coordinated_rotation: bool = False,
     rotation_token: UUID | None = None,
+    removed_account_id: UUID | None = None,
 ) -> EpochRosterResponse:
     ordered = sorted(members)
 
@@ -245,6 +278,11 @@ def publish(
         if group is None:
             raise UnknownGroup("Unknown group")
         equal_member = group.policy == "equal-member"
+        if removed_account_id is not None and (
+            not equal_member or invitation_id is not None or device_join_request_id is not None
+            or rotation_token is not None
+        ):
+            raise InvalidRoster("Account removal requires an equal-member Remove Commit")
         if not group_access.device_allowed(db, caller):
             raise Forbidden("An authorized device is required to publish an epoch")
         if invitation_id is not None and device_join_request_id is not None:
@@ -265,6 +303,8 @@ def publish(
                 raise Forbidden("Account membership is required")
             if ordered != roster(db, group_id, epoch):
                 raise publication_conflict("Published epoch has a different roster")
+            if removed_account_id is not None:
+                _verify_account_removal(db, removed_account_id, set(roster(db, group_id, epoch - 1)), set(ordered))
             completed = db.scalar(select(GroupInvitation.invitation_id).where(
                 GroupInvitation.group_id == group_id,
                 GroupInvitation.joined_epoch == epoch,
@@ -311,6 +351,11 @@ def publish(
             package_id = None
             new_account = None
             removed_account = None
+            if removed_account_id is not None:
+                _verify_account_removal(db, removed_account_id, previous_members, set(members))
+                removed_account = db.get(GroupAccountMember, (group_id, removed_account_id))
+                if removed_account is None:
+                    raise Conflict("This account no longer belongs to the group")
             if added:
                 target, = added
                 device = db.get(BrowserDevice, target)
@@ -347,7 +392,7 @@ def publish(
                         new_account = device.account_id
             elif invitation_id is not None or device_join_request_id is not None:
                 raise Conflict("This epoch does not add a member")
-            elif equal_member:
+            elif equal_member and removed_account_id is None:
                 removed_account = _account_removal(db, group_id, previous_members, set(members), revoked)
 
             previous = _deliveries(db, group_id, previous_epoch)
@@ -414,6 +459,12 @@ def publish(
             epoch=epoch,
             member_user_ids=ordered,
         )
+
+
+def _verify_account_removal(db: Session, account_id: UUID, before: set[str], after: set[str]) -> None:
+    devices = group_access.device_ids(db, account_id, before)
+    if not devices or before - devices != after:
+        raise InvalidRoster("An account removal must exclude all of the account's current devices")
 
 
 def _account_removal(

@@ -48,7 +48,7 @@ def create(
     group_id: GroupId, data: InvitationCreateRequest, caller: Caller, db: Database, response: Response,
 ) -> InvitationResponse:
     with invitation_errors():
-        details, created = invitation.create(db, group_id, caller.user_id, data)
+        details, created = invitation.create(db, group_id, caller.user_id, data, browser_origin=caller.is_browser)
         if not created:
             response.status_code = 200
         return details
@@ -64,7 +64,7 @@ def invite_friend(group_id: GroupId, account_id: UUID, caller: Caller, db: Datab
         raise HTTPException(403, "An enrolled browser is required to invite a friend")
     with invitation_errors():
         details, created = invitation.create(
-            db, group_id, caller.user_id, InvitationCreateRequest(invitee_account_id=account_id), friend_only=True,
+            db, group_id, caller.user_id, InvitationCreateRequest(invitee_account_id=account_id), browser_origin=True,
         )
         if not created:
             response.status_code = 200

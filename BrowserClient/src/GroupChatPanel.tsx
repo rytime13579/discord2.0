@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { GroupChat, GroupEpochPending } from "./chat/groupChat";
 import type { ChatView, Invitation } from "./chat/groupChat";
-import { BrowserAuthError } from "./chat/browserAuth";
+import { BrowserAuthError, request } from "./chat/browserAuth";
 import type { BrowserSession } from "./chat/browserAuth";
 import type { Person } from "./chat/people";
 import { CreateGroupDialog } from "./CreateGroupDialog";
@@ -32,6 +32,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | GroupEpochPending>("");
   const [peopleUpdate, setPeopleUpdate] = useState(0);
+  const [identities, setIdentities] = useState<{ groupId: string; names: Map<string, string> }>();
   const actionRunning = useRef(false);
   const relationships = useRelationships(peopleUpdate);
   const invitations = getInvitationInbox(session, view);
@@ -148,6 +149,23 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
   const group = view.groups.find((item) => item.id === selected) ?? view.groups[0];
   const page = destination ?? (group ? "Chat" : "Friends");
   const groupId = group?.id;
+  const epoch = group?.epoch;
+  const waiting = group?.waiting;
+  useEffect(() => {
+    if (page !== "Chat" || !groupId || waiting) return;
+    const controller = new AbortController();
+    void request<{ device_id: string; username: string }[]>(
+      "/api/groups/" + encodeURIComponent(groupId) + "/sender-identities", "GET", undefined, controller.signal,
+    ).then((senders) => {
+      if (!controller.signal.aborted) setIdentities({
+        groupId, names: new Map(senders.map(({ device_id, username }) => [device_id, username])),
+      });
+    }, () => {});
+    return () => controller.abort();
+  }, [groupId, epoch, waiting, page]);
+  const senderNames = identities?.groupId === groupId ? identities?.names : undefined;
+  const eligibleFriends = relationships.data?.friends.filter((friend) =>
+    groupId && friend.invitable_group_ids.includes(groupId)) ?? [];
   const recovered = view.personalHistory?.messages;
   const timeline = useMemo(
     () => group && !group.waiting ? conversationTimeline(group, recovered) : [],
@@ -316,7 +334,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                   <ol aria-label="Messages" aria-live="polite">
                     {timeline.map((entry) => (
                       <li key={entry.id}>
-                        <strong>{entry.sender === deviceId ? "You" : entry.sender}</strong>
+                        <strong>{senderNames?.get(entry.sender) ?? (entry.sender === deviceId ? username : "Device " + entry.sender)}</strong>
                         <p><span>{entry.text}</span>{entry.failed ? " (not sent)" : entry.index === null ? " (pending)" : ""}</p>
                         {entry.failed && group.epoch !== null && group.epoch > entry.epoch && (
                           <button type="button" disabled={busy} onClick={() => void perform((service) => service.recoverSend(group.id, entry.id))}>
@@ -340,13 +358,10 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                 </form>
               </section>
               <section className="member-panel" aria-labelledby="members-heading">
-                <div className="member-heading">
-                  <h2 id="members-heading">Members</h2>
-                  <span className="people-state">{group.epoch === null ? 0 : group.members.length}</span>
-                </div>
                 <GroupMembers key={"members-" + group.id} group={group} session={session} active={page === "Chat"}
                   update={peopleUpdate} busy={busy}
-                  remove={(id) => void perform((service) => service.remove(group.id, id))} />
+                  removeMember={(id) => void perform((service) => service.removeMember(group.id, id))}
+                  removeDevice={(id) => void perform((service) => service.remove(group.id, id))} />
                 {failedInvitations && failedInvitations.length > 0 && (
                   <section className="invite-failures" aria-labelledby="invite-failures-title">
                     <h3 id="invite-failures-title">Invitations to retry</h3>
@@ -362,15 +377,18 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                   </section>
                 )}
                 {group.canManage && (
-                  <form key={group.id} className="member-invite" onSubmit={(event) =>
-                    submit(event, "target", (service, value) => service.invite(group.id, value, group.policy))}>
+                  <form key={group.id} className="member-invite" onSubmit={(event) => submit(event, "target",
+                    (service, value) => group.policy === "equal-member"
+                      ? service.inviteFriend(group.id, value) : service.inviteDevice(group.id, value))}>
                     {group.policy === "equal-member" ? (
-                      <label>Account to invite <select name="target" required defaultValue="" disabled={busy}>
-                        <option value="" disabled>Select an account</option>
-                        {view.accounts?.map((account) => <option key={account.account_id} value={account.account_id}>{account.username}</option>)}
+                      <label>Friend to invite <select name="target" required defaultValue="" disabled={busy || !eligibleFriends.length}>
+                        <option value="" disabled>Select a friend</option>
+                        {eligibleFriends.map((friend) => <option key={friend.account_id} value={friend.account_id}>{friend.username}</option>)}
                       </select></label>
                     ) : <label>Device ID <input name="target" required disabled={busy} /></label>}
-                    <button disabled={busy}>{group.policy === "equal-member" ? "Invite account" : "Invite device"}</button>
+                    <button disabled={busy || (group.policy === "equal-member" && !eligibleFriends.length)}>
+                      {group.policy === "equal-member" ? "Invite friend" : "Invite device"}
+                    </button>
                   </form>
                 )}
               </section>

@@ -1,6 +1,6 @@
 import { EPOCH_MESSAGE_LIMIT, PrivateKeyPackage } from "discord2-security-ts";
 import type { ClientSecurity, GroupPolicy, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
-import { BrowserAuthError, loadDeviceSecurity, request } from "./browserAuth";
+import { BrowserAuthError, listDevices, loadDeviceSecurity, request } from "./browserAuth";
 import { PersonalHistory } from "./personalHistory";
 import type { HistoryUpload, PersonalMessage } from "./personalHistory";
 import { restore, snapshot, withChatStore } from "./chatStore";
@@ -57,6 +57,7 @@ interface Publication {
   body: {
     member_user_ids: string[];
     invitation_id: string | null;
+    device_join_request_id?: string;
     previous_message_count: number;
     rotation_token?: string;
     membership: { leaf_user_ids: Roster; deliveries: Delivery[] };
@@ -100,12 +101,24 @@ interface ChatData {
     init: Uint8Array;
     leaf: Uint8Array;
     inviter?: { groupId: string; deviceId: string; signingPublicKey: string };
-    deviceJoin?: { groupId: string; requestId: string };
+    deviceJoin?: { groupId: string; requestId?: string };
   }>;
+}
+interface AccountGroup {
+  group_id: string;
+  group_name: string;
+  participation: "device_required" | "approval_required" | "join_required" | "join_pending" | "enrolled";
+}
+interface DeviceJoinRequest {
+  request_id: string;
+  group_id: string;
+  device_id: string;
+  package_id: string;
+  joined_epoch: number | null;
 }
 export interface ChatView {
   groups: { id: string; name: string; epoch: number | null; members: string[]; canManage: boolean; joinedEpoch?: number;
-    policy: GroupPolicy | undefined; history: History[] }[];
+    policy: GroupPolicy | undefined; history: History[]; waiting?: "approval" | "joining" }[];
   invitations: Invitation[];
   accounts?: { account_id: string; username: string }[];
   chatError?: string;
@@ -126,6 +139,8 @@ const inbox = "/api/membership-inbox";
 const rotationRequestTimeout = 5_000;
 const rotationRetryDelay = 500;
 const groupPath = (id: string) => groups + encodeURIComponent(id);
+const deviceJoinsPath = (id: string) => groupPath(id) + "/device-joins";
+const deviceJoinOfferId = (id: string) => "device-join:" + id;
 const nonempty = (roster: Roster): string[] => roster.filter((id): id is string => id !== null);
 const initial = (): ChatData => ({ groups: [], applied: [], offers: new Map() });
 type Save = () => Promise<void>;
@@ -156,6 +171,10 @@ function transientRequestFailure(error: unknown): boolean {
   return error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError");
 }
 
+function deviceJoinChanged(error: unknown): boolean {
+  return error instanceof BrowserAuthError && [403, 404, 409].includes(error.status);
+}
+
 function validateTransitionRoster(current: Roster, next: Roster, commit: SignedCommit): void {
   const proposal = commit.proposals[0];
   const expected = [...current];
@@ -174,6 +193,7 @@ export class GroupChat {
   private personalHistory?: PersonalHistory;
   private invitations: Invitation[] = [];
   private accounts: ChatView["accounts"];
+  private accountGroups: AccountGroup[] | undefined;
   private activeSync: Promise<ChatView> | undefined;
   private syncAgain = false;
   private enrollmentRetryAt: number | undefined;
@@ -227,6 +247,10 @@ export class GroupChat {
       if (group) {
         if (group.name !== name) throw new Error("The saved group has a different name.");
       } else {
+        const devices = await listDevices();
+        if (!devices.some((device) => device.device_id === this.deviceId && device.group_approved && !device.revoked)) {
+          throw new Error("This browser needs group approval before it can create a group.");
+        }
         const state = this.security.createGroup(id, name);
         group = newGroup(id, name, state, [this.deviceId], false);
         data.groups.push(group);
@@ -292,7 +316,6 @@ export class GroupChat {
   }
 
   private async completeAccountInvitations(data: ChatData, save: Save): Promise<void> {
-    this.enrollmentRetryAt = undefined;
     for (const invitation of this.invitations) {
       if (invitation.policy !== "equal-member" || !invitation.invitee_account_id || !invitation.invitee_user_id
           || (invitation.status !== "accepted" && invitation.status !== "claimed")) continue;
@@ -308,6 +331,88 @@ export class GroupChat {
         }
         // The invitation or this device's eligibility can change while claiming.
         if (!(error instanceof BrowserAuthError && [403, 404, 409].includes(error.status))) throw error;
+      }
+    }
+  }
+
+  private async requestDeviceJoins(data: ChatData, save: Save, accountGroups: AccountGroup[]): Promise<void> {
+    for (const [id, offer] of data.offers) {
+      const join = offer.deviceJoin;
+      if (join && (!accountGroups.some((group) => group.group_id === join.groupId)
+          || data.groups.some((group) => group.id === join.groupId && group.state))) {
+        data.offers.delete(id);
+        await save();
+      }
+    }
+    for (const group of accountGroups) {
+      const id = deviceJoinOfferId(group.group_id);
+      let offer = data.offers.get(id);
+      if (group.participation === "approval_required" || group.participation === "device_required") continue;
+      if (group.participation === "join_required") {
+        // A device with local group state has already joined or been explicitly removed.
+        if (data.groups.some((local) => local.id === group.group_id)) continue;
+        if (!offer?.deviceJoin || offer.deviceJoin.requestId) {
+          const [key] = this.security.generateKeyPackages();
+          if (!key) throw new Error("Could not generate a device join key package.");
+          offer = {
+            public: encodePackage(key.publicPackage), init: key.privatePackage.initPrivateKey,
+            leaf: key.privatePackage.leafPrivateKey, deviceJoin: { groupId: group.group_id },
+          };
+          data.offers.set(id, offer);
+          await save();
+        }
+      }
+      if (!offer?.deviceJoin || offer.deviceJoin.requestId) continue;
+      try {
+        const joined = await request<DeviceJoinRequest>(
+          deviceJoinsPath(group.group_id), "POST", offer.public, AbortSignal.timeout(rotationRequestTimeout),
+        );
+        if (joined.group_id !== group.group_id || joined.device_id !== this.deviceId
+            || joined.package_id !== offer.public.package_id || !joined.request_id) {
+          throw new Error("The server's device join does not match this browser's saved key package.");
+        }
+        offer.deviceJoin.requestId = joined.request_id;
+        await save();
+      } catch (error) {
+        if (!deviceJoinChanged(error) && !transientRequestFailure(error)) throw error;
+        if (error instanceof BrowserAuthError && error.status === 409 && group.participation === "join_required") {
+          // A cancelled request's package cannot be reused.
+          data.offers.delete(id);
+          await save();
+        }
+        this.enrollmentRetryAt = performance.now() + 1_000;
+      }
+    }
+  }
+
+  private async completeDeviceJoins(data: ChatData, save: Save): Promise<void> {
+    for (const group of data.groups) {
+      if (group.state?.policy !== "equal-member" || !this.canManage(group)
+          || !this.accountGroups?.some((row) => row.group_id === group.id && row.participation === "enrolled")) continue;
+      try {
+        const pending = await request<(DeviceJoinRequest & { key_package: ReturnType<typeof encodePackage> })[]>(
+          deviceJoinsPath(group.id), "GET", undefined, AbortSignal.timeout(rotationRequestTimeout),
+        );
+        const join = pending.find((candidate) => !group.roster.includes(candidate.device_id));
+        if (!join) continue;
+        const { state } = await this.prepareTransition(data, group.id, save);
+        if (group.roster.includes(join.device_id)) continue;
+        if (join.group_id !== group.id || join.key_package.package_id !== join.package_id) {
+          throw new Error("Device join work does not match the group or key package.");
+        }
+        const key = decodePackage(join.key_package);
+        const result = await this.security.addMember(state, key, {
+          credential: new TextEncoder().encode(join.device_id), signingPublicKey: key.signingPublicKey,
+        });
+        const published = await this.stage(group, result.state, result.commit, [...group.roster, join.device_id], save,
+          { id: join.request_id, recipient: join.device_id, welcome: result.welcome, deviceJoin: true });
+        if (published) this.syncAgain = true;
+      } catch (error) {
+        if (error instanceof GroupEpochPending || deviceJoinChanged(error) || transientRequestFailure(error)) {
+          this.enrollmentRetryAt = performance.now() + 1_000;
+          continue;
+        }
+        throw error;
       }
     }
   }
@@ -393,13 +498,20 @@ export class GroupChat {
   private syncOnce(): Promise<ChatView> {
     return this.run(async (data, save) => {
       let chatError = "";
+      let refreshingGroups = true;
       let refreshingInvitations = false;
+      this.enrollmentRetryAt = undefined;
       try {
+        this.accountGroups = await request<AccountGroup[]>("/api/groups", "GET", undefined,
+          AbortSignal.timeout(rotationRequestTimeout));
+        refreshingGroups = false;
+        await this.requestDeviceJoins(data, save, this.accountGroups);
         await this.syncData(data, save);
         refreshingInvitations = true;
         this.invitations = await request<Invitation[]>(invites);
         refreshingInvitations = false;
         await this.completeAccountInvitations(data, save);
+        await this.completeDeviceJoins(data, save);
         if (data.groups.some((group) => group.state?.policy === "equal-member")) {
           this.accounts = await request<ChatView["accounts"]>("/api/browser/accounts");
         }
@@ -407,8 +519,8 @@ export class GroupChat {
         if (error instanceof BrowserAuthError && error.status === 401) throw error;
         if (transientRequestFailure(error)) {
           for (const group of this.rotationRetries.keys()) this.deferRotation(group);
-          if (refreshingInvitations || data.offers.size > 0 || this.enrollmentRetryAt !== undefined
-              || data.groups.some(({ publication }) => publication?.body.invitation_id)) {
+          if (refreshingGroups || refreshingInvitations || data.offers.size > 0 || this.enrollmentRetryAt !== undefined
+              || data.groups.some(({ publication }) => publication?.body.invitation_id || publication?.body.device_join_request_id)) {
             this.enrollmentRetryAt = performance.now() + 1_000;
           }
         } else {
@@ -428,12 +540,7 @@ export class GroupChat {
       }
       const retryAt = Math.min(this.enrollmentRetryAt ?? Infinity, ...this.rotationRetries.values());
       return {
-        groups: data.groups.map((group) => ({
-          id: group.id, name: group.name, epoch: group.state?.epoch ?? null, members: nonempty(group.roster),
-          canManage: this.canManage(group), policy: group.state?.policy,
-          ...(group.joinedEpoch !== undefined ? { joinedEpoch: group.joinedEpoch } : {}),
-          history: [...group.history].sort((a, b) => (a.index ?? Infinity) - (b.index ?? Infinity)),
-        })),
+        groups: this.groupViews(data),
         invitations: this.invitations,
         ...(this.accounts ? { accounts: this.accounts } : {}),
         ...(Number.isFinite(retryAt) ? { retryAt } : {}),
@@ -444,6 +551,30 @@ export class GroupChat {
         } : {}),
       };
     });
+  }
+
+  private groupViews(data: ChatData): ChatView["groups"] {
+    const groups: ChatView["groups"] = [];
+    for (const group of data.groups) {
+      const accountGroup = this.accountGroups?.find(({ group_id }) => group_id === group.id);
+      if (group.state?.policy === "equal-member" && group.registered && this.accountGroups
+          && accountGroup?.participation !== "enrolled") continue;
+      groups.push({
+        id: group.id, name: group.name, epoch: group.state?.epoch ?? null, members: nonempty(group.roster),
+        canManage: this.canManage(group), policy: group.state?.policy,
+        ...(group.joinedEpoch !== undefined ? { joinedEpoch: group.joinedEpoch } : {}),
+        history: [...group.history].sort((a, b) => (a.index ?? Infinity) - (b.index ?? Infinity)),
+      });
+    }
+    for (const group of this.accountGroups ?? []) {
+      if (groups.some(({ id }) => id === group.group_id)) continue;
+      groups.push({
+        id: group.group_id, name: group.group_name, epoch: null, members: [], canManage: false,
+        policy: "equal-member", history: [],
+        waiting: group.participation === "approval_required" || group.participation === "device_required" ? "approval" : "joining",
+      });
+    }
+    return groups;
   }
 
   private find(data: ChatData, id: string): Group {
@@ -547,8 +678,8 @@ export class GroupChat {
 
   private async stage(
     group: Group, next: ManagedGroupState, commit: SignedCommit, roster: Roster, save: Save,
-    transition?: { id: string; recipient: string; welcome: Welcome } | { rotationToken: string },
-  ): Promise<void> {
+    transition?: { id: string; recipient: string; welcome: Welcome; deviceJoin?: true } | { rotationToken: string },
+  ): Promise<boolean> {
     const addition = transition && "id" in transition ? transition : undefined;
     const rotation = commit.proposals[0]?.action === "rotate";
     const payload = encodeCommit(commit);
@@ -562,32 +693,39 @@ export class GroupChat {
         kind: "welcome", payload: encodeWelcome(addition.welcome) });
     }
     group.publication = { next: snapshot(next), body: {
-      member_user_ids: nonempty(roster), invitation_id: addition?.id ?? null,
+      member_user_ids: nonempty(roster), invitation_id: addition && !addition.deviceJoin ? addition.id : null,
+      ...(addition?.deviceJoin ? { device_join_request_id: addition.id } : {}),
       previous_message_count: this.accepted(group, next.epoch - 1),
       membership: { leaf_user_ids: roster, deliveries },
       ...(transition && "rotationToken" in transition ? { rotation_token: transition.rotationToken } : {}),
     } };
     await save();
-    await this.publish(group, save);
+    return this.publish(group, save);
   }
 
-  private async publish(group: Group, save: Save): Promise<void> {
+  private async publish(group: Group, save: Save): Promise<boolean> {
     const staged = group.publication;
-    if (!staged) return;
+    if (!staged) return false;
     const rotation = staged.next.policy === "equal-member"
       && staged.body.membership.deliveries.some((delivery) => delivery.kind === "rotation");
     try {
       await request(groupPath(group.id) + "/epochs/" + staged.next.epoch, "PUT", staged.body,
-        rotation || staged.body.invitation_id ? AbortSignal.timeout(rotationRequestTimeout) : undefined);
+        rotation || staged.body.invitation_id || staged.body.device_join_request_id
+          ? AbortSignal.timeout(rotationRequestTimeout) : undefined);
     } catch (error) {
-      if (error instanceof BrowserAuthError
+      const joinChanged = staged.body.device_join_request_id && deviceJoinChanged(error);
+      if (joinChanged || error instanceof BrowserAuthError
           && ["epoch-changed", "removal-required", "publication-upgrade", "rotation-turn"].includes(error.archiveRejection ?? "")) {
         group.publication = null;
         await save();
       }
+      if (joinChanged) {
+        this.enrollmentRetryAt = performance.now() + 1_000;
+        return false;
+      }
       if (rotation && transientRequestFailure(error)) {
         this.deferRotation(group.id);
-        return;
+        return false;
       }
       throw error;
     }
@@ -596,6 +734,7 @@ export class GroupChat {
     group.publication = null;
     this.rotationRetries.delete(group.id);
     await save();
+    return true;
   }
 
   private async apply(data: ChatData, item: InboxItem, save: Save): Promise<void> {
@@ -610,8 +749,9 @@ export class GroupChat {
         let signerKey: string | undefined;
         let autoOpen = false;
         if (key.deviceJoin) {
+          if (!key.deviceJoin.requestId) return;
           if (item.device_join_request_id !== key.deviceJoin.requestId || item.group_id !== key.deviceJoin.groupId
-              || item.recipient_user_id !== this.deviceId || !item.committer_signing_public_key_b64) {
+              || item.recipient_user_id !== this.deviceId || !item.committer_user_id || !item.committer_signing_public_key_b64) {
             throw new Error("Welcome does not match the device join.");
           }
           signerKey = item.committer_signing_public_key_b64;
@@ -658,6 +798,7 @@ export class GroupChat {
         if (autoOpen) data.joinedGroupId = joinedGroup.id;
         data.groups = data.groups.filter((entry) => entry !== group).concat(joinedGroup);
         data.offers.delete(invitation);
+        if (key.deviceJoin || inviter) this.syncAgain = true;
       } else {
         const saved = group?.state;
         if (!group || !saved) return;

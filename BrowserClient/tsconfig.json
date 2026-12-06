@@ -4,7 +4,6 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "paths": { "discord2-security-ts": ["../SecurityTS/src/index.ts"] },
     "jsx": "react-jsx",
     "strict": true,
     "noUncheckedIndexedAccess": true,

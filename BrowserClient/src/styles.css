@@ -149,6 +149,14 @@ input, select {
   padding: 3px;
 }
 
+.group-participation {
+  display: block;
+  color: #aac3b9;
+  font-size: 0.75rem;
+}
+
+.group-access { margin: 16px; }
+
 .group-heading, .member-heading, .workspace-header {
   display: flex;
   align-items: center;

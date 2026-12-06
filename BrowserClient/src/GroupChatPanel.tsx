@@ -13,6 +13,7 @@ import { connectLiveUpdates } from "./chat/liveUpdates";
 import { getInvitationInbox, People, useRelationships } from "./People";
 
 type WorkspacePage = "Friends" | "Inbox" | "Settings" | "Chat";
+const waitingLabels = { approval: "Device approval required", joining: "Joining…" };
 
 export function GroupChatPanel({ session, sessionEnded, accountError, children }: {
   session: BrowserSession;
@@ -215,11 +216,16 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
           <nav aria-label="Groups">
             {view.groups.map((item) => (
               <button key={item.id} type="button" value={item.id}
+                aria-label={item.name}
+                aria-description={item.waiting ? waitingLabels[item.waiting] : undefined}
                 aria-current={page === "Chat" && groupId === item.id ? "page" : undefined}
                 onClick={() => {
                   select(item.id);
                   navigate("Chat");
-                }}>{item.name}</button>
+                }}>
+                {item.name}
+                {item.waiting && <small className="group-participation">{waitingLabels[item.waiting]}</small>}
+              </button>
             ))}
           </nav>
         </section>
@@ -285,7 +291,15 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                 recoverySecret={() => chat.historyRecoverySecret()} />}
             </fieldset>
           </Settings>
-          {group && (
+          {group?.waiting && page === "Chat" && (
+            <section className="people-panel group-access" aria-label="Group participation">
+              <p role="status">{waitingLabels[group.waiting]}</p>
+              {group.waiting === "approval" && (
+                <p>Open Manage devices on an approved browser to approve this one.</p>
+              )}
+            </section>
+          )}
+          {group && !group.waiting && (
             <div className="chat-layout" hidden={page !== "Chat"}>
               <section key={group.id} className="conversation" aria-label="Conversation">
                 <p className="chat-epoch">{group.epoch === null ? "Membership ended" : "Epoch " + group.epoch}</p>

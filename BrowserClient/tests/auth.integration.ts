@@ -1,9 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { expect, test } from "@playwright/test";
-import { ClientSecurity } from "discord2-security-ts";
-import { restore, snapshot } from "../src/chat/chatStore";
-import { encodeCommit, encodePackage, encodeWelcome } from "../src/chat/membershipCodec";
 import type { BrowserContext, Page } from "@playwright/test";
 
 const cookieName = "__Host-chat-session";
@@ -209,6 +206,9 @@ test("Friends and Inbox share live requests, invitation eligibility, and presenc
     const otherDevice = await authenticate(other, "people-recipient");
     expect(otherDevice).not.toBe(recipientDevice);
     await approveBrowser(recipient, otherDevice);
+    // Let the invitation's original recipient observe the group before this device enrolls.
+    await recipient.route("**/api/groups/*/device-joins", (route) =>
+      route.request().method() === "POST" ? route.fulfill({ status: 503, json: {} }) : route.continue());
 
     const views = (page: Page) => page.getByRole("group", { name: "Friends views" });
     const inboxButton = (page: Page) => page.getByRole("navigation", { name: "Workspace" })
@@ -330,7 +330,7 @@ test("Friends and Inbox share live requests, invitation eligibility, and presenc
     await expect(sent).toContainText("Enrollment complete");
     const otherInvitations = other.getByRole("list", { name: "Incoming group invitations" });
     await expect(otherInvitations).toContainText("Joining");
-    await expect(groups(other).getByRole("button", { name: "Friends group" })).toHaveCount(0);
+    await expect(groups(other).getByRole("button", { name: "Friends group" })).toContainText("Joining…");
     await other.unroute(delivery);
     await sync(other);
     await expect(activeGroup(other)).toHaveText("Friends group");
@@ -338,11 +338,11 @@ test("Friends and Inbox share live requests, invitation eligibility, and presenc
     await expect(otherInvitations).toContainText("Enrollment complete");
     await openGroup(other, "Friends group");
     await expect(other.getByText("Epoch 1", { exact: true })).toBeVisible();
-    await expect(groups(recipient).getByRole("button", { name: "Friends group" })).toHaveCount(0);
+    await expect(groups(recipient).getByRole("button", { name: "Friends group" })).toContainText("Joining…");
     expect(await (await recipient.request.get("/api/membership-inbox")).json()).toEqual([]);
     await openGroup(sender, "Friends group");
-    await send(sender, "Only the accepting device joined");
-    await expect(other.getByText("Only the accepting device joined", { exact: true })).toBeVisible();
+    await send(sender, "The accepting browser joined first");
+    await expect(other.getByText("The accepting browser joined first", { exact: true })).toBeVisible();
 
     await openPage(sender, "Friends");
     const filters = views(sender);
@@ -557,14 +557,7 @@ async function storedRecord(page: Page, database: string, store: string, id: str
         read.onsuccess = () => {
           const result = read.result as unknown;
           if (result && typeof result === "object" && "offers" in result && result.offers instanceof Map) {
-            const chat = result as { groups: { state: ReturnType<typeof snapshot> | null }[]; offers: Map<string, unknown> };
-            const groups = chat.groups.map((group) => ({
-              ...group,
-              state: group.state && {
-                ...group.state, keys: [...group.state.keys], privateTreeKeys: [...group.state.privateTreeKeys],
-              },
-            }));
-            resolve({ ...result, groups, offers: Object.fromEntries(chat.offers) });
+            resolve({ ...result, offers: Object.fromEntries(result.offers as Map<string, unknown>) });
           } else {
             resolve(result);
           }
@@ -641,133 +634,39 @@ async function inviteAccount(inviter: Page, invitee: Page) {
 }
 
 type BrowserIdentity = { device_id: string; account_id: string; username: string; device_challenge: string };
-type GroupSnapshot = ReturnType<typeof snapshot>;
-type TransferSnapshot = Omit<GroupSnapshot, "keys" | "privateTreeKeys"> & {
-  keys: [number, Uint8Array][];
-  privateTreeKeys: [number, Uint8Array][];
-};
-
 async function browserIdentity(page: Page): Promise<BrowserIdentity> {
   const session = await page.request.get("/api/browser/session");
   expect(session.ok()).toBe(true);
   return await session.json() as BrowserIdentity;
 }
 
-async function signingSeed(page: Page, username: string): Promise<Uint8Array> {
-  return (await storedRecord(page, "group-chat-browser", "devices", username) as { seed: Uint8Array }).seed;
+function deviceRow(page: Page, deviceId: string) {
+  return page.getByRole("region", { name: "Devices" }).getByRole("listitem").filter({ hasText: deviceId });
 }
 
 async function approveBrowser(page: Page, target: string) {
-  const identity = await browserIdentity(page);
-  const proof = ed25519.sign(Buffer.concat([
-    Buffer.from("6200 browser group approval v1\0"), Buffer.from(identity.device_challenge, "base64"), Buffer.from(target),
-  ]), await signingSeed(page, identity.username));
-  const result = await page.request.put("/api/browser/devices/" + target + "/group-approval", {
-    headers: { Origin: new URL(page.url()).origin, "X-Chat-CSRF": "1" },
-    data: { proof_b64: Buffer.from(proof).toString("base64") },
-  });
-  expect(result.status()).toBe(200);
+  await openSettings(page, "Manage devices");
+  const device = deviceRow(page, target);
+  await device.getByRole("button", { name: "Approve for groups" }).click();
+  await expect(device.getByText("Approved for groups", { exact: true })).toBeVisible();
 }
 
-async function joinSameAccount(founder: Page, member: Page, owner: BrowserIdentity, joining: BrowserIdentity) {
-  await approveBrowser(founder, joining.device_id);
-  const groupId = await activeGroupId(founder);
-  const peer = new ClientSecurity(joining.device_id, joining.username, await signingSeed(member, joining.username));
-  const [key] = peer.generateKeyPackages();
-  const publicPackage = encodePackage(key!.publicPackage);
-  const requested = await member.request.post("/api/groups/" + groupId + "/device-joins", {
-    headers: { Origin: new URL(member.url()).origin, "X-Chat-CSRF": "1" }, data: publicPackage,
-  });
-  expect(requested.status()).toBe(200);
-  const { request_id } = await requested.json() as { request_id: string };
-  await member.evaluate(async ({ device, id, offer }) => {
-    await navigator.locks.request("group-chat:" + device, async () => {
-      const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const open = indexedDB.open("group-chat-messages", 1);
-        open.onsuccess = () => resolve(open.result);
-        open.onerror = () => reject(open.error);
-      });
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const transaction = db.transaction("chat", "readwrite");
-          const store = transaction.objectStore("chat");
-          const read = store.get(device);
-          read.onsuccess = () => {
-            const record = (read.result ?? { groups: [], applied: [], offers: new Map() }) as { offers: Map<string, unknown> };
-            record.offers.set(id, offer);
-            store.put(record, device);
-          };
-          transaction.oncomplete = () => resolve();
-          transaction.onabort = () => reject(transaction.error);
-        });
-      } finally {
-        db.close();
-      }
-    });
-  }, {
-    device: joining.device_id, id: request_id, offer: {
-      public: publicPackage, init: key!.privatePackage.initPrivateKey, leaf: key!.privatePackage.leafPrivateKey,
-      deviceJoin: { groupId, requestId: request_id },
-    },
-  });
-
-  const local = await storedRecord(founder, "group-chat-messages", "chat", owner.device_id) as {
-    groups: { id: string; state: TransferSnapshot }[];
-  };
-  const saved = local.groups.find(({ id }) => id === groupId)!.state;
-  const state = restore({ ...saved, keys: new Map(saved.keys), privateTreeKeys: new Map(saved.privateTreeKeys) });
-  const issuer = new ClientSecurity(owner.device_id, owner.username, await signingSeed(founder, owner.username));
-  const add = await issuer.addMember(state, key!.publicPackage, {
-    credential: new TextEncoder().encode(joining.device_id), signingPublicKey: peer.signingPublicKey,
-  });
-  const members = [owner.device_id, joining.device_id];
-  const next = snapshot(add.state);
-  const publication = {
-    next: { ...next, keys: [...next.keys], privateTreeKeys: [...next.privateTreeKeys] },
-    body: {
-      member_user_ids: members, invitation_id: null, device_join_request_id: request_id, previous_message_count: 0,
-      membership: { leaf_user_ids: members, deliveries: [
-        { delivery_id: randomUUID(), recipient_user_id: owner.device_id, kind: "commit", payload: encodeCommit(add.commit) },
-        { delivery_id: randomUUID(), recipient_user_id: joining.device_id, kind: "welcome", payload: encodeWelcome(add.welcome) },
-      ] },
-    },
-  };
-  await founder.evaluate(async ({ device, id, staged }) => {
-    await navigator.locks.request("group-chat:" + device, async () => {
-      const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const open = indexedDB.open("group-chat-messages", 1);
-        open.onsuccess = () => resolve(open.result);
-        open.onerror = () => reject(open.error);
-      });
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const transaction = db.transaction("chat", "readwrite");
-          const store = transaction.objectStore("chat");
-          const read = store.get(device);
-          read.onsuccess = () => {
-            const record = read.result as { groups: { id: string; publication: unknown }[] };
-            record.groups.find((group) => group.id === id)!.publication = {
-              ...staged, next: {
-                ...staged.next, keys: new Map(staged.next.keys), privateTreeKeys: new Map(staged.next.privateTreeKeys),
-              },
-            };
-            store.put(record, device);
-          };
-          transaction.oncomplete = () => resolve();
-          transaction.onabort = () => reject(transaction.error);
-        });
-      } finally {
-        db.close();
-      }
-    });
-  }, { device: owner.device_id, id: groupId, staged: publication });
+async function ownApprovalProof(page: Page, identity: BrowserIdentity) {
+  const { seed } = await storedRecord(page, "group-chat-browser", "devices", identity.username) as { seed: Uint8Array };
+  const message = Buffer.concat([
+    Buffer.from("6200 browser group approval v1\0"), Buffer.from(identity.device_challenge, "base64"),
+    Buffer.from(identity.device_id),
+  ]);
+  return Buffer.from(ed25519.sign(message, seed)).toString("base64");
 }
 
 async function joinPair(founder: Page, member: Page, name: string) {
   await createGroup(founder, name);
   const [owner, joining] = await Promise.all([browserIdentity(founder), browserIdentity(member)]);
   if (owner.account_id === joining.account_id) {
-    await joinSameAccount(founder, member, owner, joining);
+    await approveBrowser(founder, joining.device_id);
+    // The rotation-boundary test intentionally disconnects this browser's live updates.
+    await sync(member);
   } else {
     await inviteAccount(founder, member);
     await sync(member);
@@ -1962,5 +1861,171 @@ test("recovers a send rejected at the rotation boundary exactly once", async ({ 
   } finally {
     await founderContext.close();
     await memberContext.close();
+  }
+});
+
+test("account groups wait for browser approval and a verified Welcome before enabling chat", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(85_000);
+  const [issuerContext, approvedContext, joiningContext] = await Promise.all(
+    [0, 1, 2].map(() => browser.newContext({ baseURL })),
+  ) as [BrowserContext, BrowserContext, BrowserContext];
+  const requestGate = hold();
+  const room = "Shared across approved browsers";
+  const account = "enrollment-peer";
+  const issuerAccount = "enrollment-issuer";
+  const older = "Backed up before this browser joined";
+  const passphrase = "test-only history enrollment passphrase";
+  const headers = { Origin: baseURL, "X-Chat-CSRF": "1" };
+
+  try {
+    const issuer = await issuerContext.newPage();
+    const approved = await approvedContext.newPage();
+    const joining = await joiningContext.newPage();
+    const issuerId = await authenticate(issuer, issuerAccount, true);
+    await authenticate(approved, account, true);
+    if ((await issuer.request.post("/api/browser/session/renew", { headers })).status() === 401) {
+      expect(await authenticate(issuer, issuerAccount)).toBe(issuerId);
+    }
+    await joinPair(issuer, approved, room);
+    const groupId = await activeGroupId(issuer);
+    const groupPath = "/api/groups/" + groupId;
+    await openSettings(approved, "Recover history");
+    await approved.getByLabel("History passphrase").fill(passphrase);
+    await approved.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(approved.getByText("History key version 1", { exact: true })).toBeVisible();
+    await send(issuer, older);
+    await expect(approved.getByRole("list", { name: "Saved messages" })).toContainText(older);
+    await expect.poll(async () => {
+      const entries = await approved.request.get("/api/browser/history/" + account + "/entries");
+      return (await entries.json() as unknown[]).length;
+    }).toBe(1);
+    await issuer.close();
+
+    const joiningId = await authenticate(joining, account);
+    await openGroup(joining, room);
+    await expect(groups(joining).getByRole("button", { name: room })).toContainText("Device approval required");
+    await expect(joining.getByRole("region", { name: "Group participation" })).toContainText("Device approval required");
+    await expect(joining.getByRole("textbox", { name: "Message" })).toHaveCount(0);
+    await expect(joining.getByRole("list", { name: "Messages" })).toHaveCount(0);
+    await expect(joining.getByRole("region", { name: "Members" })).toHaveCount(0);
+    expect(await (await joining.request.get("/api/membership-inbox")).json()).toEqual([]);
+    expect((await joining.request.get(groupPath + "/roster")).status()).toBe(403);
+    expect((await joining.request.get(groupPath + "/epochs/1/messages")).status()).toBe(403);
+    expect((await joining.request.put(groupPath + "/messages/" + randomUUID(), {
+      headers, data: { epoch: 1, ciphertext: "YQ==", encrypted_sender_data: "Yg==" },
+    })).status()).toBe(403);
+    await openSettings(joining, "Manage devices");
+    await expect(deviceRow(joining, joiningId)).toContainText("Approval required");
+    await expect(joining.getByRole("button", { name: "Approve for groups" })).toHaveCount(0);
+    const identity = await browserIdentity(joining);
+    expect((await joining.request.put("/api/browser/devices/" + joiningId + "/group-approval", {
+      headers, data: { proof_b64: await ownApprovalProof(joining, identity) },
+    })).status()).toBe(403);
+    await openGroup(joining, room);
+
+    const sentJoin = hold();
+    const queued = hold();
+    const requestBodies: string[] = [];
+    const joinRoute = "**" + groupPath + "/device-joins";
+    await joiningContext.route(joinRoute, async (route) => {
+      requestBodies.push(route.request().postData() ?? "");
+      sentJoin.release();
+      await requestGate.untilReleased;
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      expect(await response.json()).toMatchObject({ group_id: groupId, device_id: joiningId, joined_epoch: null });
+      await route.abort();
+      queued.release();
+    });
+    await approveBrowser(approved, joiningId);
+    await sentJoin.untilReleased;
+    await approved.close();
+    requestGate.release();
+    await queued.untilReleased;
+    await expect(joining.getByRole("region", { name: "Group participation" })).toContainText("Joining…");
+
+    await joiningContext.unroute(joinRoute);
+    const retried = joining.waitForRequest((request) => request.url().endsWith(groupPath + "/device-joins")
+      && request.method() === "POST");
+    await joining.reload();
+    expect((await retried).postData()).toBe(requestBodies[0]);
+    await openGroup(joining, room);
+    await expect(joining.getByRole("region", { name: "Group participation" })).toContainText("Joining…");
+    expect(await (await joining.request.get("/api/membership-inbox")).json()).toEqual([]);
+
+    const inbox = "**/api/membership-inbox";
+    await joiningContext.route(inbox, (route) => route.fulfill({ json: [] }));
+    const returning = await issuerContext.newPage();
+    await returning.goto("/");
+    if ((await returning.request.get("/api/browser/session")).status() === 401) {
+      expect(await authenticate(returning, issuerAccount)).toBe(issuerId);
+    }
+    await expect.poll(async () => {
+      const response = await joining.request.get("/api/groups");
+      const rows = await response.json() as { group_id: string; participation: string }[];
+      return rows.find((row) => row.group_id === groupId)?.participation;
+    }).toBe("enrolled");
+    await expect(joining.getByRole("region", { name: "Group participation" })).toContainText("Joining…");
+    await expect(joining.getByRole("textbox", { name: "Message" })).toHaveCount(0);
+
+    await joiningContext.unroute(inbox);
+    await sync(joining);
+    await expect(joining.getByText("Epoch 2", { exact: true })).toBeVisible();
+    await expect(joining.getByRole("textbox", { name: "Message" })).toBeEnabled();
+    await expect(joining.getByText(older, { exact: true })).toHaveCount(0);
+    expect((await joining.request.get(groupPath + "/epochs/1/messages")).status()).toBe(403);
+    await openGroup(returning, room);
+    await send(joining, "Sent by the newly enrolled browser");
+    await expect(returning.getByText("Sent by the newly enrolled browser", { exact: true })).toBeVisible();
+    await send(returning, "Received after enrollment");
+    await expect(joining.getByText("Received after enrollment", { exact: true })).toBeVisible();
+    await expect(joining.getByRole("list", { name: "Messages" })).not.toContainText(older);
+
+    await openSettings(joining, "Recover history");
+    await joining.getByLabel("History passphrase").fill(passphrase);
+    await joining.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(joining.getByRole("list", { name: "Saved messages" })).toContainText(older);
+    await openGroup(joining, room);
+    await expect(joining.getByRole("list", { name: "Messages" })).not.toContainText(older);
+  } finally {
+    requestGate.release();
+    await Promise.all([issuerContext.close(), approvedContext.close(), joiningContext.close()]);
+  }
+});
+
+test("revoking a browser cancels its queued device join", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(60_000);
+  const ownerContext = await browser.newContext({ baseURL });
+  const joiningContext = await browser.newContext({ baseURL });
+  const room = "Queued join cancellation";
+  try {
+    const owner = await ownerContext.newPage();
+    const joining = await joiningContext.newPage();
+    const account = "enrollment-cancellation";
+    await authenticate(owner, account, true);
+    await createGroup(owner, room);
+    const groupPath = "/api/groups/" + await activeGroupId(owner);
+    const joinPath = groupPath + "/device-joins";
+    await owner.route("**" + joinPath, (route) => route.fulfill({ json: [] }));
+    const joiningId = await authenticate(joining, account);
+    const submitted = joining.waitForResponse((response) => response.url().endsWith(joinPath)
+      && response.request().method() === "POST" && response.ok());
+    await approveBrowser(owner, joiningId);
+    await submitted;
+    await openGroup(joining, room);
+    await expect(joining.getByRole("region", { name: "Group participation" })).toContainText("Joining…");
+    expect(await (await owner.request.get(joinPath)).json()).toMatchObject([{ device_id: joiningId }]);
+    await deviceRow(owner, joiningId).getByRole("button", { name: "Revoke", exact: true }).click();
+    await expect(deviceRow(owner, joiningId)).toContainText("Revoked");
+    expect(await (await owner.request.get(joinPath)).json()).toEqual([]);
+    expect((await joining.request.get("/api/membership-inbox")).status()).toBe(401);
+    await expect(joining.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+    await openGroup(owner, room);
+    await send(owner, "The approved browser still has access");
+    await expect(owner.getByText("The approved browser still has access", { exact: true })).toBeVisible();
+  } finally {
+    await Promise.all([ownerContext.close(), joiningContext.close()]);
   }
 });

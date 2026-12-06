@@ -26,11 +26,11 @@ INBOX = "/api/membership-inbox"
 def browser_account(engine: Engine, *users: str) -> UUID:
     account_id = uuid4()
     with Session(engine) as db, db.begin():
-        db.add(BrowserAccount(account_id=account_id, username="browser-test", password_hash=b"hash", password_salt=b"salt"))
+        db.add(BrowserAccount(account_id=account_id, username=f"browser-{users[0]}", password_hash=b"hash", password_salt=b"salt"))
         db.flush()
         for user_id in users:
             key = db.get_one(User, user_id).signing_public_key
-            db.add(BrowserDevice(account_id=account_id, device_id=user_id, signing_public_key=key))
+            db.add(BrowserDevice(account_id=account_id, device_id=user_id, signing_public_key=key, group_approved=True))
     return account_id
 
 

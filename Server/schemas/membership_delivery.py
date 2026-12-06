@@ -27,6 +27,7 @@ class MembershipInboxItem(MembershipDeliveryDraft):
     epoch: int
     leaf_user_ids: list[str | None]
     invitation_id: UUID | None
+    device_join_request_id: UUID | None = None
     package_id: str | None
     policy: str = "legacy"
     committer_user_id: str | None = None

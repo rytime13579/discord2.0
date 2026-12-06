@@ -1,4 +1,9 @@
+import { randomUUID } from "node:crypto";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { expect, test } from "@playwright/test";
+import { ClientSecurity } from "discord2-security-ts";
+import { restore, snapshot } from "../src/chat/chatStore";
+import { encodeCommit, encodePackage, encodeWelcome } from "../src/chat/membershipCodec";
 import type { BrowserContext, Page } from "@playwright/test";
 
 const cookieName = "__Host-chat-session";
@@ -201,7 +206,9 @@ test("Friends and Inbox share live requests, invitation eligibility, and presenc
     const other = await otherContext.newPage();
     await authenticate(sender, "people-sender", true);
     const recipientDevice = await authenticate(recipient, "people-recipient", true);
-    expect(await authenticate(other, "people-recipient")).not.toBe(recipientDevice);
+    const otherDevice = await authenticate(other, "people-recipient");
+    expect(otherDevice).not.toBe(recipientDevice);
+    await approveBrowser(recipient, otherDevice);
 
     const views = (page: Page) => page.getByRole("group", { name: "Friends views" });
     const inboxButton = (page: Page) => page.getByRole("navigation", { name: "Workspace" })
@@ -550,7 +557,14 @@ async function storedRecord(page: Page, database: string, store: string, id: str
         read.onsuccess = () => {
           const result = read.result as unknown;
           if (result && typeof result === "object" && "offers" in result && result.offers instanceof Map) {
-            resolve({ ...result, offers: Object.fromEntries(result.offers as Map<string, unknown>) });
+            const chat = result as { groups: { state: ReturnType<typeof snapshot> | null }[]; offers: Map<string, unknown> };
+            const groups = chat.groups.map((group) => ({
+              ...group,
+              state: group.state && {
+                ...group.state, keys: [...group.state.keys], privateTreeKeys: [...group.state.privateTreeKeys],
+              },
+            }));
+            resolve({ ...result, groups, offers: Object.fromEntries(chat.offers) });
           } else {
             resolve(result);
           }
@@ -626,13 +640,141 @@ async function inviteAccount(inviter: Page, invitee: Page) {
   await expect(target).toHaveValue("");
 }
 
+type BrowserIdentity = { device_id: string; account_id: string; username: string; device_challenge: string };
+type GroupSnapshot = ReturnType<typeof snapshot>;
+type TransferSnapshot = Omit<GroupSnapshot, "keys" | "privateTreeKeys"> & {
+  keys: [number, Uint8Array][];
+  privateTreeKeys: [number, Uint8Array][];
+};
+
+async function browserIdentity(page: Page): Promise<BrowserIdentity> {
+  const session = await page.request.get("/api/browser/session");
+  expect(session.ok()).toBe(true);
+  return await session.json() as BrowserIdentity;
+}
+
+async function signingSeed(page: Page, username: string): Promise<Uint8Array> {
+  return (await storedRecord(page, "group-chat-browser", "devices", username) as { seed: Uint8Array }).seed;
+}
+
+async function approveBrowser(page: Page, target: string) {
+  const identity = await browserIdentity(page);
+  const proof = ed25519.sign(Buffer.concat([
+    Buffer.from("6200 browser group approval v1\0"), Buffer.from(identity.device_challenge, "base64"), Buffer.from(target),
+  ]), await signingSeed(page, identity.username));
+  const result = await page.request.put("/api/browser/devices/" + target + "/group-approval", {
+    headers: { Origin: new URL(page.url()).origin, "X-Chat-CSRF": "1" },
+    data: { proof_b64: Buffer.from(proof).toString("base64") },
+  });
+  expect(result.status()).toBe(200);
+}
+
+async function joinSameAccount(founder: Page, member: Page, owner: BrowserIdentity, joining: BrowserIdentity) {
+  await approveBrowser(founder, joining.device_id);
+  const groupId = await activeGroupId(founder);
+  const peer = new ClientSecurity(joining.device_id, joining.username, await signingSeed(member, joining.username));
+  const [key] = peer.generateKeyPackages();
+  const publicPackage = encodePackage(key!.publicPackage);
+  const requested = await member.request.post("/api/groups/" + groupId + "/device-joins", {
+    headers: { Origin: new URL(member.url()).origin, "X-Chat-CSRF": "1" }, data: publicPackage,
+  });
+  expect(requested.status()).toBe(200);
+  const { request_id } = await requested.json() as { request_id: string };
+  await member.evaluate(async ({ device, id, offer }) => {
+    await navigator.locks.request("group-chat:" + device, async () => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const open = indexedDB.open("group-chat-messages", 1);
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => reject(open.error);
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const transaction = db.transaction("chat", "readwrite");
+          const store = transaction.objectStore("chat");
+          const read = store.get(device);
+          read.onsuccess = () => {
+            const record = (read.result ?? { groups: [], applied: [], offers: new Map() }) as { offers: Map<string, unknown> };
+            record.offers.set(id, offer);
+            store.put(record, device);
+          };
+          transaction.oncomplete = () => resolve();
+          transaction.onabort = () => reject(transaction.error);
+        });
+      } finally {
+        db.close();
+      }
+    });
+  }, {
+    device: joining.device_id, id: request_id, offer: {
+      public: publicPackage, init: key!.privatePackage.initPrivateKey, leaf: key!.privatePackage.leafPrivateKey,
+      deviceJoin: { groupId, requestId: request_id },
+    },
+  });
+
+  const local = await storedRecord(founder, "group-chat-messages", "chat", owner.device_id) as {
+    groups: { id: string; state: TransferSnapshot }[];
+  };
+  const saved = local.groups.find(({ id }) => id === groupId)!.state;
+  const state = restore({ ...saved, keys: new Map(saved.keys), privateTreeKeys: new Map(saved.privateTreeKeys) });
+  const issuer = new ClientSecurity(owner.device_id, owner.username, await signingSeed(founder, owner.username));
+  const add = await issuer.addMember(state, key!.publicPackage, {
+    credential: new TextEncoder().encode(joining.device_id), signingPublicKey: peer.signingPublicKey,
+  });
+  const members = [owner.device_id, joining.device_id];
+  const next = snapshot(add.state);
+  const publication = {
+    next: { ...next, keys: [...next.keys], privateTreeKeys: [...next.privateTreeKeys] },
+    body: {
+      member_user_ids: members, invitation_id: null, device_join_request_id: request_id, previous_message_count: 0,
+      membership: { leaf_user_ids: members, deliveries: [
+        { delivery_id: randomUUID(), recipient_user_id: owner.device_id, kind: "commit", payload: encodeCommit(add.commit) },
+        { delivery_id: randomUUID(), recipient_user_id: joining.device_id, kind: "welcome", payload: encodeWelcome(add.welcome) },
+      ] },
+    },
+  };
+  await founder.evaluate(async ({ device, id, staged }) => {
+    await navigator.locks.request("group-chat:" + device, async () => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const open = indexedDB.open("group-chat-messages", 1);
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => reject(open.error);
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const transaction = db.transaction("chat", "readwrite");
+          const store = transaction.objectStore("chat");
+          const read = store.get(device);
+          read.onsuccess = () => {
+            const record = read.result as { groups: { id: string; publication: unknown }[] };
+            record.groups.find((group) => group.id === id)!.publication = {
+              ...staged, next: {
+                ...staged.next, keys: new Map(staged.next.keys), privateTreeKeys: new Map(staged.next.privateTreeKeys),
+              },
+            };
+            store.put(record, device);
+          };
+          transaction.oncomplete = () => resolve();
+          transaction.onabort = () => reject(transaction.error);
+        });
+      } finally {
+        db.close();
+      }
+    });
+  }, { device: owner.device_id, id: groupId, staged: publication });
+}
+
 async function joinPair(founder: Page, member: Page, name: string) {
   await createGroup(founder, name);
-  await inviteAccount(founder, member);
-  await sync(member);
-  await openPage(member, "Inbox");
-  await member.getByRole("button", { name: "Accept invitation" }).click();
-  await expect(member.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
+  const [owner, joining] = await Promise.all([browserIdentity(founder), browserIdentity(member)]);
+  if (owner.account_id === joining.account_id) {
+    await joinSameAccount(founder, member, owner, joining);
+  } else {
+    await inviteAccount(founder, member);
+    await sync(member);
+    await openPage(member, "Inbox");
+    await member.getByRole("button", { name: "Accept invitation" }).click();
+    await expect(member.getByRole("button", { name: "Accept invitation" })).toHaveCount(0);
+  }
   await sync(founder);
   await openGroup(founder, name);
   await expect(founder.getByText("Epoch 1", { exact: true })).toBeVisible();
@@ -1677,7 +1819,16 @@ test("group creation and invitation acceptance recover their saved state after l
     const founder = await founderContext.newPage();
     const member = await memberContext.newPage();
     const founderId = await authenticate(founder, "startup-recovery", true);
-    const memberId = await authenticate(member, "startup-recovery");
+    const memberId = await authenticate(member, "startup-recovery-peer", true);
+    // The second signup can wait out the shared rate limit longer than the founder's session lasts.
+    const renewal = await founder.request.post("/api/browser/session/renew", {
+      headers: { Origin: baseURL, "X-Chat-CSRF": "1" },
+    });
+    if (renewal.status() === 401) {
+      expect(await authenticate(founder, "startup-recovery")).toBe(founderId);
+    } else {
+      expect(renewal.status()).toBe(200);
+    }
     const registrations: { url: string; body: string | null }[] = [];
     await founder.route(/\/api\/groups\/[0-9a-f-]+$/, async (route) => {
       const request = route.request();

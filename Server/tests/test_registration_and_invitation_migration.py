@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from Server.core.database import Base
 from Server.models import (
-    ApiCredential, BrowserAccount, BrowserDevice, ChatGroup, GroupEpoch, GroupInvitation, KeyPackage,
+    ApiCredential, BrowserAccount, BrowserDevice, ChatGroup, EpochMember, GroupAccountMember, GroupEpoch, GroupInvitation, KeyPackage,
     MembershipDelivery, Message, User,
 )
 
@@ -33,11 +33,12 @@ INVITATIONS = "0009_account_invitations"
 PRESENCE = "0010_browser_presence"
 ROTATION = "0011_epoch_rotation_turns"
 PEOPLE = "0008_people_and_devices"
-HEAD = "0012_merge_people_and_rotation"
+MERGED = "0012_merge_people_and_rotation"
+HEAD = "0013_account_group_access"
 NEW_TABLES = {
     "registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
     "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries",
-    "history_pairings", "browser_live_connections", "epoch_rotation_turns", "friend_requests", "friendships",
+    "group_account_members", "device_join_requests", "history_pairings", "browser_live_connections", "epoch_rotation_turns", "friend_requests", "friendships",
 }
 
 
@@ -91,7 +92,9 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
-    assert revision is not None and revision.down_revision == (PEOPLE, ROTATION)
+    assert revision is not None and revision.down_revision == MERGED
+    merged = scripts.get_revision(MERGED)
+    assert merged is not None and merged.down_revision == (PEOPLE, ROTATION)
     people = scripts.get_revision(PEOPLE)
     assert people is not None and people.down_revision == PAIRING
     rotation = scripts.get_revision(ROTATION)
@@ -121,9 +124,9 @@ def test_revision_and_metadata() -> None:
 @pytest.mark.parametrize(
     "previous",
     [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY, PAIRING,
-     POLICY, INVITATIONS, PRESENCE, ROTATION, PEOPLE, (PEOPLE, ROTATION)],
+     POLICY, INVITATIONS, PRESENCE, ROTATION, PEOPLE, (PEOPLE, ROTATION), MERGED],
     ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history", "pairing",
-         "policy", "invitations", "presence", "rotation", "people", "both-heads"],
+         "policy", "invitations", "presence", "rotation", "people", "both-heads", "merged"],
 )
 def test_upgrade_paths(migration_engine: Engine, previous: str | tuple[str, ...] | None) -> None:
     with migration_engine.begin() as conn:
@@ -313,3 +316,54 @@ def test_upgrade_delivery_schema_preserves_data_and_ordered_json(migration_engin
         ))
     with Session(migration_engine) as fresh:
         assert fresh.get_one(MembershipDelivery, delivery_id).leaf_user_ids == ["alice", None, "charlie"]
+
+
+
+def test_account_membership_backfill_uses_only_current_equal_member_rosters(migration_engine: Engine) -> None:
+    active_account, revoked_account, former_account, legacy_account = (uuid4() for _ in range(4))
+    devices = [
+        ("first", active_account), ("second", active_account), ("revoked", revoked_account),
+        ("former", former_account), ("legacy", legacy_account),
+    ]
+    with migration_engine.begin() as conn:
+        cfg = config(conn)
+        command.upgrade(cfg, MERGED)
+        for device, account in devices:
+            key = device.encode()
+            _ = conn.execute(insert(User).values(
+                user_id=device, display_name=device, signing_public_key=key, websocket_url="",
+            ))
+            _ = conn.exec_driver_sql(
+                "INSERT INTO browser_accounts (account_id, username, password_salt, password_hash) "
+                + "VALUES (%s, %s, %s, %s) ON CONFLICT (account_id) DO NOTHING",
+                (account, device, b"salt", b"hash"),
+            )
+            _ = conn.exec_driver_sql(
+                "INSERT INTO browser_devices (device_id, account_id, signing_public_key, revoked_at) "
+                + "VALUES (%s, %s, %s, %s)",
+                (device, account, key, datetime.now(UTC) if device == "revoked" else None),
+            )
+        _ = conn.execute(insert(ChatGroup), [
+            {"group_id": "equal", "group_name": "Equal", "founder_user_id": "former", "policy": "equal-member"},
+            {"group_id": "legacy", "group_name": "Legacy", "founder_user_id": "legacy", "policy": "legacy"},
+        ])
+        _ = conn.execute(insert(GroupEpoch), [
+            {"group_id": "equal", "epoch": 0}, {"group_id": "equal", "epoch": 1}, {"group_id": "legacy", "epoch": 0},
+        ])
+        _ = conn.execute(insert(EpochMember), [
+            {"group_id": group, "epoch": epoch, "user_id": device}
+            for group, epoch, device in [
+                ("equal", 0, "former"), ("equal", 1, "first"), ("equal", 1, "second"),
+                ("equal", 1, "revoked"), ("legacy", 0, "legacy"),
+            ]
+        ])
+        command.upgrade(cfg, "head")
+
+    with Session(migration_engine) as db:
+        assert {(row.group_id, row.account_id) for row in db.scalars(select(GroupAccountMember))} == {
+            ("equal", active_account), ("equal", revoked_account),
+        }
+        assert {row.device_id for row in db.scalars(select(BrowserDevice).where(BrowserDevice.group_approved))} == {
+            "first", "second", "former", "legacy",
+        }
+        assert not any(row.group_bootstrap for row in db.scalars(select(BrowserAccount)))

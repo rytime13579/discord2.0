@@ -17,7 +17,7 @@ from ...models.group_models.ratchet_tree import RatchetTree, TreeNode
 from ...models.group_models.remove_member_result import RemoveMemberResult
 from ...models.key_models.key_package import PublicKeyPackage
 from ...models.key_models.protocols.commit import Commit, SignedCommit
-from ...models.key_models.protocols.proposal import Proposal
+from ...models.key_models.protocols.proposal import Proposal, removal_targets
 from ...models.key_models.protocols.welcome import Welcome
 from ...models._user import _User
 from .group_service_helpers.commit_codec import _genesis_transcript_hash, _encode_context, _encode_body, verify_commit_signature
@@ -157,17 +157,12 @@ class _GroupService:
         self,
         committer: _User,
         state: ManagedGroupState,
-        target_leaf_index: int,
+        target_leaf_index: int | tuple[int, ...],
     ) -> RemoveMemberResult:
         """Remove the target leaf and return the signed Commit and staged next state."""
         sender = state.own_leaf_index
         signing_key = committer.signing_key
         self._require_local_committer(committer, state, "remove", target_leaf_index)
-
-        tree, roster = self._stage_remove(state, target_leaf_index)
-        context = _encode_context(state)
-        built = self._tree_keys._build_update(state, tree, context)  # pyright: ignore[reportPrivateUsage]
-
         proposal = Proposal(
             group_id=state.group_id,
             epoch=state.epoch,
@@ -175,6 +170,9 @@ class _GroupService:
             action="remove",
             target_leaf_index=target_leaf_index,
         )
+        tree, roster = self._stage_remove(state, removal_targets(proposal))
+        context = _encode_context(state)
+        built = self._tree_keys._build_update(state, tree, context)  # pyright: ignore[reportPrivateUsage]
         commit = SignedCommit(
             group_id=state.group_id,
             epoch=state.epoch,
@@ -205,23 +203,20 @@ class _GroupService:
     def _stage_remove(
         self,
         state: ManagedGroupState,
-        target_leaf_index: int,
+        targets: tuple[int, ...],
     ) -> tuple[RatchetTree, tuple[bytes | None, ...]]:
-        """Return a copied tree and signing roster with the target leaf index marked vacant in both, preserving indices from the supplied state."""
-        if type(target_leaf_index) is not int:
-            raise ValueError("The removal target must be an integer leaf index.")
-        # Reject negative, out-of-range, and already-vacant targets.
-        _ = state.require_active_signing_key(target_leaf_index)
-
+        """Blank all removed leaves before distributing the next epoch's path secrets."""
         tree = deepcopy(state.ratchet_tree)
-        tree._blank_leaf(target_leaf_index)  # pyright: ignore[reportPrivateUsage]
         roster = list(state.member_signing_keys)
-        roster[target_leaf_index] = None
+        for target in targets:
+            _ = state.require_active_signing_key(target)
+            tree._blank_leaf(target)  # pyright: ignore[reportPrivateUsage]
+            roster[target] = None
         return tree, tuple(roster)
 
     @staticmethod
     def _require_local_committer(
-        user: _User, state: ManagedGroupState, action: str, target: int | None = None,
+        user: _User, state: ManagedGroupState, action: str, target: int | tuple[int, ...] | None = None,
     ) -> None:
         sender = state.own_leaf_index
         if user.signing_key.public_key().public_bytes_raw() != state.require_active_signing_key(sender):
@@ -243,7 +238,7 @@ class _GroupService:
         """Authenticate a Commit addressed to the removed local leaf."""
         _ = self._verify_remote_commit(state, commit, _encode_context(state))
         proposal = commit.proposals[0]
-        if proposal.action != "remove" or proposal.target_leaf_index != state.own_leaf_index:
+        if proposal.action != "remove" or state.own_leaf_index not in removal_targets(proposal):
             raise ValueError("The Commit does not remove this device.")
 
     def _apply_commit(
@@ -271,13 +266,11 @@ class _GroupService:
             roster = (*state.member_signing_keys, invitee.signing_public_key)
 
         elif proposal.action == "remove":
-            target = proposal.target_leaf_index
-            if target is None:
-                raise ValueError("The Remove proposal is missing its target.")
-            if target == state.own_leaf_index:
+            targets = removal_targets(proposal)
+            if state.own_leaf_index in targets:
                 raise ValueError("The removed member cannot advance to the next epoch.")
 
-            tree, roster = self._stage_remove(state, target)
+            tree, roster = self._stage_remove(state, targets)
 
         elif proposal.action == "rotate":
             if not state.rotation_due:

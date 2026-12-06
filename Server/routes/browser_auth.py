@@ -11,10 +11,12 @@ from ..core.config import get_settings
 from ..core.dependencies import browser_cookie
 from ..models import BrowserAccount, BrowserDevice
 from ..schemas.browser_identity import (
-    BrowserAccountView, BrowserDeviceView, BrowserSessionView, Credentials, DeviceLabelUpdate, DeviceProof,
+    BrowserAccountView, BrowserDeviceView, BrowserSessionView, Credentials, DeviceLabelUpdate, DeviceProof, GroupApprovalProof,
 )
 from ..services import browser_auth
+from ..services.delivery_retention import lock_revocation
 from ..services.device_names import device_view
+from ..services.group_access import is_approved
 from ..services.live_updates import notify_devices
 from .groups import Database
 from .registrations import PeerRateLimit
@@ -88,6 +90,7 @@ def session_view(db: Database, token: Cookie) -> BrowserSessionView:
 @router.post("/device")
 def bind_device(proof: DeviceProof, db: Database, token: Cookie, request: Request, response: Response) -> BrowserSessionView:
     with db.begin():
+        lock_revocation(db)
         session = browser_auth.require_session(db, token, lock=True)
         result, replacement = browser_auth.enroll(db, session, proof, request.headers.get("User-Agent", ""))
     if replacement is not None:
@@ -149,12 +152,24 @@ def accounts(db: Database, token: Cookie) -> list[BrowserAccountView]:
         return [BrowserAccountView(account_id=account.account_id, username=account.username) for account in accounts]
 
 
+@router.put("/devices/{device_id}/group-approval")
+def approve_device(device_id: str, proof: GroupApprovalProof, db: Database, token: Cookie) -> BrowserDeviceView:
+    """Approve a browser using the current device's signature over the session challenge and the target device ID."""
+    with db.begin():
+        lock_revocation(db, exclusive=True)
+        session = browser_auth.require_session(db, token, lock=True)
+        return device_view(browser_auth.approve(db, session, device_id, proof))
+
+
 @router.delete("/devices/{device_id}", status_code=204)
 def revoke_device(device_id: str, db: Database, token: Cookie) -> Response:
     with db.begin():
+        lock_revocation(db, exclusive=True)
         session = browser_auth.require_session(db, token, lock=True)
         if session.device_id is None:
             raise HTTPException(403, "Enroll the browser before revoking a device")
+        if session.device_id != device_id and not is_approved(db.get(BrowserDevice, session.device_id)):
+            raise HTTPException(403, "An approved browser is required to revoke another device")
         browser_auth.revoke(db, session.account_id, device_id)
         current = session.device_id == device_id
     response = Response(status_code=204)

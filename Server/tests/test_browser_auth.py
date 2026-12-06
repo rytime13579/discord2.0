@@ -12,12 +12,12 @@ from pydantic import TypeAdapter
 from sqlalchemy import Engine, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from SecurityPY import ClientSecurity, TrustedIdentity
-from SecurityPY.tests.membership_wire import encode_commit, encode_welcome
+from SecurityPY import ClientSecurity, TrustedIdentity, WelcomeContext
+from SecurityPY.membership_wire import decode_welcome, encode_commit, encode_welcome
 from Server.core import dependencies
 from Server.core.config import get_settings
 from Server.main import app
-from Server.models import BrowserAccount, BrowserDevice, BrowserSession, EpochMember, GroupInvitation, KeyPackage
+from Server.models import BrowserAccount, BrowserDevice, BrowserSession, DeviceJoinRequest, EpochMember, GroupAccountMember, GroupInvitation, KeyPackage
 from Server.models.api_credential import digest_api_token
 from Server.routes import browser_auth as routes
 from Server.routes.registrations import PeerRateLimit
@@ -27,6 +27,7 @@ from Server.schemas.membership_delivery import MembershipInboxItem
 from Server.schemas.public_key_package import PublicKeyPackagePayload, decode_binary, encode_binary
 from Server.services.browser_auth import COOKIE
 
+from .test_message_archive import packet
 from .test_user_directory_and_key_packages import engine as engine
 
 ORIGIN = "https://chat.test"
@@ -63,6 +64,12 @@ def proof(key: Ed25519PrivateKey, session: BrowserSessionView) -> dict[str, str]
         "signing_public_key_b64": encode_binary(key.public_key().public_bytes_raw()),
         "proof_b64": encode_binary(key.sign(b"6200 browser device v1\x00" + decode_binary(session.device_challenge))),
     }
+
+
+def approval_proof(client: TestClient, key: Ed25519PrivateKey, target: str) -> dict[str, str]:
+    session = BrowserSessionView.model_validate_json(client.get("/api/browser/session").content)
+    message = b"6200 browser group approval v1\x00" + decode_binary(session.device_challenge) + target.encode()
+    return {"proof_b64": encode_binary(key.sign(message))}
 
 
 def bind(c: TestClient, key: Ed25519PrivateKey, session: BrowserSessionView) -> str:
@@ -178,10 +185,13 @@ def test_device_names_can_be_missing_or_updated_without_changing_identity() -> N
         device_id = bind(current, key, auth(current, "signup"))
         path = f"{devices}/{device_id}"
         row = BrowserDeviceView.model_validate(current.get(devices).json()[0])
-        assert row == BrowserDeviceView(device_id=device_id, revoked=False, browser_name=None, os_name=None, label=None)
+        assert row == BrowserDeviceView(device_id=device_id, revoked=False, group_approved=True, browser_name=None, os_name=None, label=None)
         pending = auth(other, "signin")
         assert other.patch(path, headers=HEADERS, json={"label": "Too soon"}).status_code == 403
-        assert bind(other, Ed25519PrivateKey.generate(), pending) != device_id
+        other_id = bind(other, Ed25519PrivateKey.generate(), pending)
+        assert other_id != device_id
+        assert current.put(f"{devices}/{other_id}/group-approval", headers=HEADERS,
+                           json=approval_proof(current, key, other_id)).status_code == 200
         created = outsider.post("/api/browser/signup", headers=HEADERS, json=ACCOUNT | {"username": "outsider"})
         outsider_session = BrowserSessionView.model_validate_json(created.content)
         _ = bind(outsider, Ed25519PrivateKey.generate(), outsider_session)
@@ -199,7 +209,7 @@ def test_device_names_can_be_missing_or_updated_without_changing_identity() -> N
         removed_label = current.patch(path, headers=HEADERS, json={"label": " "})
         assert removed_label.status_code == 200
         assert BrowserDeviceView.model_validate_json(removed_label.content) == BrowserDeviceView(
-            device_id=device_id, revoked=False, browser_name="Chrome", os_name="Android", label=None,
+            device_id=device_id, revoked=False, group_approved=True, browser_name="Chrome", os_name="Android", label=None,
         )
         assert other.delete(path, headers=HEADERS).status_code == 204
         assert other.patch(path, headers=HEADERS, json={"label": "Revoked device"}).status_code == 404
@@ -250,6 +260,9 @@ def test_account_invitation_acceptance_binds_one_browser(engine: Engine) -> None
         for client in clients:
             assert client.get("/api/invitations", params={"direction": "incoming"}).json() == [invited.json()]
 
+        assert first.put(f"/api/browser/devices/{device_ids[1]}/group-approval", headers=HEADERS,
+                         json=approval_proof(first, keys[0], device_ids[1])).status_code == 200
+
         package_bodies: list[dict[str, object]] = []
         for user_id, key in zip(device_ids, keys, strict=True):
             peer = ClientSecurity(user_id, "Invited device", key.private_bytes_raw())
@@ -290,8 +303,15 @@ def test_account_invitation_acceptance_binds_one_browser(engine: Engine) -> None
 def test_same_account_devices_have_distinct_packages_leaves_and_delivery(engine: Engine) -> None:
     with TestClient(app, base_url=ORIGIN) as first, TestClient(app, base_url=ORIGIN) as second:
         keys = [Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()]
-        alice = bind(first, keys[0], auth(first, "signup"))
-        bob = bind(second, keys[1], auth(second, "signin"))
+        owner_session = auth(first, "signup")
+        alice = bind(first, keys[0], owner_session)
+        sibling_session = auth(second, "signin")
+        assert second.get("/api/groups").json() == []
+        bob = bind(second, keys[1], sibling_session)
+        approval_path = f"/api/browser/devices/{bob}/group-approval"
+        assert second.put(approval_path, headers=HEADERS,
+                          json=approval_proof(second, keys[1], bob)).status_code == 403
+        assert second.delete(f"/api/browser/devices/{alice}", headers=HEADERS).status_code == 403
         founder = ClientSecurity(alice, "First device", keys[0].private_bytes_raw())
         peer = ClientSecurity(bob, "Second device", keys[1].private_bytes_raw())
         alice_package, = founder.generate_key_packages()
@@ -314,25 +334,26 @@ def test_same_account_devices_have_distinct_packages_leaves_and_delivery(engine:
             "group_name": "Browser group", "policy": "equal-member",
             "founder_leaf_public_key": encode_binary(state.ratchet_tree.get_leaf(0).public_key),
         }).status_code == 200
-        invitation = first.post(group + "/invitations", headers=HEADERS, json={"invitee_user_id": bob})
-        assert invitation.status_code == 201
-        invitation_id = str(InvitationResponse.model_validate_json(invitation.content).invitation_id)
-        path = f"/api/invitations/{invitation_id}"
-        assert second.put(path + "/decision", headers=HEADERS,
-                          json={"decision": "accept", "key_package": bob_public.model_dump(mode="json")}).status_code == 409
+        listing = {"group_id": "browser-group", "group_name": "Browser group"}
+        assert first.get("/api/groups").json() == [listing | {"participation": "enrolled"}]
+        assert second.get("/api/groups").json() == [listing | {"participation": "approval_required"}]
+        with TestClient(app, base_url=ORIGIN) as unbound:
+            _ = auth(unbound, "signin")
+            assert unbound.get("/api/groups").json() == [listing | {"participation": "device_required"}]
+        assert second.get(group + "/roster").status_code == 403
+        assert second.get(group + "/epochs/0/messages").status_code == 403
+        assert second.post(group + "/device-joins", headers=HEADERS, json=bob_public.model_dump(mode="json")).status_code == 403
+        message_path = f"{group}/messages/{uuid4()}"
+        assert second.put(message_path, headers=HEADERS, json=packet(0)).status_code == 403
+        assert second.get("/api/membership-inbox").json() == []
+
         invitation_package, = peer.generate_key_packages()
         invitation_public = PublicKeyPackagePayload.model_validate(invitation_package.public_package, from_attributes=True)
-        assert second.put(path + "/decision", headers=HEADERS,
-                          json={"decision": "accept", "key_package": invitation_public.model_dump(mode="json")}).status_code == 200
-        assert first.post(path + "/claim", headers=HEADERS).status_code == 200
-
         add = founder.add_member(state, invitation_package.public_package, TrustedIdentity(bob.encode(), peer.signing_public_key))
-        joined = peer.join_group(add.welcome, invitation_package.private_package, TrustedIdentity(alice.encode(), founder.signing_public_key))
-        assert add.state.own_leaf_index == 0 and joined.own_leaf_index == 1
         delivery_id = str(uuid4())
         founder_delivery_id = str(uuid4())
-        publish_epoch = first.put(group + "/epochs/1", headers=HEADERS, json={
-            "member_user_ids": [alice, bob], "invitation_id": invitation_id, "previous_message_count": 0,
+        draft: dict[str, object] = {
+            "member_user_ids": [alice, bob], "previous_message_count": 0,
             "membership": {"leaf_user_ids": [alice, bob], "deliveries": [{
                 "delivery_id": delivery_id, "kind": "welcome", "recipient_user_id": bob,
                 "payload": encode_binary(encode_welcome(add.welcome)),
@@ -340,17 +361,59 @@ def test_same_account_devices_have_distinct_packages_leaves_and_delivery(engine:
                 "delivery_id": founder_delivery_id, "kind": "commit", "recipient_user_id": alice,
                 "payload": encode_binary(encode_commit(add.commit)),
             }]},
-        })
+        }
+        # Seed a stale pending request to exercise the commit authorization independently of request admission.
+        stale_id = uuid4()
+        with Session(engine) as db, db.begin():
+            db.add(KeyPackage(owner_user_id=bob, **invitation_public.model_dump()))
+            db.flush()
+            db.add(DeviceJoinRequest(request_id=stale_id, group_id="browser-group", account_id=owner_session.account_id,
+                                     device_id=bob, package_id=invitation_public.package_id))
+        draft["device_join_request_id"] = str(stale_id)
+        denied = first.put(group + "/epochs/1", headers=HEADERS, json=draft)
+        assert denied.status_code == 403, denied.text
+        assert second.get("/api/membership-inbox").json() == []
+        assert second.put(message_path, headers=HEADERS, json=packet(0)).status_code == 403
+
+        assert first.put(approval_path, headers=HEADERS).status_code == 422
+        assert first.put(approval_path, headers=HEADERS, json=approval_proof(first, keys[1], bob)).status_code == 403
+        approval = first.put(approval_path, headers=HEADERS, json=approval_proof(first, keys[0], bob))
+        assert approval.status_code == 200 and approval.json()["group_approved"] is True
+        assert second.get("/api/groups").json() == [listing | {"participation": "join_pending"}]
+        request = second.post(group + "/device-joins", headers=HEADERS, json=invitation_public.model_dump(mode="json"))
+        assert request.status_code == 200 and request.json()["request_id"] == str(stale_id)
+        assert second.put(message_path, headers=HEADERS, json=packet(0)).status_code == 403
+        publish_epoch = first.put(group + "/epochs/1", headers=HEADERS, json=draft)
         assert publish_epoch.status_code == 200, publish_epoch.text
+        assert first.put(group + "/epochs/1", headers=HEADERS, json=draft).status_code == 200
+        assert second.get("/api/groups").json() == [listing | {"participation": "enrolled"}]
+        assert second.get(group + "/epochs/0/messages").status_code == 403
         with Session(engine) as db:
             assert set(db.scalars(select(EpochMember.user_id).where(EpochMember.epoch == 1))) == {alice, bob}
+            assert db.get(GroupAccountMember, ("browser-group", owner_session.account_id)) is not None
         inbox = "/api/membership-inbox"
         pending = second.get(inbox)
         founder_pending = first.get(inbox)
         assert pending.status_code == 200
         assert founder_pending.status_code == 200
         inbox_items = TypeAdapter(list[MembershipInboxItem])
-        assert [str(item.delivery_id) for item in inbox_items.validate_json(pending.content)] == [delivery_id]
+        welcome, = inbox_items.validate_json(pending.content)
+        assert str(welcome.delivery_id) == delivery_id
+        assert (welcome.device_join_request_id, welcome.package_id, welcome.recipient_user_id, welcome.epoch) == (
+            stale_id, invitation_public.package_id, bob, 1,
+        )
+        joined = peer.join_group(
+            decode_welcome(welcome.payload), invitation_package.private_package,
+            TrustedIdentity(alice.encode(), founder.signing_public_key),
+            expected=WelcomeContext("browser-group", 1, 1, 0),
+        )
+        assert add.state.own_leaf_index == 0 and joined.own_leaf_index == 1
+        outgoing = peer.encrypt_message(joined, "From the enrolled second browser")
+        upload = {
+            "epoch": 1, "encrypted_sender_data": encode_binary(outgoing.envelope.encrypted_sender_data),
+            "ciphertext": encode_binary(outgoing.envelope.ciphertext),
+        }
+        assert second.put(message_path, headers=HEADERS, json=upload).status_code == 200
         assert [str(item.delivery_id) for item in inbox_items.validate_json(founder_pending.content)] == [founder_delivery_id]
         assert first.put(f"{inbox}/{founder_delivery_id}/ack", headers=HEADERS).status_code == 204
         assert first.get(inbox).json() == []

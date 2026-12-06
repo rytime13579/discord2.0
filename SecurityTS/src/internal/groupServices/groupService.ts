@@ -12,7 +12,7 @@ import type { RemoveMemberResult } from "../../models/groupModels/removeMemberRe
 import type { EpochRotationResult } from "../../models/groupModels/epochRotationResult.ts";
 import type { PublicKeyPackage } from "../../models/keyModels/keyPackage.ts";
 import type { Commit, SignedCommit } from "../../models/keyModels/protocols/commit.ts";
-import { Proposal } from "../../models/keyModels/protocols/proposal.ts";
+import { Proposal, removalTargets } from "../../models/keyModels/protocols/proposal.ts";
 import type { Welcome } from "../../models/keyModels/protocols/welcome.ts";
 import type { User } from "../../models/user.ts";
 import { encodeBody, encodeContext, genesisTranscriptHash } from "./groupServiceHelpers/commitCodec.ts";
@@ -32,13 +32,14 @@ function stageAdd(state: ManagedGroupState, invitee: PublicKeyPackage): RatchetT
   return tree;
 }
 
-function stageRemove(state: ManagedGroupState, target: number): readonly [RatchetTree, (Bytes | null)[]] {
-  if (!Number.isSafeInteger(target)) throw new Error("The removal target must be an integer leaf index.");
-  state.requireActiveSigningKey(target);
+function stageRemove(state: ManagedGroupState, targets: readonly number[]): readonly [RatchetTree, (Bytes | null)[]] {
   const tree = copyTree(state.ratchetTree);
-  blankLeaf(tree, target);
   const roster = [...state.memberSigningKeys];
-  roster[target] = null;
+  for (const target of targets) {
+    state.requireActiveSigningKey(target);
+    blankLeaf(tree, target);
+    roster[target] = null;
+  }
   return [tree, roster];
 }
 
@@ -103,14 +104,15 @@ export class GroupService {
     return { commit, state: updated };
   }
 
-  async removeMember(user: User, state: ManagedGroupState, target: number): Promise<RemoveMemberResult> {
+  async removeMember(user: User, state: ManagedGroupState, leafIndex: number | readonly number[]): Promise<RemoveMemberResult> {
+    const target = typeof leafIndex === "number" ? leafIndex : [...leafIndex];
     this.#requireLocalCommitter(user, state, "remove", target);
-    const [tree, roster] = stageRemove(state, target);
+    const [tree, roster] = stageRemove(state, removalTargets(target));
     const { commit, state: updated } = await this.#buildCommit(user, state, tree, roster, "remove", null, target);
     return { commit, state: updated };
   }
 
-  #requireLocalCommitter(user: User, state: ManagedGroupState, action: string, target: number | null = null): void {
+  #requireLocalCommitter(user: User, state: ManagedGroupState, action: string, target: number | readonly number[] | null = null): void {
     const sender = state.ownLeafIndex;
     if (!equalBytes(user.signingPublicKey, state.requireActiveSigningKey(sender))) {
       throw new Error("The committer does not own this group state.");
@@ -120,7 +122,7 @@ export class GroupService {
 
   async #buildCommit(
     user: User, state: ManagedGroupState, tree: RatchetTree, roster: readonly (Bytes | null)[],
-    action: "add" | "remove" | "rotate", invitee: PublicKeyPackage | null, target: number | null,
+    action: "add" | "remove" | "rotate", invitee: PublicKeyPackage | null, target: number | readonly number[] | null,
   ) {
     const context = encodeContext(state);
     const built = await this.#treeKeys.buildUpdate(state, tree, context);
@@ -158,7 +160,7 @@ export class GroupService {
   verifyRemoval(state: ManagedGroupState, commit: SignedCommit): void {
     this.#verifyRemoteCommit(state, commit, encodeContext(state));
     const proposal = commit.proposals[0]!;
-    if (proposal.action !== "remove" || proposal.targetLeafIndex !== state.ownLeafIndex) {
+    if (proposal.action !== "remove" || !removalTargets(proposal.targetLeafIndex).includes(state.ownLeafIndex)) {
       throw new Error("The Commit does not remove this device.");
     }
   }
@@ -179,10 +181,9 @@ export class GroupService {
       tree = stageAdd(state, invitee);
       roster = [...state.memberSigningKeys, invitee.signingPublicKey];
     } else if (proposal.action === "remove") {
-      const target = proposal.targetLeafIndex;
-      if (target === null) throw new Error("The Remove proposal is missing its target.");
-      if (target === state.ownLeafIndex) throw new Error("The removed member cannot advance to the next epoch.");
-      [tree, roster] = stageRemove(state, target);
+      const targets = removalTargets(proposal.targetLeafIndex);
+      if (targets.includes(state.ownLeafIndex)) throw new Error("The removed member cannot advance to the next epoch.");
+      [tree, roster] = stageRemove(state, targets);
     } else if (proposal.action === "rotate") {
       if (!state.rotationDue) throw new Error("Process the remaining epoch messages before rotating.");
       tree = copyTree(state.ratchetTree);

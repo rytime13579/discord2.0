@@ -21,6 +21,8 @@ interface InboxItem extends Delivery {
   epoch: number;
   leaf_user_ids: Roster;
   invitation_id: string | null;
+  device_join_request_id?: string;
+  committer_signing_public_key_b64?: string;
   package_id: string | null;
 }
 interface Packet {
@@ -98,6 +100,7 @@ interface ChatData {
     init: Uint8Array;
     leaf: Uint8Array;
     inviter?: { groupId: string; deviceId: string; signingPublicKey: string };
+    deviceJoin?: { groupId: string; requestId: string };
   }>;
 }
 export interface ChatView {
@@ -159,7 +162,8 @@ function validateTransitionRoster(current: Roster, next: Roster, commit: SignedC
   if (proposal?.action === "add" && proposal.invitee) {
     expected.push(new TextDecoder("utf-8", { fatal: true }).decode(proposal.invitee.credential));
   } else if (proposal?.action === "remove" && proposal.targetLeafIndex !== null) {
-    expected[proposal.targetLeafIndex] = null;
+    const target = proposal.targetLeafIndex;
+    for (const leaf of typeof target === "number" ? [target] : target) expected[leaf] = null;
   }
   if (next.length !== expected.length || expected.some((device, index) => device !== next[index])) {
     throw new Error("Membership roster does not match the signed Commit.");
@@ -605,7 +609,14 @@ export class GroupChat {
         const publisher = item.committer_user_id ?? item.founder_user_id;
         let signerKey: string | undefined;
         let autoOpen = false;
-        if (inviter) {
+        if (key.deviceJoin) {
+          if (item.device_join_request_id !== key.deviceJoin.requestId || item.group_id !== key.deviceJoin.groupId
+              || item.recipient_user_id !== this.deviceId || !item.committer_signing_public_key_b64) {
+            throw new Error("Welcome does not match the device join.");
+          }
+          signerKey = item.committer_signing_public_key_b64;
+          autoOpen = true;
+        } else if (inviter) {
           if (item.invitation_id !== invitation || item.group_id !== inviter.groupId
               || item.recipient_user_id !== this.deviceId) {
             throw new Error("Welcome does not match the accepted invitation.");
@@ -637,7 +648,7 @@ export class GroupChat {
             groupId: item.group_id, epoch: item.epoch, ownLeafIndex: item.leaf_user_ids.indexOf(this.deviceId),
             senderLeafIndex: item.leaf_user_ids.indexOf(publisher),
           });
-        if (joined.policy !== (inviter ? "equal-member" : "legacy")) {
+        if (joined.policy !== (inviter || key.deviceJoin ? "equal-member" : "legacy")) {
           throw new Error("Welcome does not match the invitation policy.");
         }
         validateRoster(joined, item.leaf_user_ids, this.deviceId);

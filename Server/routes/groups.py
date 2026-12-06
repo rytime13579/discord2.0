@@ -1,16 +1,20 @@
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Response
 from sqlalchemy.orm import Session
 
-from Server.core.dependencies import CurrentIdentity, get_current_identity, get_db
+from Server.core.dependencies import CurrentIdentity, browser_cookie, get_current_identity, get_db
 from ..schemas.epoch_roster_update import EpochRosterResponse, EpochRosterUpdate
+from ..schemas.group_access import AccountGroupView, DeviceJoinView, DeviceJoinWork
 from ..schemas.group_registration import GroupRegistration, GroupResponse
 from ..schemas.group_roster import GroupRoster
+from ..schemas.public_key_package import PublicKeyPackagePayload
 from ..schemas.rotation_turn import RotationReadiness, RotationTurn
-from ..services import groups
+from ..services import browser_auth, device_joins, directory, groups
+from ..services.delivery_retention import lock_revocation
 
 router = APIRouter(tags=["Groups"], responses={401: {"description": "Missing or invalid bearer token"}})
 Caller = Annotated[CurrentIdentity, Depends(get_current_identity)]
@@ -37,8 +41,41 @@ def group_errors() -> Generator[None, None, None]:
         raise HTTPException(409, str(exc), headers={"X-Archive-Rejection": "publication-upgrade"}) from exc
     except groups.RotationTurnLost as exc:
         raise HTTPException(409, str(exc), headers={"X-Archive-Rejection": "rotation-turn"}) from exc
-    except groups.InvalidRoster as exc:
+    except (groups.InvalidRoster, directory.InvalidPackage) as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@router.get("", summary="List the signed-in account's groups")
+def list_groups(db: Database, token: Annotated[str | None, Depends(browser_cookie)], response: Response) -> list[AccountGroupView]:
+    with db.begin():
+        lock_revocation(db)
+        session = browser_auth.require_session(db, token)
+        response.headers["Cache-Control"] = "no-store"
+        return device_joins.list_groups(db, session)
+
+
+@router.post("/{group_id}/device-joins", responses={403: {}, 404: {}, 409: {}})
+def request_device_join(group_id: GroupId, data: PublicKeyPackagePayload, caller: Caller, db: Database) -> DeviceJoinView:
+    """Request enrollment for this approved browser using its own fresh key package."""
+    if not caller.is_browser:
+        raise HTTPException(403, "An approved browser is required")
+    with group_errors():
+        return device_joins.submit(db, group_id, caller.user_id, data)
+
+
+@router.get("/{group_id}/device-joins", responses={403: {}, 404: {}})
+def pending_device_joins(group_id: GroupId, caller: Caller, db: Database) -> list[DeviceJoinWork]:
+    """List pending joins and public key packages for a current group device to commit."""
+    with group_errors():
+        return device_joins.pending(db, group_id, caller.user_id)
+
+
+@router.delete("/{group_id}/accounts/{account_id}", status_code=204, responses={403: {}, 404: {}, 409: {}})
+def remove_account_without_leaves(group_id: GroupId, account_id: UUID, caller: Caller, db: Database) -> Response:
+    """End membership for an account with no devices in the current roster."""
+    with group_errors():
+        groups.remove_account_without_leaves(db, group_id, account_id, caller.user_id)
+    return Response(status_code=204)
 
 
 @router.put("/{group_id}", summary="Register a group at epoch zero",
@@ -55,7 +92,7 @@ def register(
         return groups.register(db, group_id, caller.user_id, data)
 
 
-@router.get("/{group_id}/roster", summary="Read the current group's device roster",
+@router.get("/{group_id}/roster", response_model_exclude_unset=True, summary="Read the current group's device roster",
             responses={403: {"description": "Current group membership is required"},
                        404: {"description": "Unknown group"}})
 def roster(group_id: GroupId, caller: Caller, db: Database, response: Response) -> GroupRoster:
@@ -90,11 +127,13 @@ def publish(
 ) -> EpochRosterResponse:
     """Publish a signed transition under the group's authorization policy.
 
-    Include the claimed invitation ID when adding a member. Rotation and removal need no
-    invitation. Retry with the original roster and invitation ID.
+    An Add includes a claimed invitation ID or a device join request ID. Removing
+    an account requires all of its current roster leaves in the same Commit.
+    Retry with the same roster, deliveries, and request identifiers.
     """
     with group_errors():
         return groups.publish(
             db, group_id, epoch, caller.user_id, data.member_user_ids, data.invitation_id, data.membership,
-            data.previous_message_count, coordinated_rotation=caller.is_browser, rotation_token=data.rotation_token,
+            data.previous_message_count, device_join_request_id=data.device_join_request_id,
+            coordinated_rotation=caller.is_browser, rotation_token=data.rotation_token,
         )

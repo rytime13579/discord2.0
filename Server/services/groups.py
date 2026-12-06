@@ -7,17 +7,19 @@ from sqlalchemy.orm import Session
 
 from SecurityPY import EPOCH_MESSAGE_LIMIT, PublicKeyPackage, ServerSecurity
 from SecurityPY.membership_wire import decode_commit, decode_welcome
+from SecurityPY.models.key_models.protocols.proposal import removal_targets
 
-from ..models import BrowserAccount, BrowserDevice, ChatGroup, EpochMember, GroupEpoch, GroupInvitation, KeyPackage
+from ..models import BrowserAccount, BrowserDevice, ChatGroup, DeviceJoinRequest, EpochMember
+from ..models import GroupAccountMember, GroupEpoch, GroupInvitation, KeyPackage
 from ..models import MembershipDelivery, Message, User
 from ..schemas.epoch_roster_update import EpochRosterResponse
 from ..schemas.group_registration import GroupRegistration, GroupResponse
 from ..schemas.group_roster import GroupRoster, GroupRosterMember
 from ..schemas.membership_delivery import MembershipPublication
 from ..schemas.rotation_turn import RotationTurn
-from . import browser_presence, epoch_rotation
+from . import browser_presence, epoch_rotation, group_access
 from .browser_auth import now
-from .delivery_retention import device_is_revoked, lock_revocation, revoked_members
+from .delivery_retention import lock_revocation, revoked_members
 from .live_updates import account_topic, notify, notify_devices
 
 
@@ -72,6 +74,29 @@ def roster(db: Session, group_id: str, epoch: int) -> list[str]:
     return sorted(db.scalars(query))
 
 
+def authorized_device(db: Session, group: ChatGroup, caller: str) -> bool:
+    if group.policy == "equal-member":
+        return group_access.account_allowed(db, group.group_id, caller)
+    return group_access.device_allowed(db, caller)
+
+
+def remove_account_without_leaves(db: Session, group_id: str, account_id: UUID, caller: str) -> None:
+    with db.begin():
+        lock_revocation(db)
+        group = db.get(ChatGroup, group_id, with_for_update=True)
+        if group is None or group.policy != "equal-member":
+            raise UnknownGroup("Unknown equal-member group")
+        members = set(roster(db, group_id, current_epoch(db, group_id)))
+        if caller not in members or not authorized_device(db, group, caller):
+            raise Forbidden("Current group membership is required")
+        if group_access.device_ids(db, account_id, members):
+            raise Conflict("Publish a signed removal for the account's current devices")
+        member = db.get(GroupAccountMember, (group_id, account_id))
+        if member is not None:
+            group_access.remove_account(db, member)
+            notify(db, (account_topic(account_id),))
+
+
 def may_complete_invitation(db: Session, group: ChatGroup, invitation: GroupInvitation, caller: str) -> bool:
     # Callers also require current membership under the group lock.
     return invitation.inviter_user_id == caller or (
@@ -83,23 +108,27 @@ def may_complete_invitation(db: Session, group: ChatGroup, invitation: GroupInvi
 def current_roster(db: Session, group_id: str, caller: str) -> GroupRoster:
     with db.begin():
         lock_revocation(db)
-        if db.get(ChatGroup, group_id, with_for_update={"read": True}) is None:
+        group = db.get(ChatGroup, group_id, with_for_update={"read": True})
+        if group is None:
             raise UnknownGroup("Unknown group")
         epoch = current_epoch(db, group_id)
-        if device_is_revoked(db, caller) or db.get(EpochMember, (group_id, epoch, caller)) is None:
+        if not authorized_device(db, group, caller) or db.get(EpochMember, (group_id, epoch, caller)) is None:
             raise Forbidden("Current group membership is required")
 
         online = {device_id for device_id, _ in browser_presence.connected_devices(db, group_id, epoch, now())}
         rows = db.execute(
-            select(EpochMember.user_id, BrowserAccount.username)
+            select(EpochMember.user_id, BrowserAccount.username, BrowserDevice.account_id)
             .outerjoin(BrowserDevice, BrowserDevice.device_id == EpochMember.user_id)
             .outerjoin(BrowserAccount, BrowserAccount.account_id == BrowserDevice.account_id)
             .where(EpochMember.group_id == group_id, EpochMember.epoch == epoch)
             .order_by(EpochMember.user_id)
         ).tuples()
         return GroupRoster(epoch=epoch, members=[
-            GroupRosterMember(device_id=device_id, username=username, online=device_id in online)
-            for device_id, username in rows
+            GroupRosterMember(
+                device_id=device_id, username=username, online=device_id in online,
+                **({"account_id": account_id} if group.policy == "equal-member" else {}),
+            )
+            for device_id, username, account_id in rows
         ])
 
 
@@ -124,8 +153,8 @@ def register(db: Session, group_id: str, founder: str, data: GroupRegistration) 
     with db.begin():
         lock_revocation(db)
         user = db.get(User, founder)
-        if user is None or device_is_revoked(db, founder):
-            raise Forbidden("An active registered device must register the group")
+        if user is None or not group_access.device_allowed(db, founder):
+            raise Forbidden("An approved registered device must register the group")
         name, leaf = data.group_name, data.founder_leaf_public_key
         policy = data.policy or "legacy"
         if (leaf is not None) != (policy == "equal-member"):
@@ -146,6 +175,10 @@ def register(db: Session, group_id: str, founder: str, data: GroupRegistration) 
 
         if created:
             store_epoch(db, group_id, 0, [founder], transcript_hash=genesis)
+            device = db.get(BrowserDevice, founder)
+            if device is not None:
+                db.add(GroupAccountMember(group_id=group_id, account_id=device.account_id))
+                notify(db, (account_topic(device.account_id),))
             notify_devices(db, founder)
             epoch = 0
         else:
@@ -158,7 +191,7 @@ def register(db: Session, group_id: str, founder: str, data: GroupRegistration) 
             ):
                 raise Conflict("Group ID already registered with different genesis details")
             epoch = current_epoch(db, group_id)
-            if db.get(EpochMember, (group_id, epoch, founder)) is None:
+            if not authorized_device(db, group, founder) or db.get(EpochMember, (group_id, epoch, founder)) is None:
                 raise Forbidden("Current group membership is required")
 
         return GroupResponse(
@@ -177,7 +210,7 @@ def claim_rotation(db: Session, group_id: str, epoch: int, caller: str, transcri
         if group is None:
             raise UnknownGroup("Unknown group")
         active = current_epoch(db, group_id)
-        if group.policy != "equal-member" or device_is_revoked(db, caller) or db.get(
+        if group.policy != "equal-member" or not authorized_device(db, group, caller) or db.get(
             EpochMember, (group_id, active, caller),
         ) is None:
             raise Forbidden("An active equal-member device is required for a rotation turn")
@@ -200,6 +233,7 @@ def publish(
     membership: MembershipPublication | None = None,
     previous_message_count: int | None = None,
     *,
+    device_join_request_id: UUID | None = None,
     coordinated_rotation: bool = False,
     rotation_token: UUID | None = None,
 ) -> EpochRosterResponse:
@@ -211,8 +245,10 @@ def publish(
         if group is None:
             raise UnknownGroup("Unknown group")
         equal_member = group.policy == "equal-member"
-        if device_is_revoked(db, caller):
-            raise Forbidden("A revoked device cannot publish an epoch")
+        if not group_access.device_allowed(db, caller):
+            raise Forbidden("An authorized device is required to publish an epoch")
+        if invitation_id is not None and device_join_request_id is not None:
+            raise Conflict("Use one invitation or device join request per epoch")
         if not equal_member and group.founder_user_id != caller:
             raise Forbidden("Only the founder can publish an epoch under this group's legacy policy")
         browser_group = db.get(BrowserDevice, group.founder_user_id) is not None
@@ -225,6 +261,8 @@ def publish(
                     raise Forbidden("Membership in the publication's base epoch is required")
                 if published.committer_user_id != caller or published.previous_message_count != previous_message_count:
                     raise publication_conflict("A different publication already advanced this epoch")
+            if not authorized_device(db, group, caller):
+                raise Forbidden("Account membership is required")
             if ordered != roster(db, group_id, epoch):
                 raise publication_conflict("Published epoch has a different roster")
             completed = db.scalar(select(GroupInvitation.invitation_id).where(
@@ -234,6 +272,11 @@ def publish(
             ))
             if invitation_id != completed:
                 raise publication_conflict("Published epoch has a different invitation")
+            completed_join = db.scalar(select(DeviceJoinRequest.request_id).where(
+                DeviceJoinRequest.group_id == group_id, DeviceJoinRequest.joined_epoch == epoch,
+            ))
+            if device_join_request_id != completed_join:
+                raise publication_conflict("Published epoch has a different device join request")
             try:
                 _check_delivery_retry(db, group_id, epoch, membership)
             except Conflict as exc:
@@ -241,7 +284,7 @@ def publish(
         else:
             previous_epoch = current_epoch(db, group_id)
             previous_members = set(roster(db, group_id, previous_epoch))
-            if caller not in previous_members:
+            if caller not in previous_members or not authorized_device(db, group, caller):
                 raise Forbidden("Current group membership is required")
             if epoch != previous_epoch + 1:
                 raise Conflict("Publish the next consecutive epoch")
@@ -264,28 +307,48 @@ def publish(
                 raise Conflict("An epoch can add only one invited member")
 
             invitation = None
+            join = None
+            package_id = None
+            new_account = None
+            removed_account = None
             if added:
-                if db.scalar(select(BrowserDevice.device_id).where(
-                    BrowserDevice.device_id.in_(added), BrowserDevice.revoked_at.is_not(None),
-                )) is not None:
-                    raise InvalidRoster("Cannot add a revoked device")
-                if invitation_id is None:
-                    raise Conflict("Adding a member requires a claimed invitation")
-                # Operations needing both locks always acquire the group first.
-                invitation = db.get(GroupInvitation, invitation_id, with_for_update=True)
-                if (
-                    equal_member and invitation is not None and invitation.group_id == group_id
-                    and not may_complete_invitation(db, group, invitation, caller)
-                ):
-                    raise Forbidden("This device cannot complete the invitation")
-                if (
-                    invitation is None or invitation.status != "claimed"
-                    or invitation.group_id != group_id or not may_complete_invitation(db, group, invitation, caller)
-                    or invitation.invitee_user_id not in added
-                ):
-                    raise Conflict("Invitation does not match this member addition")
-            elif invitation_id is not None:
-                raise Conflict("This epoch does not add an invited member")
+                target, = added
+                device = db.get(BrowserDevice, target)
+                if not group_access.device_allowed(db, target):
+                    raise Forbidden("The joining browser must be approved and active")
+                if device_join_request_id is not None:
+                    join = db.get(DeviceJoinRequest, device_join_request_id, with_for_update=True)
+                    if (
+                        not equal_member or device is None or join is None or join.status != "pending"
+                        or (join.group_id, join.account_id, join.device_id) != (group_id, device.account_id, target)
+                        or not group_access.account_allowed(db, group_id, target)
+                    ):
+                        raise Conflict("Device join request does not match this member addition")
+                    package_id = join.package_id
+                else:
+                    if invitation_id is None:
+                        raise Conflict("Adding a member requires a claimed invitation or device join request")
+                    invitation = db.get(GroupInvitation, invitation_id, with_for_update=True)
+                    if (
+                        equal_member and invitation is not None and invitation.group_id == group_id
+                        and not may_complete_invitation(db, group, invitation, caller)
+                    ):
+                        raise Forbidden("This device cannot complete the invitation")
+                    if (
+                        invitation is None or invitation.status != "claimed"
+                        or invitation.group_id != group_id or not may_complete_invitation(db, group, invitation, caller)
+                        or invitation.invitee_user_id != target
+                    ):
+                        raise Conflict("Invitation does not match this member addition")
+                    package_id = invitation.package_id
+                    if equal_member and device is not None:
+                        if db.get(GroupAccountMember, (group_id, device.account_id)) is not None:
+                            raise Conflict("A member account must use a device join request")
+                        new_account = device.account_id
+            elif invitation_id is not None or device_join_request_id is not None:
+                raise Conflict("This epoch does not add a member")
+            elif equal_member:
+                removed_account = _account_removal(db, group_id, previous_members, set(members), revoked)
 
             previous = _deliveries(db, group_id, previous_epoch)
             if (equal_member or browser_group) and membership is not None and all(
@@ -304,7 +367,7 @@ def publish(
                     raise InvalidRoster("A signed membership publication is required")
                 transcript_hash, action = _verify_equal_member_publication(
                     db, group, previous_epoch, caller, previous, previous_members, set(members),
-                    invitation, membership,
+                    package_id, membership,
                 )
                 if action == "rotate" and coordinated_rotation and not epoch_rotation.may_publish(
                     db, group_id, previous_epoch, caller, rotation_token,
@@ -316,11 +379,16 @@ def publish(
                 )
             else:
                 store_epoch(db, group_id, epoch, ordered)
+            if join is not None:
+                join.status = "completed"
+                join.joined_epoch = epoch
+                db.flush()
+                notify(db, (account_topic(join.account_id),))
             if membership is not None:
                 _queue_membership(
                     db, group_id, epoch, group.founder_user_id, previous, previous_members, set(members),
                     invitation_id, membership, founder_delivery=equal_member or browser_group,
-                    signed_removal=equal_member,
+                    signed_removal=equal_member, device_join_request_id=device_join_request_id,
                 )
             if invitation is not None:
                 invitation.status = "completed"
@@ -330,6 +398,13 @@ def publish(
                     for account_id in (invitation.inviter_account_id, invitation.invitee_account_id)
                     if account_id is not None
                 ))
+            if new_account is not None:
+                db.add(GroupAccountMember(group_id=group_id, account_id=new_account))
+                group_access.expire_account_invitations(db, group_id, new_account)
+                notify(db, (account_topic(new_account),))
+            if removed_account is not None:
+                group_access.remove_account(db, removed_account)
+                notify(db, (account_topic(removed_account.account_id),))
             if equal_member:
                 epoch_rotation.clear_turn(db, group_id, previous_epoch)
             notify_devices(db, *previous_members, *added)
@@ -341,9 +416,25 @@ def publish(
         )
 
 
+def _account_removal(
+    db: Session, group_id: str, before: set[str], after: set[str], revoked: set[str],
+) -> GroupAccountMember | None:
+    removed = before - after
+    if not removed or (len(removed) == 1 and removed <= revoked):
+        return None
+    accounts = set(db.scalars(select(BrowserDevice.account_id).where(BrowserDevice.device_id.in_(removed))))
+    if len(accounts) == 1:
+        account_id, = accounts
+        if removed == group_access.device_ids(db, account_id, before):
+            return db.get_one(GroupAccountMember, (group_id, account_id))
+    if len(removed) > 1:
+        raise InvalidRoster("A multi-device removal must cover exactly one account's full roster")
+    return None
+
+
 def _verify_equal_member_publication(
     db: Session, group: ChatGroup, base_epoch: int, caller: str, previous: list[MembershipDelivery],
-    old_members: set[str], members: set[str], invitation: GroupInvitation | None,
+    old_members: set[str], members: set[str], package_id: str | None,
     publication: MembershipPublication,
 ) -> tuple[bytes, str]:
     publisher_payloads = [item.payload for item in publication.deliveries if item.recipient_user_id == caller]
@@ -374,13 +465,13 @@ def _verify_equal_member_publication(
     added, removed = members - old_members, old_members - members
     proposal, = commit.proposals
     if proposal.action == "add" and len(added) == 1 and not removed:
-        if invitation is None or invitation.package_id is None:
-            raise Conflict("Add Commit requires a claimed invitation")
-        _verify_invited_package(db, invitation, proposal.invitee, old_members, publication)
-    elif proposal.action == "remove" and len(removed) == 1 and not added:
-        target = proposal.target_leaf_index
-        if target is None or target >= len(old_leaves) or old_leaves[target] not in removed:
-            raise InvalidRoster("Remove Commit does not match the removed leaf")
+        if package_id is None:
+            raise Conflict("Add Commit requires an accepted package")
+        _verify_join_package(db, package_id, next(iter(added)), proposal.invitee, old_members, publication)
+    elif proposal.action == "remove" and removed and not added:
+        targets = removal_targets(proposal)
+        if any(target >= len(old_leaves) for target in targets) or {old_leaves[target] for target in targets} != removed:
+            raise InvalidRoster("Remove Commit does not match the removed leaves")
     elif proposal.action != "rotate" or added or removed:
         raise InvalidRoster("Commit action does not match the roster transition")
     if any(
@@ -392,19 +483,17 @@ def _verify_equal_member_publication(
     return transcript, proposal.action
 
 
-def _verify_invited_package(
-    db: Session, invitation: GroupInvitation, invitee: PublicKeyPackage | None, old_members: set[str],
+def _verify_join_package(
+    db: Session, package_id: str, device_id: str, invitee: PublicKeyPackage | None, old_members: set[str],
     publication: MembershipPublication,
 ) -> None:
-    if invitation.package_id is None:
-        raise Conflict("Add Commit requires a claimed invitation package")
-    stored = db.get_one(KeyPackage, invitation.package_id)
+    stored = db.get_one(KeyPackage, package_id)
     expected = PublicKeyPackage(
         stored.package_id, stored.credential, stored.init_public_key, stored.leaf_public_key,
         stored.signing_public_key, stored.signature,
     )
-    if stored.owner_user_id != invitation.invitee_user_id or invitee != expected:
-        raise InvalidRoster("Add Commit does not match the accepted invitation package")
+    if stored.owner_user_id != device_id or invitee != expected:
+        raise InvalidRoster("Add Commit does not match the accepted key package")
     if db.scalar(select(User.user_id).where(
         User.user_id.in_(old_members), User.signing_public_key == stored.signing_public_key,
     ).limit(1)) is not None:
@@ -418,7 +507,7 @@ def _verify_invited_package(
     except ValueError as exc:
         raise InvalidRoster("Add publication requires a valid Welcome encoding") from exc
     if welcome.package_id != stored.package_id:
-        raise InvalidRoster("Welcome does not match the accepted invitation package")
+        raise InvalidRoster("Welcome does not match the accepted key package")
 
 
 def _deliveries(db: Session, group_id: str, epoch: int) -> list[MembershipDelivery]:
@@ -451,7 +540,7 @@ def _check_delivery_retry(db: Session, group_id: str, epoch: int, membership: Me
 def _queue_membership(
     db: Session, group_id: str, epoch: int, founder: str, previous: list[MembershipDelivery],
     old_members: set[str], members: set[str], invitation_id: UUID | None, publication: MembershipPublication,
-    *, founder_delivery: bool, signed_removal: bool,
+    *, founder_delivery: bool, signed_removal: bool, device_join_request_id: UUID | None,
 ) -> None:
     if previous:
         old_leaves = previous[0].leaf_user_ids
@@ -464,7 +553,7 @@ def _queue_membership(
             raise InvalidRoster("Rotation must preserve the roster")
         if archived_count(db, group_id, epoch - 1) < EPOCH_MESSAGE_LIMIT:
             raise Conflict("The prior archive epoch has not reached the rotation limit")
-    elif len(added) + len(removed) != 1:
+    elif len(added) + len(removed) != 1 and not (signed_removal and removed and not added):
         raise InvalidRoster("A membership publication must add or remove exactly one member")
     expected_leaves: list[str | None] = [
         None if user_id is not None and user_id in removed else user_id for user_id in old_leaves
@@ -495,6 +584,7 @@ def _queue_membership(
             "delivery_id": item.delivery_id, "group_id": group_id, "epoch": epoch,
             "recipient_user_id": item.recipient_user_id, "kind": item.kind, "payload": item.payload,
             "leaf_user_ids": publication.leaf_user_ids, "invitation_id": invitation_id,
+            "device_join_request_id": device_join_request_id if item.kind == "welcome" else None,
         })
     created = db.scalars(
         pg_insert(MembershipDelivery).values(rows)

@@ -25,7 +25,7 @@ interface WireCommit {
   epoch: number;
   sender: number;
   action: string;
-  target: number | null;
+  target: number | readonly number[] | null;
   package: WirePackage | null;
   leaf: string;
   nodes: { index: number; key: string; encrypted: [number, string][] }[];

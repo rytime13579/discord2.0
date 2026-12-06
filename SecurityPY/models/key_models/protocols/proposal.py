@@ -13,13 +13,18 @@ class Proposal:
     sender_leaf_index: int
     action: str
     invitee: PublicKeyPackage | None = None
-    target_leaf_index: int | None = None
+    target_leaf_index: int | tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         _ = _require_payload(self)
 
 
-def _require_payload(proposal: Proposal) -> PublicKeyPackage | int | None:
+def removal_targets(proposal: Proposal) -> tuple[int, ...]:
+    target = proposal.target_leaf_index
+    return target if isinstance(target, tuple) else () if target is None else (target,)
+
+
+def _require_payload(proposal: Proposal) -> PublicKeyPackage | int | tuple[int, ...] | None:
     """Return the payload for this action or reject an invalid proposal."""
     if proposal.action == "add":
         if not isinstance(proposal.invitee, PublicKeyPackage):
@@ -32,9 +37,10 @@ def _require_payload(proposal: Proposal) -> PublicKeyPackage | int | None:
         if proposal.invitee is not None:
             raise ValueError("A Remove proposal cannot carry an invitee package.")
         target = proposal.target_leaf_index
-        # bool is an int subclass, but True and False are invalid indices here.
-        if type(target) is not int or target < 0:
-            raise ValueError("A Remove proposal requires a nonnegative leaf index.")
+        targets = removal_targets(proposal)
+        if (not targets or any(type(index) is not int or index < 0 for index in targets)
+                or (isinstance(target, tuple) and (len(targets) < 2 or tuple(sorted(set(targets))) != targets))):
+            raise ValueError("A Remove proposal requires ordered, distinct nonnegative leaf indices.")
         return target
 
     if proposal.action == "rotate":

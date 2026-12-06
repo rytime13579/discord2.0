@@ -7,11 +7,11 @@ export class Proposal {
   senderLeafIndex: number;
   action: string;
   invitee: PublicKeyPackage | null;
-  targetLeafIndex: number | null;
+  targetLeafIndex: number | readonly number[] | null;
 
   constructor(
     groupId: string, epoch: number, senderLeafIndex: number, action: string,
-    invitee: PublicKeyPackage | null = null, targetLeafIndex: number | null = null,
+    invitee: PublicKeyPackage | null = null, targetLeafIndex: number | readonly number[] | null = null,
   ) {
     this.groupId = groupId;
     this.epoch = epoch;
@@ -23,18 +23,26 @@ export class Proposal {
   }
 }
 
-export function requirePayload(proposal: Proposal): PublicKeyPackage | number | null {
+export function removalTargets(target: Proposal["targetLeafIndex"]): readonly number[] {
+  return typeof target === "number" ? [target] : target ?? [];
+}
+
+export function requirePayload(proposal: Proposal): PublicKeyPackage | number | readonly number[] | null {
   switch (proposal.action) {
     case "add":
       if (!(proposal.invitee instanceof PublicKeyPackage)) throw new Error("An Add proposal requires an invitee package.");
       if (proposal.targetLeafIndex !== null) throw new Error("An Add proposal cannot carry a target leaf index.");
       return proposal.invitee;
-    case "remove":
+    case "remove": {
       if (proposal.invitee !== null) throw new Error("A Remove proposal cannot carry an invitee package.");
-      if (proposal.targetLeafIndex === null || !Number.isSafeInteger(proposal.targetLeafIndex) || proposal.targetLeafIndex < 0) {
-        throw new Error("A Remove proposal requires a nonnegative leaf index.");
+      const target = proposal.targetLeafIndex;
+      const targets = removalTargets(target);
+      if (!targets.length || targets.some((leaf, i) => !Number.isSafeInteger(leaf) || leaf < 0
+          || (i > 0 && leaf <= targets[i - 1]!)) || (typeof target !== "number" && targets.length < 2)) {
+        throw new Error("A Remove proposal requires ordered, distinct nonnegative leaf indices.");
       }
-      return proposal.targetLeafIndex;
+      return target;
+    }
     case "rotate":
       if (proposal.invitee !== null || proposal.targetLeafIndex !== null) {
         throw new Error("A Rotate proposal cannot carry a membership payload.");

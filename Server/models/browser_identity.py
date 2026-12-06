@@ -15,6 +15,7 @@ class BrowserAccount(Base):
     username: Mapped[str] = mapped_column(Text, unique=True)
     password_salt: Mapped[bytes] = mapped_column(LargeBinary)
     password_hash: Mapped[bytes] = mapped_column(LargeBinary)
+    group_bootstrap: Mapped[bool] = mapped_column(server_default="false")
 
 
 class BrowserDevice(Base):
@@ -24,6 +25,7 @@ class BrowserDevice(Base):
     device_id: Mapped[str] = mapped_column(Text, ForeignKey("users.user_id"), primary_key=True)
     account_id: Mapped[UUID] = mapped_column(ForeignKey("browser_accounts.account_id"), index=True)
     signing_public_key: Mapped[bytes] = mapped_column(LargeBinary, unique=True)
+    group_approved: Mapped[bool] = mapped_column(server_default="false")
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     browser_name: Mapped[str | None] = mapped_column(Text)
     os_name: Mapped[str | None] = mapped_column(Text)

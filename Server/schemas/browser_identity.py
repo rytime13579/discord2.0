@@ -31,10 +31,18 @@ class Credentials(BaseModel):
         return password
 
 
+DeviceSignature = Annotated[Binary, BeforeValidator(decode_canonical_base64), Field(min_length=64, max_length=64)]
+
+
+class GroupApprovalProof(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    proof_b64: DeviceSignature
+
+
 class DeviceProof(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     signing_public_key_b64: PublicSigningKey
-    proof_b64: Annotated[Binary, BeforeValidator(decode_canonical_base64), Field(min_length=64, max_length=64)]
+    proof_b64: DeviceSignature
 
 
 class BrowserSessionView(BaseModel):
@@ -47,6 +55,7 @@ class BrowserSessionView(BaseModel):
 class BrowserDeviceView(BaseModel):
     device_id: str
     revoked: bool
+    group_approved: bool
     browser_name: str | None
     os_name: str | None
     label: str | None

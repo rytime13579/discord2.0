@@ -1,3 +1,4 @@
+from .account_membership import DeviceJoinRequest, GroupAccountMember
 from .api_credential import ApiCredential
 from .browser_identity import BrowserAccount, BrowserDevice, BrowserLiveConnection, BrowserSession
 from .chat_group import ChatGroup
@@ -17,6 +18,8 @@ from .user import User
 
 __all__ = [
     "ApiCredential",
+    "DeviceJoinRequest",
+    "GroupAccountMember",
     "BrowserAccount",
     "BrowserDevice",
     "BrowserLiveConnection",

@@ -9,9 +9,10 @@ from ..schemas.archive_receipt import ArchiveReceipt
 from ..schemas.archived_message_response import ArchivedMessageResponse
 from ..schemas.encrypted_message_upload import EncryptedMessageUpload
 from ..schemas.transcript_entry import TranscriptEntry
-from .delivery_retention import device_is_revoked, lock_revocation, packet_digest, revoked_members
+from .delivery_retention import lock_revocation, packet_digest, revoked_members
 from .live_updates import notify_group
-from .groups import Conflict, Forbidden, RemovalRequired, archived_count, current_epoch
+from .group_access import device_allowed
+from .groups import Conflict, Forbidden, RemovalRequired, archived_count, authorized_device, current_epoch
 from ..schemas.archive_status import ArchiveStatus
 from SecurityPY import EPOCH_MESSAGE_LIMIT
 
@@ -35,11 +36,12 @@ class ArchivePruned(Exception):
 def status(db: Session, group_id: str, caller: str, epoch: int | None) -> ArchiveStatus:
     with db.begin():
         lock_revocation(db)
-        if db.get(ChatGroup, group_id, with_for_update={"read": True}) is None:
+        group = db.get(ChatGroup, group_id, with_for_update={"read": True})
+        if group is None:
             raise ArchiveNotFound("Unknown group")
         active = current_epoch(db, group_id)
         selected = active if epoch is None else epoch
-        if device_is_revoked(db, caller) or any(
+        if not authorized_device(db, group, caller) or any(
             db.get(EpochMember, (group_id, item, caller)) is None for item in {active, selected}
         ):
             raise Forbidden("Current and requested epoch membership is required")
@@ -63,7 +65,7 @@ def upload(
             raise ArchiveNotFound("Unknown group")
         if db.get(GroupEpoch, (group_id, packet.epoch)) is None:
             raise ArchiveNotFound("Unknown epoch")
-        if device_is_revoked(db, caller) or db.get(EpochMember, (group_id, packet.epoch, caller)) is None:
+        if not authorized_device(db, group, caller) or db.get(EpochMember, (group_id, packet.epoch, caller)) is None:
             raise Forbidden("Membership in the packet's epoch is required")
 
         message = db.get(Message, (group_id, message_id))
@@ -96,9 +98,10 @@ def matches_packet(message: Message, packet: EncryptedMessageUpload) -> bool:
 def batch(db: Session, group_id: str, caller: str, epoch: int) -> ArchiveBatch:
     with db.begin():
         lock_revocation(db)
-        if db.get(ChatGroup, group_id, with_for_update={"read": True}) is None:
+        group = db.get(ChatGroup, group_id, with_for_update={"read": True})
+        if group is None:
             raise ArchiveNotFound("Unknown group")
-        if device_is_revoked(db, caller) or db.get(EpochMember, (group_id, epoch, caller)) is None:
+        if not device_allowed(db, caller) or db.get(EpochMember, (group_id, epoch, caller)) is None:
             raise Forbidden("Membership in the requested epoch is required")
         if db.get_one(GroupEpoch, (group_id, epoch)).delivery_pruned:
             raise ArchivePruned("The acknowledged delivery batch was pruned")
@@ -116,9 +119,10 @@ def batch(db: Session, group_id: str, caller: str, epoch: int) -> ArchiveBatch:
 def readable_messages(db: Session, group_id: str, caller: str):
     # A shared lock keeps the current roster stable until the read completes.
     lock_revocation(db)
-    if db.get(ChatGroup, group_id, with_for_update={"read": True}) is None:
+    group = db.get(ChatGroup, group_id, with_for_update={"read": True})
+    if group is None:
         raise ArchiveNotFound("Unknown group")
-    if device_is_revoked(db, caller) or db.get(EpochMember, (group_id, current_epoch(db, group_id), caller)) is None:
+    if not authorized_device(db, group, caller) or db.get(EpochMember, (group_id, current_epoch(db, group_id), caller)) is None:
         raise Forbidden("Current group membership is required")
 
     epochs = select(EpochMember.epoch).where(

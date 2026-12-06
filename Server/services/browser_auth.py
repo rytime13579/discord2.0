@@ -14,14 +14,16 @@ from sqlalchemy.orm import Session
 from ..core.config import get_settings
 from ..models import BrowserAccount, BrowserDevice, BrowserSession, User
 from ..models.api_credential import digest_api_token
-from ..schemas.browser_identity import BrowserSessionView, Credentials, DeviceProof
+from ..schemas.browser_identity import BrowserSessionView, Credentials, DeviceProof, GroupApprovalProof
 from ..schemas.public_key_package import encode_binary
 from .delivery_retention import lock_revocation, release_revoked_device
 from .device_names import record_device_names
-from .live_updates import notify_devices, notify_revocation
+from .group_access import cancel_device_joins, is_approved
+from .live_updates import account_topic, notify, notify_devices, notify_revocation
 
 COOKIE = "__Host-chat-session"
 _DEVICE_LABEL = b"6200 browser device v1\x00"
+_APPROVAL_LABEL = b"6200 browser group approval v1\x00"
 
 
 def now() -> datetime:
@@ -53,7 +55,7 @@ def create_session(db: Session, data: Credentials, previous: str | None, *, regi
         if register:
             salt = token_bytes(16)
             account = BrowserAccount(account_id=uuid4(), username=data.username, password_salt=salt,
-                                     password_hash=_password_hash(password, salt))
+                                     password_hash=_password_hash(password, salt), group_bootstrap=True)
             db.add(account)
             try:
                 db.flush()
@@ -123,7 +125,9 @@ def enroll(db: Session, session: BrowserSession, proof: DeviceProof,
         device_id = "browser-" + uuid4().hex
         db.add(User(user_id=device_id, display_name=account.username, signing_public_key=key, websocket_url=""))
         db.flush()
-        device = BrowserDevice(device_id=device_id, account_id=session.account_id, signing_public_key=key)
+        device = BrowserDevice(device_id=device_id, account_id=session.account_id, signing_public_key=key,
+                               group_approved=account.group_bootstrap)
+        account.group_bootstrap = False
         db.add(device)
         try:
             db.flush()
@@ -156,5 +160,24 @@ def revoke(db: Session, account_id: UUID, device_id: str) -> None:
         raise HTTPException(404, "Device unavailable")
     if device.revoked_at is None:
         device.revoked_at = now()
+        cancel_device_joins(db, device_id)
         release_revoked_device(db, device_id)
         notify_revocation(db, device_id)
+
+
+def approve(db: Session, session: BrowserSession, device_id: str, proof: GroupApprovalProof) -> BrowserDevice:
+    caller = db.get(BrowserDevice, session.device_id) if session.device_id is not None else None
+    if caller is None or not is_approved(caller):
+        raise HTTPException(403, "An approved browser on this account is required")
+    try:
+        message = _APPROVAL_LABEL + _challenge(session) + device_id.encode("utf-8")
+        Ed25519PublicKey.from_public_bytes(caller.signing_public_key).verify(proof.proof_b64, message)
+    except (InvalidSignature, ValueError):
+        raise HTTPException(403, "Invalid device approval proof") from None
+    device = db.get(BrowserDevice, device_id, with_for_update=True)
+    if device is None or device.account_id != session.account_id or device.revoked_at is not None:
+        raise HTTPException(404, "Device unavailable")
+    if not device.group_approved:
+        device.group_approved = True
+        notify(db, (account_topic(session.account_id),))
+    return device

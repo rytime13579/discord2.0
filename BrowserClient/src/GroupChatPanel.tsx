@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { GroupChat, GroupEpochPending } from "./chat/groupChat";
 import type { ChatView, Invitation } from "./chat/groupChat";
@@ -10,6 +10,7 @@ import { GroupMembers } from "./GroupMembers";
 import { HistoryRestore } from "./HistoryRestore";
 import { Settings } from "./Settings";
 import { connectLiveUpdates } from "./chat/liveUpdates";
+import { conversationTimeline } from "./chat/conversationTimeline";
 import { getInvitationInbox, People, useRelationships } from "./People";
 
 type WorkspacePage = "Friends" | "Inbox" | "Settings" | "Chat";
@@ -147,7 +148,11 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
   const group = view.groups.find((item) => item.id === selected) ?? view.groups[0];
   const page = destination ?? (group ? "Chat" : "Friends");
   const groupId = group?.id;
-  const history = group?.history;
+  const recovered = view.personalHistory?.messages;
+  const timeline = useMemo(
+    () => group && !group.waiting ? conversationTimeline(group, recovered) : [],
+    [group, recovered],
+  );
   const failedInvitations = groupId ? inviteFailures.get(groupId)?.filter(({ friend }) =>
     !view.invitations.some((item) => item.group_id === groupId && item.inviter_user_id === deviceId
       && item.invitee_account_id === friend.account_id)) : undefined;
@@ -159,7 +164,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
   useLayoutEffect(() => {
     const list = thread.current;
     if (page === "Chat" && list && followThread.current) list.scrollTop = list.scrollHeight;
-  }, [groupId, history, page]);
+  }, [groupId, timeline, page]);
 
   async function inviteGroupFriends(service: GroupChat, id: string, invitees: Person[]) {
     const failures: { friend: Person; message: string }[] = [];
@@ -307,9 +312,9 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                   const list = event.currentTarget;
                   followThread.current = list.scrollHeight - list.scrollTop - list.clientHeight < 24;
                 }}>
-                  {group.history.length === 0 && <p>No messages yet.</p>}
+                  {timeline.length === 0 && <p>No messages yet.</p>}
                   <ol aria-label="Messages" aria-live="polite">
-                    {group.history.map((entry) => (
+                    {timeline.map((entry) => (
                       <li key={entry.id}>
                         <strong>{entry.sender === deviceId ? "You" : entry.sender}</strong>
                         <p><span>{entry.text}</span>{entry.failed ? " (not sent)" : entry.index === null ? " (pending)" : ""}</p>

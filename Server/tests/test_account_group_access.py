@@ -23,7 +23,7 @@ from Server.schemas.public_key_package import PublicKeyPackagePayload, encode_bi
 from Server.services.browser_auth import now
 
 from .client_account import ClientAccount
-from .test_browser_auth import ACCOUNT, HEADERS, ORIGIN, approval_proof, auth, bind, browser_settings as browser_settings
+from .test_browser_auth import ACCOUNT, HEADERS, ORIGIN, approval_proof, approve_signin, auth, bind, bind_legacy_device, browser_settings as browser_settings
 from .test_equal_member_publication import INBOX, publication
 from .test_group_registration_and_epoch_roster import race
 from .test_message_archive import packet
@@ -34,21 +34,21 @@ GROUP = "/api/groups/access"
 JOINS = GROUP + "/device-joins"
 
 
-def browser(client: TestClient, operation: str, account: dict[str, str]) -> tuple[ClientAccount, UUID]:
+def browser(client: TestClient, operation: str, account: dict[str, str], *,
+            root: tuple[TestClient, ClientAccount] | None = None, legacy: Engine | None = None) -> tuple[ClientAccount, UUID]:
     key = Ed25519PrivateKey.generate()
     session = auth(client, operation, account)
-    device = bind(client, key, session)
+    if root is not None:
+        device = approve_signin(root[0], root[1].signing_key, client, key, session)
+    elif legacy is not None:
+        device = bind_legacy_device(legacy, client, key, session)
+    else:
+        device = bind(client, key, session)
     return ClientAccount(device, "Browser", key), session.account_id
 
 
 def public_package(package: object) -> dict[str, object]:
     return PublicKeyPackagePayload.model_validate(package, from_attributes=True).model_dump(mode="json")
-
-
-def approve(client: TestClient, approver: ClientAccount, device_id: str) -> None:
-    response = client.put(f"/api/browser/devices/{device_id}/group-approval", headers=HEADERS,
-                          json=approval_proof(client, approver.signing_key, device_id))
-    assert response.status_code == 200, response.text
 
 
 @pytest.mark.parametrize("engine", ["postgres"], indirect=True)
@@ -63,14 +63,12 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
     ):
         founder, owner_account = browser(owner, "signup", ACCOUNT)
         peer, peer_account = browser(member, "signup", member_account)
-        extra, _ = browser(second, "signin", member_account)
-        revoked, _ = browser(third, "signin", member_account)
-        pending, _ = browser(fourth, "signin", member_account)
+        extra, _ = browser(second, "signin", member_account, root=(member, peer))
+        revoked, _ = browser(third, "signin", member_account, root=(member, peer))
+        pending, _ = browser(fourth, "signin", member_account, root=(member, peer))
         committer = founder.security()
         recipient = peer.security()
         extra_security = extra.security()
-        for device in (extra, revoked, pending):
-            approve(member, peer, device.user_id)
         state = committer.create_group("access", "Account group")
         result = owner.put(GROUP, headers=HEADERS, json={
             "group_name": "Account group", "policy": "equal-member",
@@ -258,7 +256,7 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
             assert db.get(GroupEpoch, ("access", 4)) is None
 
 
-def test_approval_requires_an_active_approved_device() -> None:
+def test_legacy_group_approval_requires_an_active_approved_device(engine: Engine) -> None:
     with (
         TestClient(app, base_url=ORIGIN) as owner,
         TestClient(app, base_url=ORIGIN) as second,
@@ -266,7 +264,7 @@ def test_approval_requires_an_active_approved_device() -> None:
         TestClient(app, base_url=ORIGIN) as third,
     ):
         first, _ = browser(owner, "signup", ACCOUNT)
-        other, _ = browser(second, "signin", ACCOUNT)
+        other, _ = browser(second, "signin", ACCOUNT, legacy=engine)
         outsider, _ = browser(stranger, "signup", ACCOUNT | {"username": "outsider"})
         approval = f"/api/browser/devices/{other.user_id}/group-approval"
         assert second.put(approval, headers=HEADERS, json=approval_proof(second, other.signing_key, other.user_id)).status_code == 403
@@ -275,7 +273,7 @@ def test_approval_requires_an_active_approved_device() -> None:
         assert owner.put(f"/api/browser/devices/{outsider.user_id}/group-approval", headers=HEADERS,
                          json=approval_proof(owner, first.signing_key, outsider.user_id)).status_code == 404
         assert owner.delete(f"/api/browser/devices/{first.user_id}", headers=HEADERS).status_code == 204
-        new_device, _ = browser(third, "signin", ACCOUNT)
+        new_device, _ = browser(third, "signin", ACCOUNT, legacy=engine)
         assert second.put(f"/api/browser/devices/{new_device.user_id}/group-approval", headers=HEADERS,
                           json=approval_proof(second, other.signing_key, new_device.user_id)).status_code == 403
         assert third.put(approval, headers=HEADERS,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { GroupChatPanel } from "./GroupChatPanel";
+import { PendingSignIn } from "./BrowserSignIn";
 import {
   authenticate, BrowserAuthError, enrollBrowser, getSession, renewSession, signOut,
 } from "./chat/browserAuth";
@@ -24,8 +25,7 @@ export function Account({ securityAvailable }: { securityAvailable: boolean }) {
   }
 
   async function enter(current: BrowserSession) {
-    const bound = await enrollBrowser(current);
-    setSession(bound);
+    setSession(current.pending_login ? current : await enrollBrowser(current));
   }
 
   useEffect(() => {
@@ -63,6 +63,10 @@ export function Account({ securityAvailable }: { securityAvailable: boolean }) {
       await signOut();
       clearSession();
     });
+  }
+
+  if (session?.pending_login) {
+    return <PendingSignIn initial={session.pending_login} onFinished={setSession} onCancel={clearSession} />;
   }
 
   if (session) {

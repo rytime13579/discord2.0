@@ -6,6 +6,7 @@ import { BrowserAuthError, request } from "./chat/browserAuth";
 import type { BrowserSession } from "./chat/browserAuth";
 import type { Person } from "./chat/people";
 import { CreateGroupDialog } from "./CreateGroupDialog";
+import { BrowserSignInRequests } from "./BrowserSignIn";
 import { GroupMembers } from "./GroupMembers";
 import { HistoryRestore } from "./HistoryRestore";
 import { Settings } from "./Settings";
@@ -269,6 +270,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
         <main className="workspace-content">
           {accountError && <p className="workspace-alert" role="alert">{accountError}</p>}
           {chatError && <p className="workspace-alert" role="alert">{chatError}</p>}
+          {deviceId && <BrowserSignInRequests deviceId={deviceId} update={peopleUpdate} />}
           <People page={page === "Friends" || page === "Inbox" ? page : undefined}
             openInbox={() => navigate("Inbox")} groups={view.groups} relationships={relationships}
             invitations={invitations} chatBusy={!chat || busy}

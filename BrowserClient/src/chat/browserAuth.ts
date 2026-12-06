@@ -8,12 +8,28 @@ export interface BrowserSession {
   account_id?: string;
   device_id: string | null;
   device_challenge: string;
+  pending_login?: PendingLogin | null;
+}
+
+export interface PendingLogin {
+  request_id: string;
+  state: "pending" | "approved" | "denied" | "expired" | "unavailable";
+  root_label: string;
+  code: string | null;
+}
+
+export interface LoginRequest {
+  request_id: string;
+  browser_name: string | null;
+  os_name: string | null;
+  created_at: string;
 }
 
 export interface BrowserDevice {
   device_id: string;
   revoked: boolean;
   group_approved: boolean;
+  is_root?: boolean;
   browser_name: string | null;
   os_name: string | null;
   label: string | null;
@@ -65,23 +81,50 @@ export function labelDevice(deviceId: string, label: string): Promise<BrowserDev
 }
 
 export async function approveGroupDevice(currentDeviceId: string, target: string): Promise<BrowserDevice> {
+  const proof = await signAsDevice(currentDeviceId, "6200 browser group approval v1\0", target);
+  return request("/api/browser/devices/" + encodeURIComponent(target) + "/group-approval", "PUT", { proof_b64: proof });
+}
+
+export async function designateRoot(currentDeviceId: string): Promise<BrowserDevice> {
+  const proof = await signAsDevice(currentDeviceId, "6200 browser root setup v1\0");
+  return request("/api/browser/root-device", "PUT", { proof_b64: proof });
+}
+
+export function listLoginRequests(signal?: AbortSignal): Promise<LoginRequest[]> {
+  return request("/api/browser/login-requests", "GET", undefined, signal);
+}
+
+export function cancelLogin(id: string): Promise<void> {
+  return request("/api/browser/pending-login/" + encodeURIComponent(id), "DELETE");
+}
+
+export async function decideLogin(currentDeviceId: string, id: string, decision: "approve" | "deny", code?: string): Promise<void> {
+  const proof = await signAsDevice(currentDeviceId, "6200 browser login decision v1\0", id + decision + (code ?? ""));
+  return request("/api/browser/login-requests/" + encodeURIComponent(id) + "/decision", "PUT", {
+    decision, code, proof_b64: proof,
+  });
+}
+
+async function signAsDevice(currentDeviceId: string, label: string, suffix = ""): Promise<string> {
   const session = await getSession();
   if (session.device_id !== currentDeviceId) throw new BrowserAuthError(401, "This browser session has changed.");
   const { seed } = await updateLocalDevice(session.username, (current) => {
     if (current.offer?.deviceId !== currentDeviceId) throw new Error("This device identity is unavailable.");
     return current;
   });
+  return signChallenge(seed, session, label, suffix);
+}
+
+function signChallenge(seed: Uint8Array, session: BrowserSession, label: string, suffix = ""): string {
   const encoder = new TextEncoder();
-  const label = encoder.encode("6200 browser group approval v1\0");
+  const prefix = encoder.encode(label);
   const challenge = unbase64(session.device_challenge);
-  const device = encoder.encode(target);
-  const proof = new Uint8Array(label.length + challenge.length + device.length);
-  proof.set(label);
-  proof.set(challenge, label.length);
-  proof.set(device, label.length + challenge.length);
-  return request("/api/browser/devices/" + encodeURIComponent(target) + "/group-approval", "PUT", {
-    proof_b64: base64(ed25519.sign(proof, seed)),
-  });
+  const context = encoder.encode(suffix);
+  const proof = new Uint8Array(prefix.length + challenge.length + context.length);
+  proof.set(prefix);
+  proof.set(challenge, prefix.length);
+  proof.set(context, prefix.length + challenge.length);
+  return base64(ed25519.sign(proof, seed));
 }
 
 export function authenticate(mode: "signup" | "signin", username: string, password: string): Promise<BrowserSession> {
@@ -163,19 +206,27 @@ function storedOffer(deviceId: string, { publicPackage, privatePackage }: Genera
 }
 
 export async function enrollBrowser(session: BrowserSession): Promise<BrowserSession> {
-  const { username } = session;
-  const device = await updateLocalDevice(username, (current) => current);
-  const challenge = unbase64(session.device_challenge);
-  const label = new TextEncoder().encode("6200 browser device v1\0");
-  const proof = new Uint8Array(label.length + challenge.length);
-  proof.set(label);
-  proof.set(challenge, label.length);
-  const signer = createChatSecurity({ userId: username, displayName: username, signingPrivateKey: device.seed });
+  const { seed } = await updateLocalDevice(session.username, (current) => current);
   const bound = await request<BrowserSession>("/api/browser/device", "POST", {
-    signing_public_key_b64: base64(signer.signingPublicKey),
-    proof_b64: base64(ed25519.sign(proof, device.seed)),
+    signing_public_key_b64: base64(ed25519.getPublicKey(seed)),
+    proof_b64: signChallenge(seed, session, "6200 browser device v1\0"),
   });
-  const deviceId = bound.device_id;
+  if (!bound.pending_login) await publishDevicePackage(bound);
+  return bound;
+}
+
+export async function exchangeLogin(session: BrowserSession, pending: PendingLogin): Promise<BrowserSession> {
+  const { seed } = await updateLocalDevice(session.username, (current) => current);
+  const bound = await request<BrowserSession>("/api/browser/pending-login/exchange", "POST", {
+    signing_public_key_b64: base64(ed25519.getPublicKey(seed)),
+    proof_b64: signChallenge(seed, session, "6200 browser login exchange v1\0", pending.request_id),
+  });
+  await publishDevicePackage(bound);
+  return bound;
+}
+
+async function publishDevicePackage(session: BrowserSession): Promise<void> {
+  const { username, device_id: deviceId } = session;
   if (!deviceId) throw new Error("The server did not bind this browser to a device.");
 
   const { offer } = await updateLocalDevice(username, (current) => {
@@ -191,5 +242,4 @@ export async function enrollBrowser(session: BrowserSession): Promise<BrowserSes
     init_public_key: base64(offer.initPublicKey), leaf_public_key: base64(offer.leafPublicKey),
     signing_public_key: base64(offer.signingPublicKey), signature: base64(offer.signature),
   });
-  return bound;
 }

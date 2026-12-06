@@ -1,12 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { ed25519 } from "@noble/curves/ed25519.js";
 import { expect, test } from "@playwright/test";
 import type { BrowserContext, Page } from "@playwright/test";
 
 const cookieName = "__Host-chat-session";
 const password = "test-only long passphrase";
 
-async function authenticate(page: Page, username: string, register = false) {
+async function submitCredentials(page: Page, username: string, register = false) {
   await page.goto("/");
   if (register) await page.getByRole("button", { name: "Create account" }).click();
   await page.getByLabel("Username").fill(username);
@@ -24,6 +23,26 @@ async function authenticate(page: Page, username: string, register = false) {
     await new Promise<void>((resolve) => setTimeout(resolve, delay));
     await submit.click();
   }
+}
+
+async function approveSignIn(root: Page, requester: Page) {
+  const prompt = root.getByRole("region", { name: "Browser sign-in requests" });
+  const code = requester.getByText("Sign-in code", { exact: false }).locator("strong");
+  await expect(code).toHaveText(/^[0-9]{6}$/);
+  await prompt.getByLabel("Sign-in code").fill(await code.innerText());
+  await prompt.getByRole("button", { name: "Approve sign-in" }).click();
+}
+
+async function authenticate(page: Page, username: string, register = false, root?: Page) {
+  await submitCredentials(page, username, register);
+  if (root) {
+    await keepSession(root, username);
+    await approveSignIn(root, page);
+  }
+  return signedInDevice(page, username);
+}
+
+async function signedInDevice(page: Page, username: string) {
   await expect(profile(page)).toContainText(username);
   const session = await page.request.get("/api/browser/session");
   expect(session.ok()).toBe(true);
@@ -70,6 +89,106 @@ async function createGroup(page: Page, name: string) {
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
 }
 
+async function pauseDeviceJoins(page: Page) {
+  await page.route("**/api/groups/*/device-joins", (route) =>
+    route.request().method() === "POST" ? route.fulfill({ status: 503 }) : route.continue());
+}
+
+test("root device reviews browser sign-ins live and can deny or require the matching code", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  const rootContext = await browser.newContext({ baseURL });
+  const newContext = await browser.newContext({ baseURL, userAgent: "Mozilla/5.0 (Android) Firefox/132.0" });
+  const username = "root-device-browser";
+  try {
+    const root = await rootContext.newPage();
+    const requester = await newContext.newPage();
+    const connected = firstLiveSync(root);
+    const rootId = await authenticate(root, username, true);
+    await connected;
+    await openSettings(root, "Manage devices");
+    const device = deviceRow(root, rootId);
+    await expect(device).toContainText("Root device");
+    await device.getByRole("button", { name: "Add label" }).click();
+    await device.getByLabel("Device label").fill("Desk browser");
+    await device.getByRole("button", { name: "Save label" }).click();
+    await expect(device).toContainText("Desk browser");
+
+    const prompt = root.getByRole("region", { name: "Browser sign-in requests" });
+    const code = requester.getByText("Sign-in code", { exact: false }).locator("strong");
+    await submitCredentials(requester, username);
+    await keepSession(root, username);
+    await expect(requester.getByRole("heading", { name: "Check Desk browser" })).toBeVisible();
+    await expect(code).toHaveText(/^[0-9]{6}$/);
+    await expect(prompt).toContainText("Firefox on Android");
+    await expect(prompt.locator("time")).toHaveAttribute("datetime", /T/);
+    await expect(prompt).toContainText("authorizes it to join your groups");
+    await expect(profile(requester)).toHaveCount(0);
+    expect((await requester.request.get("/api/browser/login-requests")).status()).toBe(403);
+    const originalCode = await code.innerText();
+    await requester.reload();
+    await expect(code).toHaveText(originalCode);
+    await prompt.getByLabel("Sign-in code").fill(originalCode === "000000" ? "000001" : "000000");
+    await prompt.getByRole("button", { name: "Approve sign-in" }).click();
+    await expect(prompt.getByRole("alert")).toHaveText("The sign-in code did not match");
+    await prompt.getByLabel("Sign-in code").clear();
+    await prompt.getByRole("button", { name: "Deny sign-in" }).click();
+    await expect(requester.getByRole("status")).toHaveText("Sign-in denied.");
+    await expect(code).toHaveCount(0);
+    await requester.getByRole("button", { name: "Back to sign-in" }).click();
+
+    await submitCredentials(requester, username);
+    await keepSession(root, username);
+    await expect(prompt.getByRole("button", { name: "Approve sign-in" })).toBeVisible();
+    await requester.getByRole("button", { name: "Cancel sign-in" }).click();
+    await expect(prompt).toHaveCount(0);
+
+    const newId = await authenticate(requester, username, false, root);
+    expect(newId).not.toBe(rootId);
+    await openSettings(requester, "Manage devices");
+    await expect(deviceRow(requester, newId)).toContainText("Approved for groups");
+    await expect(requester.getByRole("button", { name: "Set this browser as root device" })).toHaveCount(0);
+  } finally {
+    await Promise.all([rootContext.close(), newContext.close()]);
+  }
+});
+
+test("a migrated approved browser can set up the first root device", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  const rootContext = await browser.newContext({ baseURL });
+  const newContext = await browser.newContext({ baseURL });
+  const username = "migrated-root-browser";
+  try {
+    const trusted = await rootContext.newPage();
+    const requester = await newContext.newPage();
+    await trusted.goto("/");
+    await trusted.evaluate(async (account) => {
+      await new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open("group-chat-browser", 1);
+        open.onupgradeneeded = () => { open.result.createObjectStore("devices"); };
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const transaction = open.result.transaction("devices", "readwrite");
+          transaction.objectStore("devices").put({ seed: Uint8Array.from({ length: 32 }, (_, i) => i) }, account);
+          transaction.oncomplete = () => { open.result.close(); resolve(); };
+          transaction.onabort = () => { open.result.close(); reject(transaction.error); };
+        };
+      });
+    }, username);
+    const trustedId = await authenticate(trusted, username);
+    expect(trustedId).toBe("browser-" + "9".repeat(32));
+    await submitCredentials(requester, username);
+    await expect(requester.getByRole("alert")).toContainText("already approved browser");
+    await expect(profile(requester)).toHaveCount(0);
+    await openSettings(trusted, "Manage devices");
+    await trusted.getByRole("button", { name: "Set this browser as root device" }).click();
+    await expect(deviceRow(trusted, trustedId)).toContainText("Root device");
+    await newContext.clearCookies();
+    expect(await authenticate(requester, username, false, trusted)).not.toBe(trustedId);
+  } finally {
+    await Promise.all([rootContext.close(), newContext.close()]);
+  }
+});
+
 test("profiles share an account and keep separate identities across reload, renewal and revocation", async ({ browser, baseURL }) => {
   if (!baseURL) throw new Error("Missing browser authentication test URL.");
   const firstContext = await browser.newContext({ baseURL });
@@ -78,7 +197,7 @@ test("profiles share an account and keep separate identities across reload, rene
     const first = await firstContext.newPage();
     const second = await secondContext.newPage();
     const one = await authenticate(first, "shared-account", true);
-    const two = await authenticate(second, "shared-account");
+    const two = await authenticate(second, "shared-account", false, first);
     expect(two).not.toBe(one);
     await openSettings(first, "Manage devices");
     await openSettings(second, "Manage devices");
@@ -203,12 +322,10 @@ test("Friends and Inbox share live requests, invitation eligibility, and presenc
     const other = await otherContext.newPage();
     await authenticate(sender, "people-sender", true);
     const recipientDevice = await authenticate(recipient, "people-recipient", true);
-    const otherDevice = await authenticate(other, "people-recipient");
+    const otherDevice = await authenticate(other, "people-recipient", false, recipient);
     expect(otherDevice).not.toBe(recipientDevice);
-    await approveBrowser(recipient, otherDevice);
     // Let the invitation's original recipient observe the group before this device enrolls.
-    await recipient.route("**/api/groups/*/device-joins", (route) =>
-      route.request().method() === "POST" ? route.fulfill({ status: 503, json: {} }) : route.continue());
+    await pauseDeviceJoins(recipient);
 
     const views = (page: Page) => page.getByRole("group", { name: "Friends views" });
     const inboxButton = (page: Page) => page.getByRole("navigation", { name: "Workspace" })
@@ -677,27 +794,10 @@ function deviceRow(page: Page, deviceId: string) {
   return page.getByRole("region", { name: "Devices" }).getByRole("listitem").filter({ hasText: deviceId });
 }
 
-async function approveBrowser(page: Page, target: string) {
-  await openSettings(page, "Manage devices");
-  const device = deviceRow(page, target);
-  await device.getByRole("button", { name: "Approve for groups" }).click();
-  await expect(device.getByText("Approved for groups", { exact: true })).toBeVisible();
-}
-
-async function ownApprovalProof(page: Page, identity: BrowserIdentity) {
-  const { seed } = await storedRecord(page, "group-chat-browser", "devices", identity.username) as { seed: Uint8Array };
-  const message = Buffer.concat([
-    Buffer.from("6200 browser group approval v1\0"), Buffer.from(identity.device_challenge, "base64"),
-    Buffer.from(identity.device_id),
-  ]);
-  return Buffer.from(ed25519.sign(message, seed)).toString("base64");
-}
-
 async function joinPair(founder: Page, member: Page, name: string) {
   await createGroup(founder, name);
   const [owner, joining] = await Promise.all([browserIdentity(founder), browserIdentity(member)]);
   if (owner.account_id === joining.account_id) {
-    await approveBrowser(founder, joining.device_id);
     // The rotation-boundary test intentionally disconnects this browser's live updates.
     await sync(member);
   } else {
@@ -844,7 +944,7 @@ test("a ready member waits for the longest-connected browser, then rotates when 
     await authenticate(creator, "lagged-rotation", true);
     await creatorLive;
     const memberLive = firstLiveSync(member);
-    const memberId = await authenticate(member, "lagged-rotation");
+    const memberId = await authenticate(member, "lagged-rotation", false, creator);
     await memberLive;
     await joinPair(creator, member, "Lagged rotation");
     const groupId = await activeGroupId(creator);
@@ -894,7 +994,7 @@ for (const winner of ["rotation", "removal"] as const) {
       await authenticate(creator, account, true);
       await creatorLive;
       const memberLive = firstLiveSync(member);
-      await authenticate(member, winner === "removal" ? account + "-peer" : account, winner === "removal");
+      await authenticate(member, winner === "removal" ? account + "-peer" : account, winner === "removal", winner === "rotation" ? creator : undefined);
       await memberLive;
       if (winner === "removal") await keepSession(creator, account);
       await joinPair(creator, member, `Race with ${winner}`);
@@ -948,7 +1048,7 @@ test("the first device back after everyone signs out drains seven messages and s
     const creator = await creatorContext.newPage();
     const member = await memberContext.newPage();
     await authenticate(creator, "offline-seven", true);
-    const memberId = await authenticate(member, "offline-seven");
+    const memberId = await authenticate(member, "offline-seven", false, creator);
     await joinPair(creator, member, "Full offline epoch");
     const group = "/api/groups/" + await activeGroupId(creator);
     await openPage(member, "Settings");
@@ -992,7 +1092,9 @@ test("a queued invitation survives reload and a different reconnecting member co
     const memberId = await authenticate(member, "equal-member", true);
     await memberConnected;
     const newcomerId = await authenticate(newcomer, "equal-newcomer", true);
-    expect(await authenticate(sibling, "equal-newcomer")).not.toBe(newcomerId);
+    expect(await authenticate(sibling, "equal-newcomer", false, newcomer)).not.toBe(newcomerId);
+    // Keep the sibling's automatic device join separate from this invitation race.
+    await pauseDeviceJoins(sibling);
     await keepSession(creator, "equal-creator");
     await keepSession(member, "equal-member");
     await joinPair(creator, member, "Equal member room");
@@ -1240,7 +1342,7 @@ test("an offline browser catches up through two rotations and resumes a saved ac
     const founder = await first.newPage();
     const member = await second.newPage();
     await authenticate(founder, "offline-rotation", true);
-    const device = await authenticate(member, "offline-rotation");
+    const device = await authenticate(member, "offline-rotation", false, founder);
     await joinPair(founder, member, "Offline test room");
     const group = "/api/groups/" + await activeGroupId(founder);
     await openPage(member, "Settings");
@@ -1350,7 +1452,7 @@ test("revoking an offline device releases retention and the founder removes it o
     const founder = await first.newPage();
     const member = await second.newPage();
     await authenticate(founder, "offline-revocation", true);
-    const device = await authenticate(member, "offline-revocation");
+    const device = await authenticate(member, "offline-revocation", false, founder);
     await joinPair(founder, member, "Revocation test room");
     const group = "/api/groups/" + await activeGroupId(founder);
     await member.close();
@@ -1410,7 +1512,7 @@ test("personal history retries encrypted uploads and restores both key versions 
     const moderator = await moderatorContext.newPage();
     await authenticate(moderator, "history-room-member", true);
     await authenticate(founder, account, true);
-    await authenticate(member, account);
+    await authenticate(member, account, false, founder);
     await keepSession(moderator, "history-room-member");
     await joinPair(founder, member, "History test room");
     const group = "/api/groups/" + await activeGroupId(founder);
@@ -1509,7 +1611,10 @@ test("personal history retries encrypted uploads and restores both key versions 
     expect(JSON.stringify(ciphertexts)).not.toContain("private history message");
 
     const restored = await fresh.newPage();
-    await authenticate(restored, account);
+    founder = await first.newPage();
+    await founder.goto("/");
+    await authenticate(restored, account, false, founder);
+    await founder.close();
     await openSettings(restored, "Recover history");
     await restored.getByLabel("History passphrase").fill("incorrect history passphrase");
     await restored.getByRole("button", { name: "Unlock personal history" }).click();
@@ -1592,7 +1697,7 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
     await anonymous.close();
 
     await authenticate(founder, "live-chat-pair", true);
-    const device = await authenticate(member, "live-chat-pair");
+    const device = await authenticate(member, "live-chat-pair", false, founder);
     await authenticate(outsider, "live-outsider", true);
     await expect.poll(() => outsideHints).toBeGreaterThan(0);
     const initialOutsideHints = outsideHints;
@@ -1693,7 +1798,8 @@ test("restores both history key versions through trusted pairing and a saved rec
     await expect(saved(trusted).getByText("history under rotated key", { exact: true })).toBeVisible();
 
     const paired = await pairingContext.newPage();
-    await authenticate(paired, account);
+    await pauseDeviceJoins(paired);
+    await authenticate(paired, account, false, trusted);
     await openSettings(paired, "Recover history");
     const requestPairing = paired.getByRole("button", { name: "Request history pairing" });
     const pairingCode = paired.getByLabel("New browser pairing code");
@@ -1740,10 +1846,11 @@ test("restores both history key versions through trusted pairing and a saved rec
     expect(frames[0]).not.toContain(secret);
     expect(frames[0]).not.toContain(passphrase);
 
-    await trusted.close();
     await paired.close();
     const recovered = await recoveryContext.newPage();
-    await authenticate(recovered, account);
+    await pauseDeviceJoins(recovered);
+    await authenticate(recovered, account, false, trusted);
+    await trusted.close();
     await openSettings(recovered, "Recover history");
     const recovery = recovered.getByLabel("Recovery secret", { exact: true });
     await recovery.fill("ghr1." + "A".repeat(43));
@@ -1856,7 +1963,7 @@ test("recovers a send rejected at the rotation boundary exactly once", async ({ 
     const founder = await founderContext.newPage();
     const member = await memberContext.newPage();
     await authenticate(founder, "boundary-recovery", true);
-    const memberId = await authenticate(member, "boundary-recovery");
+    const memberId = await authenticate(member, "boundary-recovery", false, founder);
     await joinPair(founder, member, "Boundary recovery");
     const groupId = await activeGroupId(founder);
     const path = "/api/groups/" + groupId + "/messages";
@@ -1956,33 +2063,25 @@ test("account groups wait for browser approval and a verified Welcome before ena
     }).toBe(1);
     await issuer.close();
 
-    const joiningId = await authenticate(joining, account);
-    await openGroup(joining, room);
-    await expect(groups(joining).getByRole("button", { name: room })).toContainText("Device approval required");
-    await expect(joining.getByRole("region", { name: "Group participation" })).toContainText("Device approval required");
-    await expect(joining.getByRole("textbox", { name: "Message" })).toHaveCount(0);
-    await expect(joining.getByRole("list", { name: "Messages" })).toHaveCount(0);
-    await expect(joining.getByRole("region", { name: "Members" })).toHaveCount(0);
-    expect(await (await joining.request.get("/api/membership-inbox")).json()).toEqual([]);
-    expect((await joining.request.get(groupPath + "/roster")).status()).toBe(403);
-    expect((await joining.request.get(groupPath + "/epochs/1/messages")).status()).toBe(403);
+    await submitCredentials(joining, account);
+    await expect(joining.getByRole("heading", { name: /^Check / })).toBeVisible();
+    await expect(groups(joining)).toHaveCount(0);
+    expect((await joining.request.get("/api/groups")).status()).toBe(403);
+    expect((await joining.request.get("/api/membership-inbox")).status()).toBe(401);
+    expect((await joining.request.get(groupPath + "/roster")).status()).toBe(401);
+    expect((await joining.request.get(groupPath + "/epochs/1/messages")).status()).toBe(401);
     expect((await joining.request.put(groupPath + "/messages/" + randomUUID(), {
       headers, data: { epoch: 1, ciphertext: "YQ==", encrypted_sender_data: "Yg==" },
-    })).status()).toBe(403);
-    await openSettings(joining, "Manage devices");
-    await expect(deviceRow(joining, joiningId)).toContainText("Approval required");
-    await expect(joining.getByRole("button", { name: "Approve for groups" })).toHaveCount(0);
-    const identity = await browserIdentity(joining);
-    expect((await joining.request.put("/api/browser/devices/" + joiningId + "/group-approval", {
-      headers, data: { proof_b64: await ownApprovalProof(joining, identity) },
-    })).status()).toBe(403);
-    await openGroup(joining, room);
+    })).status()).toBe(401);
+    expect((await joining.request.get("/api/browser/history/" + account + "/backup")).status()).toBe(403);
 
     const sentJoin = hold();
     const queued = hold();
     const requestBodies: string[] = [];
     const joinRoute = "**" + groupPath + "/device-joins";
+    let joiningId: string;
     await joiningContext.route(joinRoute, async (route) => {
+      if (requestBodies.length > 0) return route.abort();
       requestBodies.push(route.request().postData() ?? "");
       sentJoin.release();
       await requestGate.untilReleased;
@@ -1992,11 +2091,14 @@ test("account groups wait for browser approval and a verified Welcome before ena
       await route.abort();
       queued.release();
     });
-    await approveBrowser(approved, joiningId);
+    await keepSession(approved, account);
+    await approveSignIn(approved, joining);
+    joiningId = await signedInDevice(joining, account);
     await sentJoin.untilReleased;
     await approved.close();
     requestGate.release();
     await queued.untilReleased;
+    await openGroup(joining, room);
     await expect(joining.getByRole("region", { name: "Group participation" })).toContainText("Joining…");
 
     await joiningContext.unroute(joinRoute);
@@ -2101,11 +2203,8 @@ test("a joined browser restores personal history into the open conversation", as
 
     // Keep the other group awaiting enrollment while the normal join completes for this room.
     await joiningContext.route("**" + otherPath + "/device-joins", (route) => route.fulfill({ status: 503 }));
-    const joiningId = await authenticate(joining, account);
+    const joiningId = await authenticate(joining, account, false, owner);
     await openGroup(joining, room);
-    await expect(joining.getByRole("region", { name: "Group participation" })).toHaveText(/Device approval required/);
-    await expect(joining.getByRole("textbox", { name: "Message" })).toHaveCount(0);
-    await approveBrowser(owner, joiningId);
     await openGroup(owner, room);
     await expect(joining.getByText("Epoch 1", { exact: true })).toBeVisible();
     await expect(joining.getByRole("textbox", { name: "Message" })).toBeEnabled();
@@ -2173,14 +2272,14 @@ test("revoking a browser cancels its queued device join", async ({ browser, base
     const groupPath = "/api/groups/" + await activeGroupId(owner);
     const joinPath = groupPath + "/device-joins";
     await owner.route("**" + joinPath, (route) => route.fulfill({ json: [] }));
-    const joiningId = await authenticate(joining, account);
     const submitted = joining.waitForResponse((response) => response.url().endsWith(joinPath)
       && response.request().method() === "POST" && response.ok());
-    await approveBrowser(owner, joiningId);
+    const joiningId = await authenticate(joining, account, false, owner);
     await submitted;
     await openGroup(joining, room);
     await expect(joining.getByRole("region", { name: "Group participation" })).toContainText("Joining…");
     expect(await (await owner.request.get(joinPath)).json()).toMatchObject([{ device_id: joiningId }]);
+    await openSettings(owner, "Manage devices");
     await deviceRow(owner, joiningId).getByRole("button", { name: "Revoke", exact: true }).click();
     await expect(deviceRow(owner, joiningId)).toContainText("Revoked");
     expect(await (await owner.request.get(joinPath)).json()).toEqual([]);
@@ -2247,8 +2346,7 @@ test("account members share presence and sender labels and are removed together"
     await inviteAndAccept(remaining, 2);
     await expect(options).toHaveText(["Select a friend"]);
 
-    const siblingId = await authenticate(sibling, peerName);
-    await approveBrowser(peer, siblingId);
+    await authenticate(sibling, peerName, false, peer);
     await openGroup(peer, room);
     await expect(sibling.getByText("Epoch 3", { exact: true })).toBeVisible();
     await expect(owner.getByText("Epoch 3", { exact: true })).toBeVisible();
@@ -2267,14 +2365,13 @@ test("account members share presence and sender labels and are removed together"
     await expect(senderLabel("From the first enrolled browser")).toHaveText(peerName);
     await expect(senderLabel("From the second enrolled browser")).toHaveText(peerName);
 
-    const pendingId = await authenticate(pending, peerName);
     const joinsPath = path + "/device-joins";
     for (const page of [owner, peer, sibling, remaining]) {
       await page.route("**" + joinsPath, (route) => route.fulfill({ json: [] }));
     }
     const queued = pending.waitForResponse((response) => response.url().endsWith(joinsPath)
       && response.request().method() === "POST" && response.ok());
-    await approveBrowser(peer, pendingId);
+    const pendingId = await authenticate(pending, peerName, false, peer);
     const pendingPackage = (await queued).request().postDataJSON() as object;
     expect(await (await owner.request.get(joinsPath)).json()).toMatchObject([{ device_id: pendingId }]);
 

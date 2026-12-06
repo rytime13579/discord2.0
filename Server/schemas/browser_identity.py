@@ -1,7 +1,8 @@
-from typing import Annotated, ClassVar
+from datetime import datetime
+from typing import Annotated, ClassVar, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, StringConstraints, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, StringConstraints, field_validator, model_validator
 
 from .public_key_package import Binary
 from .registration_challenge_request import PublicSigningKey, decode_canonical_base64
@@ -45,17 +46,44 @@ class DeviceProof(BaseModel):
     proof_b64: DeviceSignature
 
 
+class LoginDecision(GroupApprovalProof):
+    decision: Literal["approve", "deny"]
+    code: Annotated[str, Field(pattern=r"^[0-9]{6}$")] | None = None
+
+    @model_validator(mode="after")
+    def validate_code(self) -> Self:
+        if (self.decision == "approve") != (self.code is not None):
+            raise ValueError("A code is required for approval only")
+        return self
+
+
+class LoginRequestView(BaseModel):
+    request_id: UUID
+    browser_name: str | None
+    os_name: str | None
+    created_at: datetime
+
+
+class PendingLoginView(BaseModel):
+    request_id: UUID
+    state: Literal["pending", "approved", "denied", "expired", "unavailable"]
+    root_label: str
+    code: str | None = None
+
+
 class BrowserSessionView(BaseModel):
     account_id: UUID
     username: str
     device_id: str | None
     device_challenge: str
+    pending_login: PendingLoginView | None = None
 
 
 class BrowserDeviceView(BaseModel):
     device_id: str
     revoked: bool
     group_approved: bool
+    is_root: bool = False
     browser_name: str | None
     os_name: str | None
     label: str | None

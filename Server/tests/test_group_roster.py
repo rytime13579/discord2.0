@@ -51,6 +51,8 @@ def test_committed_roster_limits_metadata_and_presence_to_group_devices(engine: 
                 {"device_id": peer, "username": member_account["username"], "online": True},
                 {"device_id": legacy_id, "username": None, "online": False},
             ], key=lambda row: str(row["device_id"]))}
+        assert owner.get("/api/groups").json() == []
+        assert other_device.get("/api/groups").json() == []
         assert other_device.get(ROSTER).status_code == 403
 
         with Session(engine) as db, db.begin():

@@ -39,7 +39,7 @@ export function Settings({ visible, deviceId, sessionEnded, account, children }:
       </div>
       <section className="workspace-page" role="tabpanel" id={prefix + "-panel-devices"}
         aria-labelledby={prefix + "-tab-devices"} hidden={active !== "devices"}>
-        <Devices deviceId={deviceId} sessionEnded={sessionEnded} />
+        <Devices deviceId={deviceId} visible={visible && active === "devices"} sessionEnded={sessionEnded} />
         {account}
       </section>
       <section className="workspace-page" role="tabpanel" id={prefix + "-panel-history"}

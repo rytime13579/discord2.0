@@ -74,7 +74,8 @@ def test_equal_members_publish_authenticated_transitions(
     charlie = ClientAccount("charlie", "Charlie")
     with Session(engine) as db:
         register_test_account(db, charlie)
-    _ = browser_account(engine, alice.user_id, bob.user_id, charlie.user_id)
+    for device_id in (alice.user_id, bob.user_id, charlie.user_id):
+        _ = browser_account(engine, device_id)
     founder, peer, guest = alice.security(), bob.security(), charlie.security()
     genesis = founder.create_group("demo", "Chat")
     assert register_equal(client, genesis.ratchet_tree.get_leaf(0).public_key).status_code == 200
@@ -205,14 +206,15 @@ def test_account_invitation_can_be_completed_by_another_member(
     with Session(engine) as db:
         for device in (guest, sibling):
             register_test_account(db, device)
-    _ = browser_account(engine, "alice", "bob")
+    for device_id in ("alice", "bob"):
+        _ = browser_account(engine, device_id)
     recipient_account = uuid4()
     with Session(engine) as db, db.begin():
         db.add(BrowserAccount(account_id=recipient_account, username="guest-account", password_hash=b"h", password_salt=b"s"))
         db.flush()
         for device in (guest, sibling):
             db.add(BrowserDevice(device_id=device.user_id, account_id=recipient_account,
-                                 signing_public_key=device.signing_key.public_key().public_bytes_raw()))
+                                 signing_public_key=device.signing_key.public_key().public_bytes_raw(), group_approved=True))
 
     founder, peer, receiver = alice.security(), bob.security(), guest.security()
     genesis = founder.create_group("demo", "Chat")

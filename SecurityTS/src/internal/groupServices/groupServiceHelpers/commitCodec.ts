@@ -27,7 +27,7 @@ export function encodeBody(context: Bytes, commit: Commit, invitee?: PublicKeyPa
     throw new Error("Proposal group, epoch, or sender differs from the Commit.");
   }
   const payload = requirePayload(proposal);
-  let fields: (string | number)[];
+  let fields: (string | number | readonly number[])[];
   if (payload instanceof PublicKeyPackage) {
     if (invitee !== undefined && !equalKeyPackages(invitee, payload)) {
       throw new Error("The invitee argument differs from the Add proposal.");

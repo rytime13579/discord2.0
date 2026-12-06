@@ -177,3 +177,36 @@ test("the public client pins local devices and returns fresh package pairs", asy
   assert.throws(() => bob.mergeCommit(bobGroup, Object.freeze({}) as StagedCommit), /Invalid staged Commit/);
   await assert.rejects(alice.removeMember(bobGroup, 0), /does not own this group state/);
 });
+
+test("a single signed removal excludes every targeted leaf from the next epoch", async () => {
+  const { alice, aliceGroup, bob, bobGroup } = await joinedGroup();
+  const charlie = device("charlie");
+  const dana = device("dana");
+  const [charliePackage] = charlie.generateKeyPackages();
+  const [danaPackage] = dana.generateKeyPackages();
+  assert(charliePackage && danaPackage);
+  const addedCharlie = await alice.addMember(aliceGroup, charliePackage.publicPackage, identity("charlie", charlie));
+  const charlieGroup = await charlie.joinGroup(addedCharlie.welcome, charliePackage.privatePackage, identity("alice", alice));
+  const bobWithCharlie = bob.mergeCommit(bobGroup, await bob.processCommit(bobGroup, addedCharlie.commit));
+  const addedDana = await alice.addMember(addedCharlie.state, danaPackage.publicPackage, identity("dana", dana));
+  const danaGroup = await dana.joinGroup(addedDana.welcome, danaPackage.privatePackage, identity("alice", alice));
+  const charlieBefore = charlie.mergeCommit(charlieGroup, await charlie.processCommit(charlieGroup, addedDana.commit));
+  const bobBefore = bob.mergeCommit(bobWithCharlie, await bob.processCommit(bobWithCharlie, addedDana.commit));
+
+  const targets = [1, 2];
+  const publishing = alice.removeMember(addedDana.state, targets);
+  targets[1] = 3;
+  const removal = await publishing;
+  assert.deepEqual(removal.commit.proposals[0]?.targetLeafIndex, [1, 2]);
+  bob.verifyRemoval(bobBefore, removal.commit);
+  charlie.verifyRemoval(charlieBefore, removal.commit);
+  await assert.rejects(bob.processCommit(bobBefore, removal.commit), /removed member/);
+  await assert.rejects(charlie.processCommit(charlieBefore, removal.commit), /removed member/);
+  const danaAfter = dana.mergeCommit(danaGroup, await dana.processCommit(danaGroup, removal.commit));
+  const sent = alice.encryptMessage(removal.state, "after account removal");
+  assert.equal(dana.decryptMessage(danaAfter, sent.envelope).plaintext, "after account removal");
+  for (const [removed, state] of [[bob, bobBefore], [charlie, charlieBefore]] as const) {
+    const oldSecrets = replaceState(state, { epoch: danaAfter.epoch, transcriptHash: danaAfter.transcriptHash });
+    assert.throws(() => removed.decryptMessage(oldSecrets, sent.envelope), InvalidAuthenticationTag);
+  }
+});

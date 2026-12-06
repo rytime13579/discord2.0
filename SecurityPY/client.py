@@ -115,7 +115,7 @@ class ClientSecurity:
     ) -> AddMemberResult:
         return self._groups._add_member(self._user(), group, key_package, expected_identity)  # pyright: ignore[reportPrivateUsage]
 
-    def remove_member(self, group: ManagedGroupState, leaf_index: int) -> RemoveMemberResult:
+    def remove_member(self, group: ManagedGroupState, leaf_index: int | tuple[int, ...]) -> RemoveMemberResult:
         return self._groups._remove_member(self._user(), group, leaf_index)  # pyright: ignore[reportPrivateUsage]
 
     def rotate_epoch(self, group: ManagedGroupState) -> EpochRotationResult:

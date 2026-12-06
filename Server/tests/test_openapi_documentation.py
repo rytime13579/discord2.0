@@ -60,6 +60,11 @@ def test_swagger_and_openapi_contract() -> None:
         ("/api/browser/devices/{device_id}", "patch"),
         ("/api/browser/accounts", "get"),
     }
+    group_access = {
+        ("/api/groups", "get"), ("/api/groups/{group_id}/device-joins", "get"),
+        ("/api/groups/{group_id}/device-joins", "post"), ("/api/groups/{group_id}/accounts/{account_id}", "delete"),
+        ("/api/browser/devices/{device_id}/group-approval", "put"),
+    }
     people = {
         ("/api/browser/discover", "get"): {"200", "401", "422"},
         ("/api/browser/friends", "get"): {"200", "401"},
@@ -87,7 +92,7 @@ def test_swagger_and_openapi_contract() -> None:
     paths = cast(dict[str, dict[str, Operation]], schema.json()["paths"])
     assert {(path, method) for path, item in paths.items() for method in item} == (
         set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public}
-        | browser | set(history) | set(pairing) | set(people)
+        | browser | set(history) | set(pairing) | set(people) | group_access
     )
     for path, statuses in public.items():
         op = paths[path]["post"]

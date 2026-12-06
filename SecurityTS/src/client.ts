@@ -76,7 +76,8 @@ function snapshotCommit(commit: SignedCommit): SignedCommit {
     confirmationTag: new Uint8Array(commit.confirmationTag),
     signature: new Uint8Array(commit.signature),
     proposals: commit.proposals.map((proposal) => ({
-      ...proposal, invitee: proposal.invitee instanceof PublicKeyPackage ? snapshotPackage(proposal.invitee) : proposal.invitee,
+      ...proposal, targetLeafIndex: Array.isArray(proposal.targetLeafIndex) ? [...proposal.targetLeafIndex] : proposal.targetLeafIndex,
+      invitee: proposal.invitee instanceof PublicKeyPackage ? snapshotPackage(proposal.invitee) : proposal.invitee,
     })),
     updatePath: {
       leafPublicKey: new Uint8Array(commit.updatePath.leafPublicKey),
@@ -137,7 +138,7 @@ export class ClientSecurity {
     return this.#groups.addMember(this.#user(), copyForMembership(group), snapshotPackage(package_), snapshotIdentity(expectedIdentity));
   }
 
-  async removeMember(group: ManagedGroupState, leafIndex: number): Promise<RemoveMemberResult> {
+  async removeMember(group: ManagedGroupState, leafIndex: number | readonly number[]): Promise<RemoveMemberResult> {
     return this.#groups.removeMember(this.#user(), copyForMembership(group), leafIndex);
   }
 

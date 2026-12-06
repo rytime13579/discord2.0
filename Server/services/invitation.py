@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement
 
-from ..models import BrowserAccount, BrowserDevice, ChatGroup, EpochMember, Friendship, GroupEpoch, GroupInvitation, KeyPackage, User
+from ..models import BrowserAccount, BrowserDevice, ChatGroup, EpochMember, Friendship, GroupAccountMember, GroupEpoch, GroupInvitation, KeyPackage, User
 from ..schemas.invitation_claim_response import InvitationClaimResponse
 from ..schemas.invitation_create_request import InvitationCreateRequest
 from ..schemas.invitation_decision_request import InvitationDecisionRequest
@@ -14,7 +14,8 @@ from ..schemas.invitation_response import InvitationDirection, InvitationRespons
 from ..schemas.public_key_package import PublicKeyPackagePayload, encode_binary
 from .delivery_retention import device_is_revoked, lock_revocation
 from .directory import verify_package
-from .groups import Conflict, Forbidden, current_epoch, may_complete_invitation
+from .group_access import device_allowed
+from .groups import Conflict, Forbidden, authorized_device, current_epoch, may_complete_invitation
 from .live_updates import account_topic, device_topic, notify, notify_group
 
 INVITATION_LIFETIME = timedelta(hours=24)
@@ -84,13 +85,15 @@ def is_member(db: Session, group_id: str, caller: str) -> bool:
 
 
 def require_inviter(db: Session, group: ChatGroup, caller: str) -> None:
-    if not is_member(db, group.group_id, caller):
+    if not authorized_device(db, group, caller) or not is_member(db, group.group_id, caller):
         raise Forbidden("An active group device is required to manage invitations")
     if group.policy != "equal-member" and group.founder_user_id != caller:
         raise Forbidden("Only the founder can manage invitations for this group")
 
 
 def friend_invitable_groups(db: Session, caller: str, accounts: list[UUID], now: datetime) -> dict[UUID, list[str]]:
+    if not device_allowed(db, caller):
+        return {}
     latest = select(GroupEpoch.group_id, func.max(GroupEpoch.epoch).label("epoch")).group_by(GroupEpoch.group_id).subquery()
     current_members = and_(EpochMember.group_id == latest.c.group_id, EpochMember.epoch == latest.c.epoch)
     groups = list(db.scalars(select(ChatGroup.group_id).join(latest, latest.c.group_id == ChatGroup.group_id)
@@ -99,9 +102,9 @@ def friend_invitable_groups(db: Session, caller: str, accounts: list[UUID], now:
                             .order_by(ChatGroup.group_name, ChatGroup.group_id)))
     if not groups or not accounts:
         return {}
-    members = db.execute(select(BrowserDevice.account_id, EpochMember.group_id).join(EpochMember, EpochMember.user_id == BrowserDevice.device_id)
-                         .join(latest, current_members).where(BrowserDevice.account_id.in_(accounts),
-                            BrowserDevice.revoked_at.is_(None), EpochMember.group_id.in_(groups))).tuples()
+    members = db.execute(select(GroupAccountMember.account_id, GroupAccountMember.group_id).where(
+        GroupAccountMember.account_id.in_(accounts), GroupAccountMember.group_id.in_(groups),
+    )).tuples()
     blocked: dict[UUID, set[str]] = {account: set() for account in accounts}
     for account, group in members:
         blocked[account].add(group)
@@ -152,14 +155,16 @@ def create(
             if friend_only:
                 if caller_account == invitee_account or db.get(Friendship, tuple(sorted((caller_account, invitee_account)))) is None:
                     raise Forbidden("Only accepted friends can be invited from Friends")
-                if db.scalar(select(EpochMember.user_id).join(BrowserDevice, BrowserDevice.device_id == EpochMember.user_id)
-                             .where(EpochMember.group_id == group_id, EpochMember.epoch == current_epoch(db, group_id),
-                                    BrowserDevice.account_id == invitee_account, BrowserDevice.revoked_at.is_(None)).limit(1)):
-                    raise Conflict("A device on this account already belongs to the group")
+            if db.get(GroupAccountMember, (group_id, invitee_account)) is not None:
+                raise Conflict("This account already belongs to the group")
             target = GroupInvitation.invitee_account_id == invitee_account
         else:
             if invitee is None or db.get(User, invitee) is None or device_is_revoked(db, invitee):
                 raise Unavailable("Group or invitee unavailable")
+            if group.policy == "equal-member":
+                device = db.get(BrowserDevice, invitee)
+                if device is not None and db.get(GroupAccountMember, (group_id, device.account_id)) is not None:
+                    raise Conflict("This account already belongs to the group")
             if is_member(db, group_id, invitee):
                 raise Conflict("Invitee device already belongs to the group")
             target = GroupInvitation.invitee_user_id == invitee
@@ -241,7 +246,7 @@ def list_for(
         account = account_for(db, caller)
         scope = visible_to(caller, account, direction)
         expire_matching(db, scope, datetime.now(UTC))
-        if account is not None and direction is None:
+        if account is not None and direction is None and device_allowed(db, caller):
             scope = or_(scope, enrollment_work(caller))
         query = select(GroupInvitation).where(scope)
         if status is not None:
@@ -329,6 +334,8 @@ def decide(
         scope = visible_to(caller, account_for(db, caller), "incoming")
         group = lock_group(db, invitation_id, scope)
         row = find_for_update(db, invitation_id, scope)
+        if not device_allowed(db, caller):
+            raise Forbidden("Group approval is required to decide an invitation")
         if not expire_locked(row, datetime.now(UTC)):
             previous = row.status
             if data.key_package is not None:
@@ -358,8 +365,8 @@ def claim(db: Session, invitation_id: UUID, caller: str) -> InvitationClaimRespo
             raise Unavailable("Invitation unavailable")
         now = datetime.now(UTC)
         if not expire_locked(row, now):
-            if row.invitee_user_id is not None and device_is_revoked(db, row.invitee_user_id):
-                raise Conflict("The accepting device has been revoked")
+            if row.invitee_user_id is not None and not device_allowed(db, row.invitee_user_id):
+                raise Conflict("The accepting device is no longer eligible")
             if row.status == "accepted":
                 row.status = "claimed"
                 row.claimed_at = now

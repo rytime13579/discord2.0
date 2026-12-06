@@ -111,7 +111,10 @@ def decode_commit(blob: bytes) -> SignedCommit:
     target = data.get("target")
     if action not in ("add", "remove", "rotate"):
         raise ValueError("Unsupported membership commit action.")
-    proposal = Proposal(group_id, epoch, sender, action, package, None if target is None else _index(target))
+    targets = tuple(_index(item) for item in _array(data.get("target"))) if isinstance(target, list) else (
+        None if target is None else _index(target)
+    )
+    proposal = Proposal(group_id, epoch, sender, action, package, targets)
     nodes: list[UpdatePathNode] = []
     for item in _array(data.get("nodes")):
         node = _object(item)

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { labelDevice, listDevices, revokeDevice } from "./chat/browserAuth";
+import { approveGroupDevice, BrowserAuthError, labelDevice, listDevices, revokeDevice } from "./chat/browserAuth";
 import type { BrowserDevice } from "./chat/browserAuth";
 
 function deviceName(device: BrowserDevice): string {
@@ -8,7 +8,9 @@ function deviceName(device: BrowserDevice): string {
   return device.browser_name ?? device.os_name ?? "Browser device";
 }
 
-export function Devices({ deviceId, sessionEnded }: { deviceId: string | null; sessionEnded: () => void }) {
+export function Devices({ deviceId, visible, sessionEnded }: {
+  deviceId: string | null; visible: boolean; sessionEnded: () => void;
+}) {
   const [devices, setDevices] = useState<BrowserDevice[]>();
   const [editing, setEditing] = useState<string>();
   const [busy, setBusy] = useState(true);
@@ -20,6 +22,7 @@ export function Devices({ deviceId, sessionEnded }: { deviceId: string | null; s
     try {
       await action();
     } catch (problem) {
+      if (problem instanceof BrowserAuthError && problem.status === 401) sessionEnded();
       setError(problem instanceof Error ? problem.message : "Could not load or update devices.");
     } finally {
       setBusy(false);
@@ -33,8 +36,11 @@ export function Devices({ deviceId, sessionEnded }: { deviceId: string | null; s
   }
 
   useEffect(() => {
-    void perform(load);
-  }, [deviceId]);
+    if (visible) void perform(load);
+  }, [deviceId, visible]);
+
+  const canApprove = deviceId !== null && devices?.some((row) =>
+    row.device_id === deviceId && row.group_approved && !row.revoked);
 
   function save(event: FormEvent<HTMLFormElement>, id: string) {
     event.preventDefault();
@@ -63,6 +69,9 @@ export function Devices({ deviceId, sessionEnded }: { deviceId: string | null; s
                 <strong>{deviceName(device)}</strong>
                 {device.device_id === deviceId && <span className="people-state">Current device</span>}
                 {device.revoked && <span className="people-state">Revoked</span>}
+                {!device.revoked && <span className="people-state">
+                  {device.group_approved ? "Approved for groups" : "Approval required"}
+                </span>}
                 {device.label && <div>{device.label}</div>}
                 <code>{device.device_id}</code>
               </div>
@@ -77,11 +86,17 @@ export function Devices({ deviceId, sessionEnded }: { deviceId: string | null; s
               ) : (
                 <div className="actions">
                   <button type="button" disabled={busy} onClick={() => setEditing(device.device_id)}>{device.label ? "Edit label" : "Add label"}</button>
-                  <button type="button" disabled={busy} onClick={() => void perform(async () => {
+                  {canApprove && !device.group_approved && (
+                    <button type="button" disabled={busy} onClick={() => void perform(async () => {
+                      const approved = await approveGroupDevice(deviceId, device.device_id);
+                      setDevices((rows) => rows?.map((row) => row.device_id === approved.device_id ? approved : row));
+                    })}>Approve for groups</button>
+                  )}
+                  {(canApprove || device.device_id === deviceId) && <button type="button" disabled={busy} onClick={() => void perform(async () => {
                     await revokeDevice(device.device_id);
                     if (device.device_id === deviceId) sessionEnded();
                     else await load();
-                  })}>Revoke</button>
+                  })}>Revoke</button>}
                 </div>
               ))}
             </li>

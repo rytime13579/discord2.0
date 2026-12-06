@@ -54,7 +54,7 @@ def _encode_body(
         raise ValueError("Proposal group, epoch, or sender differs from the Commit.")
 
     payload = _require_payload(proposal)
-    payload_fields: list[str | int]
+    payload_fields: list[str | int | tuple[int, ...]]
     if isinstance(payload, PublicKeyPackage):
         if invitee is not None and invitee != payload:
             raise ValueError("The invitee argument differs from the Add proposal.")

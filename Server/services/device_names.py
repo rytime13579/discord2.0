@@ -30,5 +30,6 @@ def record_device_names(device: BrowserDevice, user_agent: str) -> None:
 def device_view(device: BrowserDevice) -> BrowserDeviceView:
     return BrowserDeviceView(
         device_id=device.device_id, revoked=device.revoked_at is not None,
+        group_approved=device.group_approved and device.revoked_at is None,
         browser_name=device.browser_name, os_name=device.os_name, label=device.label,
     )

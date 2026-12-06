@@ -52,7 +52,7 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[datetime]]:
 def members(
     client: TestClient, engine: Engine, alice: ClientAccount, bob: ClientAccount, clock: list[datetime],
 ) -> RotationMembers:
-    account = browser_account(engine, *DEVICES)
+    accounts = {device: browser_account(engine, device) for device in DEVICES}
     one, two = alice.security(), bob.security()
     initial = one.create_group("demo", "Chat")
     assert register_equal(client, initial.ratchet_tree.get_leaf(0).public_key).status_code == 200
@@ -67,7 +67,7 @@ def members(
     with Session(engine) as db, db.begin():
         for device in reversed(DEVICES):
             session = BrowserSession(
-                session_id=uuid4(), account_id=account, device_id=device,
+                session_id=uuid4(), account_id=accounts[device], device_id=device,
                 token_digest=digest_api_token("rotation-test-" + device), expires_at=clock[0] + timedelta(minutes=5),
             )
             db.add(session)

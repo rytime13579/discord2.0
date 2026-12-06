@@ -13,6 +13,7 @@ export interface BrowserSession {
 export interface BrowserDevice {
   device_id: string;
   revoked: boolean;
+  group_approved: boolean;
   browser_name: string | null;
   os_name: string | null;
   label: string | null;
@@ -61,6 +62,26 @@ export function listDevices(): Promise<BrowserDevice[]> {
 
 export function labelDevice(deviceId: string, label: string): Promise<BrowserDevice> {
   return request("/api/browser/devices/" + encodeURIComponent(deviceId), "PATCH", { label });
+}
+
+export async function approveGroupDevice(currentDeviceId: string, target: string): Promise<BrowserDevice> {
+  const session = await getSession();
+  if (session.device_id !== currentDeviceId) throw new BrowserAuthError(401, "This browser session has changed.");
+  const { seed } = await updateLocalDevice(session.username, (current) => {
+    if (current.offer?.deviceId !== currentDeviceId) throw new Error("This device identity is unavailable.");
+    return current;
+  });
+  const encoder = new TextEncoder();
+  const label = encoder.encode("6200 browser group approval v1\0");
+  const challenge = unbase64(session.device_challenge);
+  const device = encoder.encode(target);
+  const proof = new Uint8Array(label.length + challenge.length + device.length);
+  proof.set(label);
+  proof.set(challenge, label.length);
+  proof.set(device, label.length + challenge.length);
+  return request("/api/browser/devices/" + encodeURIComponent(target) + "/group-approval", "PUT", {
+    proof_b64: base64(ed25519.sign(proof, seed)),
+  });
 }
 
 export function authenticate(mode: "signup" | "signin", username: string, password: string): Promise<BrowserSession> {

@@ -15,6 +15,9 @@ from Server.core.database import Base
 
 
 COLUMNS = {
+    "group_account_members": {"group_id": "TEXT", "account_id": "UUID"},
+    "device_join_requests": {"request_id": "UUID", "group_id": "TEXT", "account_id": "UUID",
+                             "device_id": "TEXT", "package_id": "TEXT", "status": "TEXT", "joined_epoch": "BIGINT"},
     "friend_requests": {"request_id": "UUID", "sender_id": "UUID", "recipient_id": "UUID",
                         "status": "TEXT", "created_at": "TIMESTAMP WITH TIME ZONE"},
     "friendships": {"account_low": "UUID", "account_high": "UUID"},
@@ -24,9 +27,10 @@ COLUMNS = {
     "history_backups": {"account_id": "UUID", "version": "BIGINT", "salt": "BYTEA", "ciphertext": "BYTEA"},
     "history_entries": {"account_id": "UUID", "message_id": "TEXT", "sequence": "BIGINT",
                         "key_version": "BIGINT", "ciphertext": "BYTEA"},
-    "browser_accounts": {"account_id": "UUID", "username": "TEXT", "password_salt": "BYTEA", "password_hash": "BYTEA"},
+    "browser_accounts": {"account_id": "UUID", "username": "TEXT", "password_salt": "BYTEA", "password_hash": "BYTEA",
+                         "group_bootstrap": "BOOLEAN"},
     "browser_devices": {"device_id": "TEXT", "account_id": "UUID", "signing_public_key": "BYTEA",
-                        "revoked_at": "TIMESTAMP WITH TIME ZONE", "browser_name": "TEXT", "os_name": "TEXT", "label": "TEXT"},
+                        "revoked_at": "TIMESTAMP WITH TIME ZONE", "group_approved": "BOOLEAN", "browser_name": "TEXT", "os_name": "TEXT", "label": "TEXT"},
     "browser_sessions": {"session_id": "UUID", "token_digest": "BYTEA", "account_id": "UUID",
                          "device_id": "TEXT", "expires_at": "TIMESTAMP WITH TIME ZONE"},
     "browser_live_connections": {"connection_id": "UUID", "device_id": "TEXT", "session_id": "UUID",
@@ -95,7 +99,7 @@ COLUMNS = {
     "membership_deliveries": {
         "delivery_id": "UUID", "group_id": "TEXT", "epoch": "BIGINT", "recipient_user_id": "TEXT",
         "kind": "TEXT", "payload": "BYTEA", "leaf_user_ids": "JSON", "invitation_id": "UUID",
-        "acknowledged": "BOOLEAN", "payload_digest": "BYTEA",
+        "acknowledged": "BOOLEAN", "payload_digest": "BYTEA", "device_join_request_id": "UUID",
     },
     "group_invitations": {
         "invitation_id": "UUID", "group_id": "TEXT", "inviter_user_id": "TEXT",
@@ -107,13 +111,14 @@ COLUMNS = {
 }
 
 NULLABLE = {
+    "device_join_requests": {"joined_epoch"},
     "group_epochs": {"transcript_hash", "committer_user_id", "previous_message_count"},
     "history_pairings": {"approver_session", "response_key", "ciphertext"},
     "browser_devices": {"revoked_at", "browser_name", "os_name", "label"},
     "browser_sessions": {"device_id"},
     "epoch_rotation_turns": {"connected_at"},
     "messages": {"payload_digest"},
-    "membership_deliveries": {"invitation_id", "payload_digest"},
+    "membership_deliveries": {"invitation_id", "payload_digest", "device_join_request_id"},
     "registration_challenges": {"consumed_at"},
     "group_invitations": {
         "package_id", "claimed_at", "joined_epoch", "invitee_user_id", "inviter_account_id", "invitee_account_id",
@@ -121,6 +126,8 @@ NULLABLE = {
 }
 
 PRIMARY_KEYS = {
+    "group_account_members": ("group_id", "account_id"),
+    "device_join_requests": ("request_id",),
     "friend_requests": ("request_id",),
     "friendships": ("account_low", "account_high"),
     "history_pairings": ("pairing_id",),
@@ -150,6 +157,13 @@ EPOCH_REFERENCE = (
 )
 
 FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
+    "group_account_members": {(("group_id", "chat_groups.group_id"),), (("account_id", "browser_accounts.account_id"),)},
+    "device_join_requests": {
+        (("group_id", "chat_groups.group_id"),), (("account_id", "browser_accounts.account_id"),),
+        (("package_id", "key_packages.package_id"),),
+        (("account_id", "browser_devices.account_id"), ("device_id", "browser_devices.device_id")),
+        (("group_id", "group_epochs.group_id"), ("joined_epoch", "group_epochs.epoch")),
+    },
     "friend_requests": {((column, "browser_accounts.account_id"),) for column in ("sender_id", "recipient_id")},
     "friendships": {((column, "browser_accounts.account_id"),) for column in ("account_low", "account_high")},
     "history_pairings": {(("account_id", "browser_accounts.account_id"),), (("requester_id", "browser_devices.device_id"),)},
@@ -193,6 +207,8 @@ FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
         EPOCH_REFERENCE,
         (("recipient_user_id", "users.user_id"),),
         (("invitation_id", "group_invitations.invitation_id"),),
+        (("device_join_request_id", "device_join_requests.request_id"), ("group_id", "device_join_requests.group_id"),
+         ("epoch", "device_join_requests.joined_epoch"), ("recipient_user_id", "device_join_requests.device_id")),
     },
     "group_invitations": {
         (("group_id", "chat_groups.group_id"),),
@@ -212,6 +228,8 @@ def test_all_models_use_shared_metadata() -> None:
     assert set(Base.metadata.tables) == set(COLUMNS)
 
     classes = (
+        models.GroupAccountMember,
+        models.DeviceJoinRequest,
         models.FriendRequest,
         models.Friendship,
         models.BrowserAccount,

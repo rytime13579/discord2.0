@@ -1987,10 +1987,116 @@ test("account groups wait for browser approval and a verified Welcome before ena
     await joining.getByRole("button", { name: "Unlock personal history" }).click();
     await expect(joining.getByRole("list", { name: "Saved messages" })).toContainText(older);
     await openGroup(joining, room);
-    await expect(joining.getByRole("list", { name: "Messages" })).not.toContainText(older);
+    await expect(joining.getByRole("list", { name: "Messages" })).toContainText(older);
+    expect((await joining.request.get(groupPath + "/epochs/1/messages")).status()).toBe(403);
   } finally {
     requestGate.release();
     await Promise.all([issuerContext.close(), approvedContext.close(), joiningContext.close()]);
+  }
+});
+
+test("a joined browser restores personal history into the open conversation", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(75_000);
+  const [ownerContext, joiningContext] = await Promise.all([
+    browser.newContext({ baseURL }),
+    browser.newContext({ baseURL }),
+  ]);
+  const restoreStarted = hold();
+  const allowRestore = hold();
+  const account = "conversation-history";
+  const room = "Recovered conversation";
+  const otherRoom = "Unjoined conversation";
+  const first = "First message from before enrollment";
+  const second = "Second message from before enrollment";
+  const unrelated = "Message from the other conversation";
+  const shared = "Message also received live";
+  const saved = (page: Page) => page.getByRole("list", { name: "Saved messages", exact: true });
+  const rows = (page: Page) => page.getByRole("list", { name: "Messages", exact: true }).locator("li p");
+
+  try {
+    const owner = await ownerContext.newPage();
+    const joining = await joiningContext.newPage();
+    await authenticate(owner, account, true);
+    await openSettings(owner, "Recover history");
+    await owner.getByLabel("History passphrase").fill("conversation test history passphrase");
+    await owner.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(owner.getByText("History key version 1")).toBeVisible();
+    await owner.getByRole("button", { name: "Show recovery secret" }).click();
+    const secret = await owner.getByLabel("Saved recovery secret").inputValue();
+
+    await createGroup(owner, room);
+    await expect(activeGroup(owner)).toHaveText(room);
+    await expect(owner.getByText("Epoch 0", { exact: true })).toBeVisible();
+    const groupId = await activeGroupId(owner);
+    const groupPath = "/api/groups/" + groupId;
+    await send(owner, first);
+    await expect(rows(owner)).toHaveText([first]);
+    await send(owner, second);
+    await expect(rows(owner)).toHaveText([first, second]);
+    await createGroup(owner, otherRoom);
+    await expect(activeGroup(owner)).toHaveText(otherRoom);
+    const otherPath = "/api/groups/" + await activeGroupId(owner);
+    await send(owner, unrelated);
+    await openSettings(owner, "Recover history");
+    for (const text of [first, second, unrelated]) {
+      await expect(saved(owner).getByText(text, { exact: true })).toBeVisible();
+    }
+
+    // Keep the other group awaiting enrollment while the normal join completes for this room.
+    await joiningContext.route("**" + otherPath + "/device-joins", (route) => route.fulfill({ status: 503 }));
+    const joiningId = await authenticate(joining, account);
+    await openGroup(joining, room);
+    await expect(joining.getByRole("region", { name: "Group participation" })).toHaveText(/Device approval required/);
+    await expect(joining.getByRole("textbox", { name: "Message" })).toHaveCount(0);
+    await approveBrowser(owner, joiningId);
+    await openGroup(owner, room);
+    await expect(joining.getByText("Epoch 1", { exact: true })).toBeVisible();
+    await expect(joining.getByRole("textbox", { name: "Message" })).toBeEnabled();
+    await expect(rows(joining)).toHaveCount(0);
+    expect((await joining.request.get(groupPath + "/epochs/0/messages")).status()).toBe(403);
+    expect((await joining.request.get(otherPath + "/roster")).status()).toBe(403);
+
+    await send(owner, shared);
+    await expect(rows(joining)).toHaveText([shared]);
+    await openSettings(owner, "Recover history");
+    await expect(saved(owner).getByText(shared, { exact: true })).toBeVisible();
+
+    await joiningContext.route("**/api/browser/history/" + account + "/entries?after=0", async (route) => {
+      restoreStarted.release();
+      await allowRestore.untilReleased;
+      await route.continue();
+    }, { times: 1 });
+    await openSettings(joining, "Recover history");
+    await joining.getByLabel("Recovery secret", { exact: true }).fill(secret);
+    await joining.getByRole("button", { name: "Restore with recovery secret" }).click();
+    await restoreStarted.untilReleased;
+    await openGroup(joining, room);
+    await expect(rows(joining)).toHaveText([shared]);
+    allowRestore.release();
+    await expect(rows(joining)).toHaveText([first, second, shared]);
+
+    const transcript = await joining.request.get(groupPath + "/messages");
+    expect(transcript.ok()).toBe(true);
+    expect(await transcript.json()).toMatchObject([{ transcript_index: 3, epoch: 1 }]);
+    expect((await joining.request.get(groupPath + "/epochs/0/messages")).status()).toBe(403);
+    expect((await joining.request.get(otherPath + "/roster")).status()).toBe(403);
+    const data = await storedRecord(joining, "group-chat-messages", "chat", joiningId);
+    expect(data).toMatchObject({
+      groups: [{ id: groupId, joinedEpoch: 1, outbox: null, history: [{ text: shared, epoch: 1, index: 3 }] }],
+    });
+
+    await openGroup(joining, otherRoom);
+    await expect(joining.getByRole("region", { name: "Group participation" })).toHaveText("Joining…");
+    await expect(joining.getByRole("list", { name: "Messages", exact: true })).toHaveCount(0);
+    await expect(joining.getByRole("textbox", { name: "Message" })).toHaveCount(0);
+    await openSettings(joining, "Recover history");
+    for (const text of [first, second, unrelated, shared]) {
+      await expect(saved(joining).getByText(text, { exact: true })).toBeVisible();
+    }
+  } finally {
+    allowRestore.release();
+    await Promise.all([ownerContext.close(), joiningContext.close()]);
   }
 });
 

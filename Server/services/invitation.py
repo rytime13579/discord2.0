@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, true, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement
@@ -14,8 +14,8 @@ from ..schemas.invitation_response import InvitationDirection, InvitationRespons
 from ..schemas.public_key_package import PublicKeyPackagePayload, encode_binary
 from .delivery_retention import device_is_revoked, lock_revocation
 from .directory import verify_package
-from .groups import Conflict, Forbidden, current_epoch
-from .live_updates import account_topic, device_topic, notify
+from .groups import Conflict, Forbidden, current_epoch, may_complete_invitation
+from .live_updates import account_topic, device_topic, notify, notify_group
 
 INVITATION_LIFETIME = timedelta(hours=24)
 CREATE_LIMIT = 20
@@ -54,10 +54,17 @@ def record(db: Session, row: GroupInvitation, group: ChatGroup) -> InvitationRes
     })
 
 
+def expires_before(now: datetime) -> ColumnElement[bool]:
+    return and_(GroupInvitation.expires_at <= now, or_(
+        GroupInvitation.status == "pending",
+        and_(GroupInvitation.status == "accepted", GroupInvitation.invitee_account_id.is_(None)),
+    ))
+
+
 def expire_matching(db: Session, scope: ColumnElement[bool], now: datetime) -> None:
     _ = db.execute(
         update(GroupInvitation)
-        .where(scope, GroupInvitation.status.in_(EXPIRABLE), GroupInvitation.expires_at <= now)
+        .where(scope, expires_before(now))
         .values(status="expired")
     )
 
@@ -104,12 +111,13 @@ def friend_invitable_groups(db: Session, caller: str, accounts: list[UUID], now:
     active = db.execute(
         select(GroupInvitation.invitee_account_id, GroupInvitation.group_id)
         .join(latest, latest.c.group_id == GroupInvitation.group_id)
-        .join(EpochMember, current_members & (EpochMember.user_id == GroupInvitation.inviter_user_id))
+        .outerjoin(EpochMember, current_members & (EpochMember.user_id == GroupInvitation.inviter_user_id))
         .join(issuer, issuer.device_id == GroupInvitation.inviter_user_id)
         .outerjoin(invitee, invitee.device_id == GroupInvitation.invitee_user_id)
         .where(GroupInvitation.invitee_account_id.in_(accounts), GroupInvitation.group_id.in_(groups),
-               GroupInvitation.status.in_(ACTIVE), or_(GroupInvitation.expires_at > now, GroupInvitation.status == "claimed"),
-               issuer.revoked_at.is_(None), invitee.revoked_at.is_(None))
+               GroupInvitation.status.in_(ACTIVE), ~expires_before(now), invitee.revoked_at.is_(None),
+               or_(GroupInvitation.status != "pending",
+                   and_(issuer.revoked_at.is_(None), EpochMember.user_id.is_not(None))))
     ).tuples()
     for account, group in active:
         if account is not None:
@@ -168,7 +176,8 @@ def create(
             select(GroupInvitation).where(scope, GroupInvitation.status.in_(ACTIVE))
         )
         if existing is not None and group.policy == "equal-member" and (
-            device_is_revoked(db, existing.inviter_user_id) or not is_member(db, group_id, existing.inviter_user_id)
+            ((existing.status == "pending" or existing.invitee_account_id is None)
+             and (device_is_revoked(db, existing.inviter_user_id) or not is_member(db, group_id, existing.inviter_user_id)))
             or (existing.invitee_user_id is not None and device_is_revoked(db, existing.invitee_user_id))
         ):
             existing.status = "expired"
@@ -213,12 +222,27 @@ def visible_to(caller: str, account: UUID | None, direction: InvitationDirection
     return or_(incoming, outgoing)
 
 
+def enrollment_work(caller: str) -> ColumnElement[bool]:
+    latest = select(func.max(GroupEpoch.epoch)).where(
+        GroupEpoch.group_id == GroupInvitation.group_id,
+    ).correlate(GroupInvitation).scalar_subquery()
+    membership = select(EpochMember.user_id).where(
+        EpochMember.group_id == GroupInvitation.group_id, EpochMember.epoch == latest,
+        EpochMember.user_id == caller,
+    ).exists()
+    return and_(GroupInvitation.invitee_account_id.is_not(None),
+                GroupInvitation.status.in_(("accepted", "claimed")), membership)
+
+
 def list_for(
     db: Session, caller: str, direction: InvitationDirection | None, status: InvitationStatus | None,
 ) -> list[InvitationResponse]:
     with db.begin():
-        scope = visible_to(caller, account_for(db, caller), direction)
+        account = account_for(db, caller)
+        scope = visible_to(caller, account, direction)
         expire_matching(db, scope, datetime.now(UTC))
+        if account is not None and direction is None:
+            scope = or_(scope, enrollment_work(caller))
         query = select(GroupInvitation).where(scope)
         if status is not None:
             query = query.where(GroupInvitation.status == status)
@@ -245,7 +269,8 @@ def lock_group(db: Session, invitation_id: UUID, scope: ColumnElement[bool]) -> 
 
 
 def expire_locked(row: GroupInvitation, now: datetime) -> bool:
-    if row.status in EXPIRABLE and as_utc(row.expires_at) <= now:
+    expirable = row.status == "pending" or (row.status == "accepted" and row.invitee_account_id is None)
+    if expirable and as_utc(row.expires_at) <= now:
         row.status = "expired"
     return row.status == "expired"
 
@@ -254,7 +279,13 @@ def get(db: Session, invitation_id: UUID, caller: str) -> InvitationResponse:
     with db.begin():
         row = find_for_update(db, invitation_id, visible_to(caller, account_for(db, caller)))
         _ = expire_locked(row, datetime.now(UTC))
-        return record(db, row, db.get_one(ChatGroup, row.group_id))
+        details = record(db, row, db.get_one(ChatGroup, row.group_id))
+        if row.invitee_user_id == caller and row.joined_epoch is not None and row.invitee_account_id is not None:
+            committer = db.get_one(GroupEpoch, (row.group_id, row.joined_epoch)).committer_user_id
+            if committer is not None:
+                details.committer_user_id = committer
+                details.committer_signing_public_key_b64 = encode_binary(db.get_one(User, committer).signing_public_key)
+        return details
 
 
 def package_for(db: Session, package_id: str | None) -> PublicKeyPackagePayload:
@@ -308,6 +339,8 @@ def decide(
                 raise Conflict("Invitation already has a different decision")
             if row.status != previous:
                 notify_parties(db, row)
+                if row.status == "accepted" and row.invitee_account_id is not None:
+                    notify_group(db, group.group_id, current_epoch(db, group.group_id))
             return record(db, row, group)
 
     raise Conflict("Invitation expired")
@@ -316,10 +349,13 @@ def decide(
 def claim(db: Session, invitation_id: UUID, caller: str) -> InvitationClaimResponse:
     with db.begin():
         _ = account_for(db, caller)
-        scope = GroupInvitation.inviter_user_id == caller
-        group = lock_group(db, invitation_id, scope)
+        group = lock_group(db, invitation_id, true())
+        row = find_for_update(db, invitation_id, true())
+        if not may_complete_invitation(db, group, row, caller):
+            raise Unavailable("Invitation unavailable")
         require_inviter(db, group, caller)
-        row = find_for_update(db, invitation_id, scope)
+        if row.inviter_user_id != caller and row.status not in ("accepted", "claimed", "completed"):
+            raise Unavailable("Invitation unavailable")
         now = datetime.now(UTC)
         if not expire_locked(row, now):
             if row.invitee_user_id is not None and device_is_revoked(db, row.invitee_user_id):
@@ -333,6 +369,7 @@ def claim(db: Session, invitation_id: UUID, caller: str) -> InvitationClaimRespo
             return InvitationClaimResponse(
                 invitation_id=row.invitation_id, key_package=package_for(db, row.package_id),
                 invitee_user_id=row.invitee_user_id if row.invitee_account_id is not None else None,
+                completed=True if row.invitee_account_id is not None and row.status == "completed" else None,
             )
 
     raise Conflict("Invitation expired")

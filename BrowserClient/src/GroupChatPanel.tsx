@@ -1,21 +1,40 @@
-import { useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { FormEvent, ReactNode } from "react";
 import { GroupChat, GroupEpochPending } from "./chat/groupChat";
 import type { ChatView, Invitation } from "./chat/groupChat";
 import { BrowserAuthError } from "./chat/browserAuth";
 import type { BrowserSession } from "./chat/browserAuth";
+import type { Person } from "./chat/people";
+import { CreateGroupDialog } from "./CreateGroupDialog";
+import { GroupMembers } from "./GroupMembers";
 import { HistoryRestore } from "./HistoryRestore";
+import { Settings } from "./Settings";
 import { connectLiveUpdates } from "./chat/liveUpdates";
-import { People } from "./People";
+import { getInvitationInbox, People, useRelationships } from "./People";
 
-export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSession; sessionEnded: () => void }) {
+type WorkspacePage = "Friends" | "Inbox" | "Settings" | "Chat";
+
+export function GroupChatPanel({ session, sessionEnded, accountError, children }: {
+  session: BrowserSession;
+  sessionEnded: () => void;
+  accountError: string;
+  children: ReactNode;
+}) {
   const [chat, setChat] = useState<GroupChat>();
   const [view, setView] = useState<ChatView>({ groups: [], invitations: [] });
   const [selected, select] = useState("");
+  const [destination, navigate] = useState<WorkspacePage>();
+  const [inviteFailures, setInviteFailures] = useState(new Map<string, { friend: Person; message: string }[]>());
+  const thread = useRef<HTMLDivElement>(null);
+  const followThread = useRef(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | GroupEpochPending>("");
   const [peopleUpdate, setPeopleUpdate] = useState(0);
   const actionRunning = useRef(false);
+  const relationships = useRelationships(peopleUpdate);
+  const invitations = getInvitationInbox(session, view);
+  const inboxCount = (relationships.data?.inbox.incoming.length ?? 0)
+    + invitations.incoming.filter(({ canDecide }) => canDecide).length;
   const { username, device_id: deviceId, device_challenge: challenge } = session;
 
   useEffect(() => {
@@ -55,7 +74,7 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
   }, [chat, deviceId, challenge, sessionEnded]);
 
   useEffect(() => {
-    const retryAt = view.rotationRetryAt;
+    const retryAt = view.retryAt;
     if (!chat || retryAt === undefined) return;
     let mounted = true;
     const timer = window.setTimeout(() => {
@@ -69,7 +88,18 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
       mounted = false;
       window.clearTimeout(timer);
     };
-  }, [chat, view.rotationRetryAt, sessionEnded]);
+  }, [chat, view.retryAt, sessionEnded]);
+
+  const joinedGroupId = view.joinedGroupId;
+  const joinedGroupActive = view.groups.some((group) => group.id === joinedGroupId && group.epoch !== null);
+  useEffect(() => {
+    if (!chat || !joinedGroupId) return;
+    if (joinedGroupActive) {
+      select(joinedGroupId);
+      navigate("Chat");
+    }
+    void chat.acknowledgeOpenedGroup(joinedGroupId).catch(() => {});
+  }, [chat, joinedGroupId, joinedGroupActive]);
 
   async function perform(action: (service: GroupChat) => Promise<void>, report?: (message: string) => void) {
     if (!chat || actionRunning.current) return false;
@@ -114,114 +144,221 @@ export function GroupChatPanel({ session, sessionEnded }: { session: BrowserSess
   }
 
   const group = view.groups.find((item) => item.id === selected) ?? view.groups[0];
+  const page = destination ?? (group ? "Chat" : "Friends");
+  const groupId = group?.id;
+  const history = group?.history;
+  const failedInvitations = groupId ? inviteFailures.get(groupId)?.filter(({ friend }) =>
+    !view.invitations.some((item) => item.group_id === groupId && item.inviter_user_id === deviceId
+      && item.invitee_account_id === friend.account_id)) : undefined;
+
+  useLayoutEffect(() => {
+    followThread.current = true;
+  }, [groupId]);
+
+  useLayoutEffect(() => {
+    const list = thread.current;
+    if (page === "Chat" && list && followThread.current) list.scrollTop = list.scrollHeight;
+  }, [groupId, history, page]);
+
+  async function inviteGroupFriends(service: GroupChat, id: string, invitees: Person[]) {
+    const failures: { friend: Person; message: string }[] = [];
+    for (const friend of invitees) {
+      try {
+        await service.inviteFriend(id, friend.account_id);
+      } catch (problem) {
+        if (problem instanceof BrowserAuthError && problem.status === 401) throw problem;
+        failures.push({ friend, message: problem instanceof Error ? problem.message : "Could not send invitation." });
+      }
+    }
+    setInviteFailures((current) => {
+      const next = new Map(current);
+      if (failures.length) next.set(id, failures);
+      else next.delete(id);
+      return next;
+    });
+  }
+
+  function createGroup(name: string, id: string, invitees: Person[], report: (message: string) => void) {
+    return perform(async (service) => {
+      const created = await service.create(name, id);
+      select(created);
+      navigate("Chat");
+      if (invitees.length) await inviteGroupFriends(service, created, invitees);
+    }, report);
+  }
+
   const actionError = error instanceof GroupEpochPending
     ? (group?.id === error.groupId && group.epoch === error.epoch ? error.message : "")
     : error;
   const chatError = actionError || view.chatError;
   return (
-    <>
-    <People session={session} sessionEnded={sessionEnded} view={view} update={peopleUpdate} chatBusy={!chat || busy}
-      invite={(groupId, accountId, report) => perform((service) => service.inviteFriend(groupId, accountId), report)}
-      actOnInvitation={(action: "accept" | "decline" | "enroll", invitation: Invitation, report) =>
-        perform((service) => service[action](invitation), report)} />
-    <section aria-label="Chat">
-      <h2>Groups</h2>
-      {chatError && <p role="alert">{chatError}</p>}
-      <fieldset disabled={!chat || busy}>
-        <button onClick={() => void perform(async () => {})}>Sync chat</button>
-        <section aria-label="Personal history">
-          <h3>Personal history</h3>
-          {view.personalHistory ? (
-            <>
-              <p>History key version {view.personalHistory.version}</p>
-              {view.personalHistory.error && <p role="alert">{view.personalHistory.error}</p>}
-              <button onClick={() => void perform((service) => service.rotateHistory())}>Rotate history key</button>
-              <ol aria-label="Saved messages">
-                {view.personalHistory.messages.map((message) => (
-                  <li key={message.group + "/" + message.id}>
-                    <strong>{message.title}</strong>{" "}<span>{message.text}</span>
-                  </li>
-                ))}
-              </ol>
-            </>
-          ) : (
-            <form onSubmit={(event) => {
-              event.preventDefault();
-              const form = event.currentTarget;
-              const passphrase = String(new FormData(form).get("history-passphrase"));
-              form.reset();
-              void perform((service) => service.unlockHistory(passphrase));
-            }}>
-              <label>History passphrase <input name="history-passphrase" type="password" minLength={12} required autoComplete="off" /></label>
-              <button>Unlock personal history</button>
-            </form>
-          )}
-          {chat && <HistoryRestore key={view.personalHistory ? "unlocked" : "locked"} account={username}
-            unlocked={Boolean(view.personalHistory)}
-            restore={async (secret) => {
-              await chat.recoverHistory(secret);
-              setView(await chat.sync());
-            }}
-            recoverySecret={() => chat.historyRecoverySecret()} />}
+    <div className="workspace-layout" data-page={page}>
+      <aside className="workspace-sidebar" aria-label="Workspace sidebar">
+        <div className="workspace-brand"><span aria-hidden="true">G</span> Group Chat</div>
+        <nav aria-label="Workspace">
+          {(["Friends", "Inbox"] as const).map((item) => (
+            <button key={item} type="button" aria-current={page === item ? "page" : undefined}
+              aria-description={item === "Inbox" && inboxCount > 0 ? inboxCount + " awaiting your response" : undefined}
+              onClick={() => navigate(item)}>
+              {item}
+              {item === "Inbox" && inboxCount > 0 && (
+                <span className="inbox-count" aria-hidden="true">{inboxCount}</span>
+              )}
+            </button>
+          ))}
+        </nav>
+        <section className="group-sidebar">
+          <div className="group-heading">
+            <h2>Groups</h2>
+            <CreateGroupDialog friends={relationships.data?.friends} busy={!chat || busy} create={createGroup} />
+          </div>
+          <nav aria-label="Groups">
+            {view.groups.map((item) => (
+              <button key={item.id} type="button" value={item.id}
+                aria-current={page === "Chat" && groupId === item.id ? "page" : undefined}
+                onClick={() => {
+                  select(item.id);
+                  navigate("Chat");
+                }}>{item.name}</button>
+            ))}
+          </nav>
         </section>
-        <form onSubmit={(event) => submit(event, "group", (service, name) => service.create(name))}>
-          <label>Group name <input name="group" required /></label>
-          <button>Create group</button>
-        </form>
-        {view.invitations.some((item) => ["pending", "accepted", "claimed"].includes(item.status)) && (
-          <p><a href="#friend-inbox">Group invitations in Inbox</a></p>
-        )}
-        {view.groups.length > 0 && (
-          <label>Group <select aria-label="Group" value={group?.id ?? ""} onChange={(event) => select(event.target.value)}>
-            {view.groups.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select></label>
-        )}
-        {group && (
-          <>
-            <h3>{group.name}</h3>
-            <p>{group.epoch === null ? "Membership ended" : "Epoch " + group.epoch}</p>
-            <ol aria-label="Messages">
-              {group.history.map((entry) => (
-                <li key={entry.id}><strong>{entry.sender === session.device_id ? "You" : entry.sender}</strong>{" "}
-                  <span>{entry.text}</span>{entry.failed ? " (not sent)" : entry.index === null ? " (pending)" : ""}
-                  {entry.failed && group.epoch !== null && group.epoch > entry.epoch && (
-                    <button type="button" onClick={() => void perform((service) => service.recoverSend(group.id, entry.id))}>
-                      Recover send
-                    </button>
-                  )}
-                </li>
-              ))}
-            </ol>
-            {group.epoch !== null && (
-              <form onSubmit={(event) => submit(event, "message", (service, value) => service.send(group.id, value))}>
-                <label>Message <input name="message" required /></label>
-                <button>Send</button>
-              </form>
-            )}
-            {group.canManage && (
-              <>
-                <form onSubmit={(event) => submit(event, "target", (service, value) => service.invite(group.id, value, group.policy))}>
-                  {group.policy === "equal-member" ? (
-                    <label>Account to invite <select name="target" required defaultValue="">
-                      <option value="" disabled>Select an account</option>
-                      {view.accounts?.map((account) => <option key={account.account_id} value={account.account_id}>{account.username}</option>)}
-                    </select></label>
-                  ) : <label>Device ID <input name="target" required /></label>}
-                  <button>{group.policy === "equal-member" ? "Invite account" : "Invite device"}</button>
+        <footer className="workspace-profile" aria-label="Profile">
+          <span className="workspace-avatar" aria-hidden="true">{username.slice(0, 2).toUpperCase()}</span>
+          <strong>{username}</strong>
+          <button className="settings-button" type="button" aria-label="Settings" title="Settings"
+            aria-current={page === "Settings" ? "page" : undefined} onClick={() => navigate("Settings")}>
+            <span aria-hidden="true">⚙</span>
+          </button>
+        </footer>
+      </aside>
+      <div className="workspace">
+        <header className="workspace-header">
+          <h1>{page === "Chat" ? group?.name : page}</h1>
+          <button type="button" disabled={!chat || busy} onClick={() => void perform(async () => {})}>Sync chat</button>
+        </header>
+        <main className="workspace-content">
+          {accountError && <p className="workspace-alert" role="alert">{accountError}</p>}
+          {chatError && <p className="workspace-alert" role="alert">{chatError}</p>}
+          <People page={page === "Friends" || page === "Inbox" ? page : undefined}
+            openInbox={() => navigate("Inbox")} groups={view.groups} relationships={relationships}
+            invitations={invitations} chatBusy={!chat || busy}
+            invite={(id, accountId, report) => perform((service) => service.inviteFriend(id, accountId), report)}
+            actOnInvitation={(action: "accept" | "decline" | "enroll", invitation: Invitation, report) =>
+              perform((service) => service[action](invitation), report)} />
+          <Settings visible={page === "Settings"} deviceId={deviceId} sessionEnded={sessionEnded} account={children}>
+            <fieldset disabled={!chat || busy}>
+              <section className="people-panel" aria-label="Personal history">
+                <h2>Personal history</h2>
+                {view.personalHistory ? (
+                  <>
+                    <p>History key version {view.personalHistory.version}</p>
+                    {view.personalHistory.error && <p role="alert">{view.personalHistory.error}</p>}
+                    <button onClick={() => void perform((service) => service.rotateHistory())}>Rotate history key</button>
+                    <ol aria-label="Saved messages">
+                      {view.personalHistory.messages.map((message) => (
+                        <li key={message.group + "/" + message.id}>
+                          <strong>{message.title}</strong>{" "}<span>{message.text}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  </>
+                ) : (
+                  <form onSubmit={(event) => {
+                    event.preventDefault();
+                    const form = event.currentTarget;
+                    const passphrase = String(new FormData(form).get("history-passphrase"));
+                    form.reset();
+                    void perform((service) => service.unlockHistory(passphrase));
+                  }}>
+                    <label>History passphrase <input name="history-passphrase" type="password" minLength={12} required autoComplete="off" /></label>
+                    <button>Unlock personal history</button>
+                  </form>
+                )}
+              </section>
+              {chat && <HistoryRestore key={view.personalHistory ? "unlocked" : "locked"} account={username}
+                unlocked={Boolean(view.personalHistory)}
+                restore={async (secret) => {
+                  await chat.recoverHistory(secret);
+                  setView(await chat.sync());
+                }}
+                recoverySecret={() => chat.historyRecoverySecret()} />}
+            </fieldset>
+          </Settings>
+          {group && (
+            <div className="chat-layout" hidden={page !== "Chat"}>
+              <section key={group.id} className="conversation" aria-label="Conversation">
+                <p className="chat-epoch">{group.epoch === null ? "Membership ended" : "Epoch " + group.epoch}</p>
+                <div className="thread" ref={thread} tabIndex={0} onScroll={(event) => {
+                  const list = event.currentTarget;
+                  followThread.current = list.scrollHeight - list.scrollTop - list.clientHeight < 24;
+                }}>
+                  {group.history.length === 0 && <p>No messages yet.</p>}
+                  <ol aria-label="Messages" aria-live="polite">
+                    {group.history.map((entry) => (
+                      <li key={entry.id}>
+                        <strong>{entry.sender === deviceId ? "You" : entry.sender}</strong>
+                        <p><span>{entry.text}</span>{entry.failed ? " (not sent)" : entry.index === null ? " (pending)" : ""}</p>
+                        {entry.failed && group.epoch !== null && group.epoch > entry.epoch && (
+                          <button type="button" disabled={busy} onClick={() => void perform((service) => service.recoverSend(group.id, entry.id))}>
+                            Recover send
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+                <form className="composer" onSubmit={(event) => {
+                  if (group.epoch === null) {
+                    event.preventDefault();
+                    return;
+                  }
+                  submit(event, "message", (service, value) => service.send(group.id, value));
+                }}>
+                  <input aria-label="Message" name="message" placeholder="Write a message" required
+                    disabled={!chat || busy || group.epoch === null} />
+                  <button className="primary" disabled={!chat || busy || group.epoch === null}>Send</button>
                 </form>
-                <ul aria-label="Group devices">
-                  {group.members.filter((id) => id !== session.device_id).map((id) => (
-                    <li key={id}>{id}{" "}
-                      <button onClick={() => void perform((service) => service.remove(group.id, id))}>Remove device</button>
-                    </li>
-                  ))}
-                </ul>
-              </>
-            )}
-          </>
-        )}
-      </fieldset>
-    </section>
-    </>
+              </section>
+              <section className="member-panel" aria-labelledby="members-heading">
+                <div className="member-heading">
+                  <h2 id="members-heading">Members</h2>
+                  <span className="people-state">{group.epoch === null ? 0 : group.members.length}</span>
+                </div>
+                <GroupMembers key={"members-" + group.id} group={group} session={session} active={page === "Chat"}
+                  update={peopleUpdate} busy={busy}
+                  remove={(id) => void perform((service) => service.remove(group.id, id))} />
+                {failedInvitations && failedInvitations.length > 0 && (
+                  <section className="invite-failures" aria-labelledby="invite-failures-title">
+                    <h3 id="invite-failures-title">Invitations to retry</h3>
+                    <ul className="people-list">
+                      {failedInvitations.map(({ friend, message }) => (
+                        <li key={friend.account_id}><strong>@{friend.username}</strong><span>{message}</span></li>
+                      ))}
+                    </ul>
+                    <button type="button" disabled={busy || !group.canManage} onClick={() => void perform((service) =>
+                      inviteGroupFriends(service, group.id, failedInvitations.map(({ friend }) => friend)))}>
+                      Retry invitations
+                    </button>
+                  </section>
+                )}
+                {group.canManage && (
+                  <form key={group.id} className="member-invite" onSubmit={(event) =>
+                    submit(event, "target", (service, value) => service.invite(group.id, value, group.policy))}>
+                    {group.policy === "equal-member" ? (
+                      <label>Account to invite <select name="target" required defaultValue="" disabled={busy}>
+                        <option value="" disabled>Select an account</option>
+                        {view.accounts?.map((account) => <option key={account.account_id} value={account.account_id}>{account.username}</option>)}
+                      </select></label>
+                    ) : <label>Device ID <input name="target" required disabled={busy} /></label>}
+                    <button disabled={busy}>{group.policy === "equal-member" ? "Invite account" : "Invite device"}</button>
+                  </form>
+                )}
+              </section>
+            </div>
+          )}
+        </main>
+      </div>
+    </div>
   );
 }

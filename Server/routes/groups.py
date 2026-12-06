@@ -2,12 +2,13 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path
+from fastapi import APIRouter, Depends, HTTPException, Path, Response
 from sqlalchemy.orm import Session
 
 from Server.core.dependencies import CurrentIdentity, get_current_identity, get_db
 from ..schemas.epoch_roster_update import EpochRosterResponse, EpochRosterUpdate
 from ..schemas.group_registration import GroupRegistration, GroupResponse
+from ..schemas.group_roster import GroupRoster
 from ..schemas.rotation_turn import RotationReadiness, RotationTurn
 from ..services import groups
 
@@ -52,6 +53,16 @@ def register(
     """Create an equal-member group using the caller's device identity and genesis leaf key."""
     with group_errors():
         return groups.register(db, group_id, caller.user_id, data)
+
+
+@router.get("/{group_id}/roster", summary="Read the current group's device roster",
+            responses={403: {"description": "Current group membership is required"},
+                       404: {"description": "Unknown group"}})
+def roster(group_id: GroupId, caller: Caller, db: Database, response: Response) -> GroupRoster:
+    with group_errors():
+        result = groups.current_roster(db, group_id, caller.user_id)
+    response.headers["Cache-Control"] = "no-store"
+    return result
 
 
 @router.post("/{group_id}/epochs/{epoch}/rotation", summary="Request a rotation turn after applying the full epoch",

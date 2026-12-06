@@ -66,6 +66,7 @@ interface Group {
   roster: Roster;
   state: ReturnType<typeof snapshot> | null;
   registered: boolean;
+  joinedEpoch?: number;
   history: History[];
   outbox: { id: string; packet: Packet } | null;
   publication: Publication | null;
@@ -83,11 +84,15 @@ export interface Invitation {
   inviter_signing_public_key_b64?: string;
   policy?: GroupPolicy;
   status: "pending" | "accepted" | "claimed" | "completed" | "expired" | "declined";
+  joined_epoch?: number;
+  committer_user_id?: string;
+  committer_signing_public_key_b64?: string;
 }
 interface ChatData {
   groups: Group[];
   applied: string[];
   pendingAcks?: Set<string>;
+  joinedGroupId?: string;
   offers: Map<string, {
     public: ReturnType<typeof encodePackage>;
     init: Uint8Array;
@@ -96,12 +101,13 @@ interface ChatData {
   }>;
 }
 export interface ChatView {
-  groups: { id: string; name: string; epoch: number | null; members: string[]; canManage: boolean;
+  groups: { id: string; name: string; epoch: number | null; members: string[]; canManage: boolean; joinedEpoch?: number;
     policy: GroupPolicy | undefined; history: History[] }[];
   invitations: Invitation[];
   accounts?: { account_id: string; username: string }[];
   chatError?: string;
-  rotationRetryAt?: number;
+  retryAt?: number;
+  joinedGroupId?: string;
   personalHistory?: { version: number; messages: readonly PersonalMessage[]; error: string };
 }
 
@@ -166,6 +172,7 @@ export class GroupChat {
   private accounts: ChatView["accounts"];
   private activeSync: Promise<ChatView> | undefined;
   private syncAgain = false;
+  private enrollmentRetryAt: number | undefined;
   private rotationRetries = new Map<string, number>();
 
   private constructor(
@@ -210,14 +217,19 @@ export class GroupChat {
     return withChatStore(this.deviceId, initial, use);
   }
 
-  async create(name: string): Promise<void> {
-    await this.run(async (data, save) => {
-      const id = crypto.randomUUID();
-      const state = this.security.createGroup(id, name);
-      const group = newGroup(id, name, state, [this.deviceId], false);
-      data.groups.push(group);
-      await save();
+  async create(name: string, id: string = crypto.randomUUID()): Promise<string> {
+    return this.run(async (data, save) => {
+      let group = data.groups.find((entry) => entry.id === id);
+      if (group) {
+        if (group.name !== name) throw new Error("The saved group has a different name.");
+      } else {
+        const state = this.security.createGroup(id, name);
+        group = newGroup(id, name, state, [this.deviceId], false);
+        data.groups.push(group);
+        await save();
+      }
       await this.register(group, save);
+      return group.id;
     });
   }
 
@@ -255,18 +267,53 @@ export class GroupChat {
   }
 
   async enroll(invitation: Invitation): Promise<void> {
-    await this.run(async (data, save) => {
-      const { group, state } = await this.prepareTransition(data, invitation.group_id, save);
-      const claim = await request<{ key_package: ReturnType<typeof encodePackage>; invitee_user_id?: string }>(
-        invites + "/" + invitation.invitation_id + "/claim", "POST",
-      );
-      const device = claim.invitee_user_id ?? invitation.invitee_user_id;
-      if (!device || (invitation.invitee_user_id && device !== invitation.invitee_user_id)) {
-        throw new Error("The claimed package does not match the accepting device.");
+    await this.run(async (data, save) => { await this.enrollInvitation(data, save, invitation); });
+  }
+
+  private async enrollInvitation(data: ChatData, save: Save, invitation: Invitation): Promise<boolean> {
+    const { group, state } = await this.prepareTransition(data, invitation.group_id, save);
+    if (invitation.invitee_user_id && group.roster.includes(invitation.invitee_user_id)) return false;
+    const claim = await request<{
+      key_package: ReturnType<typeof encodePackage>; invitee_user_id?: string; completed?: boolean;
+    }>(invites + "/" + invitation.invitation_id + "/claim", "POST", undefined, AbortSignal.timeout(rotationRequestTimeout));
+    if (claim.completed) return false;
+    const device = claim.invitee_user_id ?? invitation.invitee_user_id;
+    if (!device || (invitation.invitee_user_id && device !== invitation.invitee_user_id)) {
+      throw new Error("The claimed package does not match the accepting device.");
+    }
+    const result = await this.security.addMember(state, decodePackage(claim.key_package), await this.identity(device));
+    await this.stage(group, result.state, result.commit, [...group.roster, device], save,
+      { id: invitation.invitation_id, recipient: device, welcome: result.welcome });
+    return true;
+  }
+
+  private async completeAccountInvitations(data: ChatData, save: Save): Promise<void> {
+    this.enrollmentRetryAt = undefined;
+    for (const invitation of this.invitations) {
+      if (invitation.policy !== "equal-member" || !invitation.invitee_account_id || !invitation.invitee_user_id
+          || (invitation.status !== "accepted" && invitation.status !== "claimed")) continue;
+      const group = data.groups.find(({ id }) => id === invitation.group_id);
+      if (!group || !this.canManage(group) || group.roster.includes(invitation.invitee_user_id)) continue;
+      try {
+        if (await this.enrollInvitation(data, save, invitation)) this.syncAgain = true;
+        else this.enrollmentRetryAt = performance.now() + 1_000;
+      } catch (error) {
+        if (error instanceof GroupEpochPending || equalEpochConflict(error) || transientRequestFailure(error)) {
+          this.enrollmentRetryAt = performance.now() + 1_000;
+          return;
+        }
+        // The invitation or this device's eligibility can change while claiming.
+        if (!(error instanceof BrowserAuthError && [403, 404, 409].includes(error.status))) throw error;
       }
-      const result = await this.security.addMember(state, decodePackage(claim.key_package), await this.identity(device));
-      await this.stage(group, result.state, result.commit, [...group.roster, device], save,
-        { id: invitation.invitation_id, recipient: device, welcome: result.welcome });
+    }
+  }
+
+  async acknowledgeOpenedGroup(id: string): Promise<void> {
+    await this.run(async (data, save) => {
+      if (data.joinedGroupId === id) {
+        delete data.joinedGroupId;
+        await save();
+      }
     });
   }
 
@@ -342,9 +389,13 @@ export class GroupChat {
   private syncOnce(): Promise<ChatView> {
     return this.run(async (data, save) => {
       let chatError = "";
+      let refreshingInvitations = false;
       try {
         await this.syncData(data, save);
+        refreshingInvitations = true;
         this.invitations = await request<Invitation[]>(invites);
+        refreshingInvitations = false;
+        await this.completeAccountInvitations(data, save);
         if (data.groups.some((group) => group.state?.policy === "equal-member")) {
           this.accounts = await request<ChatView["accounts"]>("/api/browser/accounts");
         }
@@ -352,8 +403,13 @@ export class GroupChat {
         if (error instanceof BrowserAuthError && error.status === 401) throw error;
         if (transientRequestFailure(error)) {
           for (const group of this.rotationRetries.keys()) this.deferRotation(group);
+          if (refreshingInvitations || data.offers.size > 0 || this.enrollmentRetryAt !== undefined
+              || data.groups.some(({ publication }) => publication?.body.invitation_id)) {
+            this.enrollmentRetryAt = performance.now() + 1_000;
+          }
         } else {
           this.rotationRetries.clear();
+          this.enrollmentRetryAt = undefined;
         }
         chatError = error instanceof Error ? error.message : "Could not sync group chat.";
       }
@@ -366,16 +422,18 @@ export class GroupChat {
           historyError = error instanceof Error ? error.message : "Could not sync personal history.";
         }
       }
-      const rotationRetryAt = Math.min(...this.rotationRetries.values());
+      const retryAt = Math.min(this.enrollmentRetryAt ?? Infinity, ...this.rotationRetries.values());
       return {
         groups: data.groups.map((group) => ({
           id: group.id, name: group.name, epoch: group.state?.epoch ?? null, members: nonempty(group.roster),
           canManage: this.canManage(group), policy: group.state?.policy,
+          ...(group.joinedEpoch !== undefined ? { joinedEpoch: group.joinedEpoch } : {}),
           history: [...group.history].sort((a, b) => (a.index ?? Infinity) - (b.index ?? Infinity)),
         })),
         invitations: this.invitations,
         ...(this.accounts ? { accounts: this.accounts } : {}),
-        ...(Number.isFinite(rotationRetryAt) ? { rotationRetryAt } : {}),
+        ...(Number.isFinite(retryAt) ? { retryAt } : {}),
+        ...(data.joinedGroupId ? { joinedGroupId: data.joinedGroupId } : {}),
         chatError,
         ...(personalHistory ? {
           personalHistory: { version: personalHistory.version, messages: personalHistory.messages, error: historyError },
@@ -472,7 +530,7 @@ export class GroupChat {
     const batch = await this.drain(group, save);
     if (group.publication || batch.active_epoch !== group.state.epoch
         || batch.accepted !== this.accepted(group, group.state.epoch)) {
-      throw new Error("Sync the current group epoch before changing membership.");
+      throw new GroupEpochPending(groupId, group.state.epoch);
     }
     return { group, state: restore(group.state) };
   }
@@ -516,7 +574,7 @@ export class GroupChat {
       && staged.body.membership.deliveries.some((delivery) => delivery.kind === "rotation");
     try {
       await request(groupPath(group.id) + "/epochs/" + staged.next.epoch, "PUT", staged.body,
-        rotation ? AbortSignal.timeout(rotationRequestTimeout) : undefined);
+        rotation || staged.body.invitation_id ? AbortSignal.timeout(rotationRequestTimeout) : undefined);
     } catch (error) {
       if (error instanceof BrowserAuthError
           && ["epoch-changed", "removal-required", "publication-upgrade", "rotation-turn"].includes(error.archiveRejection ?? "")) {
@@ -545,11 +603,34 @@ export class GroupChat {
         const [invitation, key] = offer;
         const inviter = key.inviter;
         const publisher = item.committer_user_id ?? item.founder_user_id;
-        if (inviter && (item.invitation_id !== invitation || item.group_id !== inviter.groupId || publisher !== inviter.deviceId)) {
-          throw new Error("Welcome does not match the accepted invitation.");
+        let signerKey: string | undefined;
+        let autoOpen = false;
+        if (inviter) {
+          if (item.invitation_id !== invitation || item.group_id !== inviter.groupId
+              || item.recipient_user_id !== this.deviceId) {
+            throw new Error("Welcome does not match the accepted invitation.");
+          }
+          const completed = await request<Invitation>(invites + "/" + invitation);
+          if (completed.invitation_id !== invitation || completed.group_id !== item.group_id
+              || completed.invitee_user_id !== this.deviceId || completed.joined_epoch !== item.epoch
+              || completed.status !== "completed" || completed.policy !== "equal-member") {
+            throw new Error("Welcome does not match the committed invitation.");
+          }
+          autoOpen = Boolean(completed.invitee_account_id);
+          if (autoOpen) {
+            if (completed.committer_user_id !== publisher || !completed.committer_signing_public_key_b64) {
+              throw new Error("Welcome signer does not match the committed invitation.");
+            }
+            signerKey = completed.committer_signing_public_key_b64;
+          }
+          if (publisher === inviter.deviceId) {
+            if (signerKey && signerKey !== inviter.signingPublicKey) throw new Error("Invitation signing key changed.");
+            signerKey = inviter.signingPublicKey;
+          }
+          if (!signerKey) throw new Error("Welcome does not match the inviting device.");
         }
-        const identity = inviter ? {
-          credential: new TextEncoder().encode(inviter.deviceId), signingPublicKey: unbase64(inviter.signingPublicKey),
+        const identity = signerKey ? {
+          credential: new TextEncoder().encode(publisher), signingPublicKey: unbase64(signerKey),
         } : await this.identity(publisher);
         const joined = await this.security.joinGroup(decodeWelcome(item.payload),
           new PrivateKeyPackage(key.public.package_id, key.init, key.leaf), identity, {
@@ -562,6 +643,8 @@ export class GroupChat {
         validateRoster(joined, item.leaf_user_ids, this.deviceId);
         const joinedGroup = newGroup(joined.groupId, joined.title, joined, item.leaf_user_ids, true);
         if (group) joinedGroup.history = group.history;
+        joinedGroup.joinedEpoch = joined.epoch;
+        if (autoOpen) data.joinedGroupId = joinedGroup.id;
         data.groups = data.groups.filter((entry) => entry !== group).concat(joinedGroup);
         data.offers.delete(invitation);
       } else {

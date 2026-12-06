@@ -6,7 +6,7 @@ import {
 } from "./chat/browserAuth";
 import type { BrowserSession } from "./chat/browserAuth";
 
-export function Account() {
+export function Account({ securityAvailable }: { securityAvailable: boolean }) {
   const [session, setSession] = useState<BrowserSession | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
@@ -29,10 +29,11 @@ export function Account() {
   }
 
   useEffect(() => {
+    if (!securityAvailable) return;
     void getSession().then(enter).catch((problem: unknown) => {
       if (!(problem instanceof BrowserAuthError && problem.status === 401)) handleError(problem);
     }).finally(() => setBusy(false));
-  }, []);
+  }, [securityAvailable]);
 
   async function perform(action: () => Promise<void>) {
     setBusy(true);
@@ -64,20 +65,27 @@ export function Account() {
     });
   }
 
-  return (
-    <section aria-label="Account">
-      {error && <p role="alert">{error}</p>}
-      {session ? (
-        <>
-          <h2>{session.username}</h2>
+  if (session) {
+    return (
+      <GroupChatPanel key={session.device_id} session={session} sessionEnded={clearSession} accountError={error}>
+        <section className="people-panel" aria-label="Account">
+          <h2>Account</h2>
           <p>Device ID <code>{session.device_id}</code></p>
           <div className="actions">
             <button disabled={busy} onClick={() => void perform(async () => setSession(await renewSession()))}>Renew session</button>
             <button disabled={busy} onClick={() => void leave()}>Sign out</button>
           </div>
-          <GroupChatPanel key={session.device_id} session={session} sessionEnded={clearSession} />
-        </>
-      ) : (
+        </section>
+      </GroupChatPanel>
+    );
+  }
+
+  return (
+    <main className="sign-in">
+      <h1>Group Chat</h1>
+      <p role="status">Browser encryption is {securityAvailable ? "ready" : "unavailable"}.</p>
+      {error && <p role="alert">{error}</p>}
+      {securityAvailable && (
         <form onSubmit={submit}>
           <label>Username <input name="username" autoComplete="username" required /></label>
           <label>Password <input name="password" type="password" autoComplete={mode === "signup" ? "new-password" : "current-password"} required minLength={8} maxLength={128} /></label>
@@ -89,6 +97,6 @@ export function Account() {
           </div>
         </form>
       )}
-    </section>
+    </main>
   );
 }

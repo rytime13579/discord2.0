@@ -24,3 +24,5 @@ class InvitationResponse(BaseModel):
     created_at: datetime
     expires_at: datetime
     joined_epoch: int | None = None
+    committer_user_id: str | None = None
+    committer_signing_public_key_b64: str | None = None

@@ -71,6 +71,9 @@ class BrowserLoginRequest(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     browser_name: Mapped[str | None] = mapped_column(Text)
     os_name: Mapped[str | None] = mapped_column(Text)
+    history_recipient_key: Mapped[bytes | None] = mapped_column(LargeBinary)
+    history_sender_key: Mapped[bytes | None] = mapped_column(LargeBinary)
+    history_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
 
 
 class BrowserLiveConnection(Base):

@@ -48,7 +48,8 @@ ROTATION = "0011_epoch_rotation_turns"
 PEOPLE = "0008_people_and_devices"
 MERGED = "0012_merge_people_and_rotation"
 GROUP_ACCESS = "0013_account_group_access"
-HEAD = "0014_browser_root_device"
+ROOT_DEVICE = "0014_browser_root_device"
+HEAD = "0015_approved_login_history"
 NEW_TABLES = {
     "registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
     "browser_accounts", "browser_devices", "browser_sessions", "browser_login_requests", "history_backups", "history_entries",
@@ -106,7 +107,9 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
-    assert revision is not None and revision.down_revision == GROUP_ACCESS
+    assert revision is not None and revision.down_revision == ROOT_DEVICE
+    root_device = scripts.get_revision(ROOT_DEVICE)
+    assert root_device is not None and root_device.down_revision == GROUP_ACCESS
     group_access = scripts.get_revision(GROUP_ACCESS)
     assert group_access is not None and group_access.down_revision == MERGED
     merged = scripts.get_revision(MERGED)
@@ -140,9 +143,9 @@ def test_revision_and_metadata() -> None:
 @pytest.mark.parametrize(
     "previous",
     [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY, PAIRING,
-     POLICY, INVITATIONS, PRESENCE, ROTATION, PEOPLE, (PEOPLE, ROTATION), MERGED, GROUP_ACCESS],
+     POLICY, INVITATIONS, PRESENCE, ROTATION, PEOPLE, (PEOPLE, ROTATION), MERGED, GROUP_ACCESS, ROOT_DEVICE],
     ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history", "pairing",
-         "policy", "invitations", "presence", "rotation", "people", "both-heads", "merged", "group-access"],
+         "policy", "invitations", "presence", "rotation", "people", "both-heads", "merged", "group-access", "root-device"],
 )
 def test_upgrade_paths(migration_engine: Engine, previous: str | tuple[str, ...] | None) -> None:
     with migration_engine.begin() as conn:

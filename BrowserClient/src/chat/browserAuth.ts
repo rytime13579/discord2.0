@@ -23,6 +23,12 @@ export interface LoginRequest {
   browser_name: string | null;
   os_name: string | null;
   created_at: string;
+  history_recipient_key: string | null;
+}
+
+export interface HistoryEnvelope {
+  public_key: string;
+  ciphertext: string;
 }
 
 export interface BrowserDevice {
@@ -98,10 +104,17 @@ export function cancelLogin(id: string): Promise<void> {
   return request("/api/browser/pending-login/" + encodeURIComponent(id), "DELETE");
 }
 
-export async function decideLogin(currentDeviceId: string, id: string, decision: "approve" | "deny", code?: string): Promise<void> {
-  const proof = await signAsDevice(currentDeviceId, "6200 browser login decision v1\0", id + decision + (code ?? ""));
-  return request("/api/browser/login-requests/" + encodeURIComponent(id) + "/decision", "PUT", {
-    decision, code, proof_b64: proof,
+export async function decideLogin(currentDeviceId: string, item: LoginRequest, decision: "approve" | "deny",
+  code?: string, history?: HistoryEnvelope | "no_backup",
+): Promise<void> {
+  let context = item.request_id + decision + (code ?? "");
+  if (history !== undefined && item.history_recipient_key) {
+    context += "history\0" + item.history_recipient_key;
+    if (history !== "no_backup") context += history.public_key + history.ciphertext;
+  }
+  const proof = await signAsDevice(currentDeviceId, "6200 browser login decision v1\0", context);
+  return request("/api/browser/login-requests/" + encodeURIComponent(item.request_id) + "/decision", "PUT", {
+    decision, code, history, proof_b64: proof,
   });
 }
 
@@ -158,6 +171,15 @@ interface StoredPackage {
 interface LocalDevice {
   seed: Uint8Array;
   offer?: StoredPackage;
+  historyPair?: CryptoKeyPair;
+  historyRequestId?: string;
+  rootHistory?: ProtectedHistory | "no_backup";
+  loginHistory?: { requestId: string; credential: ProtectedHistory | "no_backup"; acknowledged: boolean };
+}
+
+export interface ProtectedHistory {
+  key: CryptoKey;
+  ciphertext: string;
 }
 
 function openDeviceStore(): Promise<IDBDatabase> {
@@ -169,11 +191,11 @@ function openDeviceStore(): Promise<IDBDatabase> {
   });
 }
 
-async function updateLocalDevice(username: string, update: (current: LocalDevice) => LocalDevice): Promise<LocalDevice> {
+export async function updateLocalDevice(username: string, update: (current: LocalDevice) => LocalDevice): Promise<LocalDevice> {
   const db = await openDeviceStore();
   try {
     return await new Promise((resolve, reject) => {
-      const transaction = db.transaction("devices", "readwrite");
+      const transaction = db.transaction("devices", "readwrite", { durability: "strict" });
       const store = transaction.objectStore("devices");
       const read = store.get(username);
       let updated: LocalDevice;
@@ -206,17 +228,25 @@ function storedOffer(deviceId: string, { publicPackage, privatePackage }: Genera
 }
 
 export async function enrollBrowser(session: BrowserSession): Promise<BrowserSession> {
-  const { seed } = await updateLocalDevice(session.username, (current) => current);
+  let local = await updateLocalDevice(session.username, (current) => current);
+  if (!session.device_id && !local.historyPair) {
+    const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+    local = await updateLocalDevice(session.username, (current) => current.historyPair ? current : { ...current, historyPair: pair });
+  }
+  const { seed, historyPair } = local;
+  const recipient = !session.device_id && historyPair
+    ? base64(new Uint8Array(await crypto.subtle.exportKey("raw", historyPair.publicKey))) : undefined;
   const bound = await request<BrowserSession>("/api/browser/device", "POST", {
     signing_public_key_b64: base64(ed25519.getPublicKey(seed)),
-    proof_b64: signChallenge(seed, session, "6200 browser device v1\0"),
+    history_recipient_key: recipient,
+    proof_b64: signChallenge(seed, session, "6200 browser device v1\0", recipient),
   });
   if (!bound.pending_login) await publishDevicePackage(bound);
   return bound;
 }
 
 export async function exchangeLogin(session: BrowserSession, pending: PendingLogin): Promise<BrowserSession> {
-  const { seed } = await updateLocalDevice(session.username, (current) => current);
+  const { seed } = await updateLocalDevice(session.username, (current) => ({ ...current, historyRequestId: pending.request_id }));
   const bound = await request<BrowserSession>("/api/browser/pending-login/exchange", "POST", {
     signing_public_key_b64: base64(ed25519.getPublicKey(seed)),
     proof_b64: signChallenge(seed, session, "6200 browser login exchange v1\0", pending.request_id),

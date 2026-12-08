@@ -30,9 +30,28 @@ export function Account({ securityAvailable }: { securityAvailable: boolean }) {
 
   useEffect(() => {
     if (!securityAvailable) return;
-    void getSession().then(enter).catch((problem: unknown) => {
-      if (!(problem instanceof BrowserAuthError && problem.status === 401)) handleError(problem);
-    }).finally(() => setBusy(false));
+    let active = true;
+    let timer: number | undefined;
+    async function resume() {
+      try {
+        const current = await getSession();
+        const bound = current.pending_login ? current : await enrollBrowser(current);
+        if (active) setSession(bound);
+      } catch (problem) {
+        if (!active) return;
+        if (problem instanceof TypeError || (problem instanceof BrowserAuthError && problem.status >= 500)) {
+          timer = window.setTimeout(() => void resume(), 2_000);
+          return;
+        }
+        if (!(problem instanceof BrowserAuthError && problem.status === 401)) handleError(problem);
+      }
+      if (active) setBusy(false);
+    }
+    void resume();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [securityAvailable]);
 
   async function perform(action: () => Promise<void>) {

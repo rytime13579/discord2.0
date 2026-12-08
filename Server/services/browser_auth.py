@@ -6,6 +6,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ec import SECP256R1, EllipticCurvePublicKey
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import HTTPException, Request
 from sqlalchemy import delete, select
@@ -13,11 +14,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..core.config import get_settings
-from ..models import BrowserAccount, BrowserDevice, BrowserLoginRequest, BrowserSession, User
+from ..models import BrowserAccount, BrowserDevice, BrowserLoginRequest, BrowserSession, HistoryBackup, User
 from ..models.api_credential import digest_api_token
 from ..schemas.browser_identity import (
-    BrowserSessionView, Credentials, DeviceProof, GroupApprovalProof, LoginDecision, LoginRequestView, PendingLoginView,
+    ApprovedLoginHistory, BrowserSessionView, Credentials, DeviceEnrollmentProof, DeviceProof, GroupApprovalProof,
+    LoginDecision, LoginRequestView, PendingLoginView,
 )
+from ..schemas.history_pairing import PairingEnvelope
 from ..schemas.public_key_package import encode_binary
 from .delivery_retention import lock_revocation, release_revoked_device
 from .device_names import device_names, record_device_names
@@ -123,6 +126,13 @@ def _verify(key: bytes, signature: bytes, message: bytes, error: str) -> None:
         raise HTTPException(403, error) from None
 
 
+def _validate_history_key(key: bytes) -> None:
+    try:
+        _ = EllipticCurvePublicKey.from_encoded_point(SECP256R1(), key)
+    except ValueError:
+        raise HTTPException(422, "Invalid history pairing key") from None
+
+
 def _root(db: Session, account_id: UUID) -> BrowserDevice | None:
     # Retain the designation after revocation so another device cannot bootstrap a replacement.
     return db.scalar(select(BrowserDevice).where(BrowserDevice.account_id == account_id, BrowserDevice.is_root))
@@ -186,13 +196,18 @@ def _create_device(db: Session, account: BrowserAccount, key: bytes, *, root: bo
     return device
 
 
-def enroll(db: Session, session: BrowserSession, token: str, proof: DeviceProof,
+def enroll(db: Session, session: BrowserSession, token: str, proof: DeviceEnrollmentProof,
            user_agent: str) -> tuple[BrowserSessionView, str | None]:
     key = proof.signing_public_key_b64
-    _verify(key, proof.proof_b64, _DEVICE_LABEL + _challenge(session), "Invalid device proof")
+    recipient = proof.history_recipient_key
+    binding = b""
+    if recipient is not None:
+        _validate_history_key(recipient)
+        binding = encode_binary(recipient).encode("ascii")
+    _verify(key, proof.proof_b64, _DEVICE_LABEL + _challenge(session) + binding, "Invalid device proof")
 
     account = db.get_one(BrowserAccount, session.account_id, with_for_update=True)
-    if _login(db, session) is not None:
+    if session.device_id is None and _login(db, session) is not None:
         raise HTTPException(409, "This session already has a browser sign-in request")
     device = db.scalar(select(BrowserDevice).where(BrowserDevice.signing_public_key == key).with_for_update())
     if device is not None and (device.account_id != session.account_id or device.revoked_at is not None):
@@ -217,6 +232,7 @@ def enroll(db: Session, session: BrowserSession, token: str, proof: DeviceProof,
                 code_digest=_code_digest(request_id, _code(token, request_id)), state="pending", attempts=0,
                 created_at=created_at, expires_at=min(created_at + timedelta(seconds=_LOGIN_SECONDS), _utc(session.expires_at)),
                 browser_name=browser_name, os_name=os_name,
+                history_recipient_key=recipient,
             )
             db.add(login)
             notify_devices(db, root.device_id)
@@ -254,7 +270,8 @@ def list_login_requests(db: Session, session: BrowserSession) -> list[LoginReque
         BrowserLoginRequest.state == "pending",
     ).order_by(BrowserLoginRequest.created_at, BrowserLoginRequest.request_id))
     return [LoginRequestView(request_id=row.request_id, browser_name=row.browser_name, os_name=row.os_name,
-                             created_at=_utc(row.created_at)) for row in requests]
+                             created_at=_utc(row.created_at), history_recipient_key=row.history_recipient_key)
+            for row in requests]
 
 
 def decide_login(db: Session, session: BrowserSession, request_id: UUID, decision: LoginDecision) -> int:
@@ -266,13 +283,19 @@ def decide_login(db: Session, session: BrowserSession, request_id: UUID, decisio
         raise HTTPException(403, "Only the current root device can decide sign-in requests")
     message = (_LOGIN_DECISION_LABEL + _challenge(session) + str(request_id).encode("ascii")
                + decision.decision.encode("ascii") + (decision.code or "").encode("ascii"))
-    _verify(root.signing_public_key, decision.proof_b64, message, "Invalid sign-in decision proof")
     login = db.scalar(select(BrowserLoginRequest).join(BrowserSession).where(
         BrowserLoginRequest.request_id == request_id, BrowserSession.account_id == session.account_id,
         BrowserSession.device_id.is_(None), BrowserSession.expires_at > now(),
     ).with_for_update(of=BrowserLoginRequest))
     if login is None:
         raise HTTPException(404, "Browser sign-in request unavailable")
+    history = decision.history
+    recipient = login.history_recipient_key
+    if history is not None and recipient is not None:
+        message += b"history\x00" + encode_binary(recipient).encode("ascii")
+        if isinstance(history, PairingEnvelope):
+            message += encode_binary(history.public_key).encode("ascii") + encode_binary(history.ciphertext).encode("ascii")
+    _verify(root.signing_public_key, decision.proof_b64, message, "Invalid sign-in decision proof")
     if _utc(login.expires_at) <= now():
         raise HTTPException(410, "Browser sign-in request expired")
     if login.state != "pending":
@@ -284,6 +307,16 @@ def decide_login(db: Session, session: BrowserSession, request_id: UUID, decisio
         login.state = "denied"
         notify_devices(db, root.device_id)
         return 429
+    if decision.decision == "approve" and recipient is not None:
+        backup_exists = db.get(HistoryBackup, session.account_id) is not None
+        if history is None or isinstance(history, PairingEnvelope) != backup_exists:
+            raise HTTPException(409, "History backup changed or automatic history transfer needs setup")
+        if isinstance(history, PairingEnvelope):
+            _validate_history_key(history.public_key)
+            login.history_sender_key = history.public_key
+            login.history_ciphertext = history.ciphertext
+    elif history is not None:
+        raise HTTPException(422, "This sign-in request has no history pairing key")
     login.state = "approved" if decision.decision == "approve" else "denied"
     notify_devices(db, root.device_id)
     return 204
@@ -306,14 +339,43 @@ def exchange_login(db: Session, session: BrowserSession, proof: DeviceProof) -> 
         raise HTTPException(409, "Device identity already exists. Start a new sign-in.")
     device = _create_device(db, account, login.signing_public_key, root=False)
     device.browser_name, device.os_name = login.browser_name, login.os_name
-    db.delete(login)
-    db.flush()
-    db.delete(session)
     full = BrowserSession(session_id=uuid4(), account_id=account.account_id, device_id=device.device_id)
     replacement = _rotate(full)
     db.add(full)
+    if login.history_recipient_key is None:
+        db.delete(login)
+    else:
+        db.flush()
+        login.session_id = full.session_id
+    db.flush()
+    db.delete(session)
     notify(db, (account_topic(account.account_id),))
     return view(full, account.username), replacement
+
+
+def login_history(db: Session, session: BrowserSession) -> ApprovedLoginHistory | None:
+    login = _login(db, session)
+    if login is None:
+        return None
+    device = db.get(BrowserDevice, session.device_id) if session.device_id is not None else None
+    if (login.state != "approved" or login.history_recipient_key is None or not is_approved(device)
+            or device is None or device.signing_public_key != login.signing_public_key
+            or not is_approved(_root(db, session.account_id))):
+        raise HTTPException(403, "Approved history transfer unavailable")
+    if _utc(login.expires_at) <= now():
+        raise HTTPException(410, "Approved history transfer expired")
+    envelope = None
+    if login.history_sender_key is not None and login.history_ciphertext is not None:
+        envelope = PairingEnvelope(public_key=login.history_sender_key, ciphertext=login.history_ciphertext)
+    return ApprovedLoginHistory(request_id=login.request_id, recipient_key=login.history_recipient_key, envelope=envelope)
+
+
+def acknowledge_login_history(db: Session, session: BrowserSession, request_id: UUID) -> None:
+    transfer = login_history(db, session)
+    if transfer is None or transfer.request_id != request_id:
+        raise HTTPException(404, "Approved history transfer unavailable")
+    login = db.get_one(BrowserLoginRequest, request_id)
+    db.delete(login)
 
 
 def cancel_login(db: Session, session: BrowserSession, token: str, request_id: UUID) -> None:

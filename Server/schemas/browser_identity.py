@@ -4,6 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, StringConstraints, field_validator, model_validator
 
+from .history_pairing import PairingEnvelope, PublicKey
 from .public_key_package import Binary
 from .registration_challenge_request import PublicSigningKey, decode_canonical_base64
 
@@ -46,14 +47,21 @@ class DeviceProof(BaseModel):
     proof_b64: DeviceSignature
 
 
+class DeviceEnrollmentProof(DeviceProof):
+    history_recipient_key: PublicKey | None = None
+
+
 class LoginDecision(GroupApprovalProof):
     decision: Literal["approve", "deny"]
     code: Annotated[str, Field(pattern=r"^[0-9]{6}$")] | None = None
+    history: PairingEnvelope | Literal["no_backup"] | None = None
 
     @model_validator(mode="after")
     def validate_code(self) -> Self:
         if (self.decision == "approve") != (self.code is not None):
             raise ValueError("A code is required for approval only")
+        if self.decision == "deny" and self.history is not None:
+            raise ValueError("History can only be authorized on approval")
         return self
 
 
@@ -62,6 +70,13 @@ class LoginRequestView(BaseModel):
     browser_name: str | None
     os_name: str | None
     created_at: datetime
+    history_recipient_key: PublicKey | None = None
+
+
+class ApprovedLoginHistory(BaseModel):
+    request_id: UUID
+    recipient_key: PublicKey
+    envelope: PairingEnvelope | None
 
 
 class PendingLoginView(BaseModel):

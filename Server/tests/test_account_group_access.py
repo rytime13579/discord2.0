@@ -8,13 +8,13 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from SecurityPY import TrustedIdentity
 from SecurityPY.membership_wire import decode_commit, encode_commit
 from Server.main import app
-from Server.models import DeviceJoinRequest, GroupAccountMember, GroupEpoch, GroupInvitation
+from Server.models import DeviceJoinRequest, GroupAccountMember, GroupEpoch, GroupInvitation, MembershipDelivery
 from Server.schemas.group_access import DeviceJoinView, DeviceJoinWork
 from Server.schemas.group_roster import GroupRoster, GroupRosterAccount, GroupSenderIdentity
 from Server.schemas.invitation_response import InvitationResponse
@@ -60,6 +60,7 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
         TestClient(app, base_url=ORIGIN) as second,
         TestClient(app, base_url=ORIGIN) as third,
         TestClient(app, base_url=ORIGIN) as fourth,
+        TestClient(app, base_url=ORIGIN) as outsider_root,
     ):
         founder, owner_account = browser(owner, "signup", ACCOUNT)
         peer, peer_account = browser(member, "signup", member_account)
@@ -105,6 +106,7 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
         original = [founder.user_id, peer.user_id]
         initial = publication(first.commit, original[:1], original, invitation=invitation.invitation_id, welcome=first.welcome)
         assert owner.put(GROUP + "/epochs/1", headers=HEADERS, json=initial).status_code == 200
+        _ = browser(outsider_root, "signup", ACCOUNT | {"username": "outside-root"})
         assert second.get("/api/groups").json() == [
             {"group_id": "access", "group_name": "Account group", "participation": "join_required"},
         ]
@@ -162,6 +164,8 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
             add_second.commit, original, second_roster, welcome=replace(add_second.welcome, package_id=third_join.package_id),
         ) | {"device_join_request_id": str(second_join.request_id)}).status_code == 422
         assert second.put(GROUP + "/epochs/2", headers=HEADERS, json=second_body).status_code == 403
+        assert outsider_root.get(JOINS).status_code == 403
+        assert outsider_root.put(GROUP + "/epochs/2", headers=HEADERS, json=second_body).status_code == 403
         assert owner.delete(f"{GROUP}/accounts/{peer_account}", headers=HEADERS).status_code == 409
         peer_state = recipient.join_group(first.welcome, package.private_package,
                                           TrustedIdentity(founder.user_id.encode(), committer.signing_public_key))
@@ -248,12 +252,18 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
             welcome=after_removal.welcome,
         ) | {"device_join_request_id": str(fourth_join.request_id)}).status_code == 409
         assert fourth.get(INBOX).json() == []
+        assert second.get(INBOX).json() == []
         with Session(engine) as db:
             assert db.get(GroupAccountMember, ("access", peer_account)) is None
             assert db.get_one(DeviceJoinRequest, third_join.request_id).status == "cancelled"
             assert db.get_one(DeviceJoinRequest, fourth_join.request_id).status == "cancelled"
             assert db.get_one(GroupInvitation, old_invite).status == "expired"
             assert db.get(GroupEpoch, ("access", 4)) is None
+            retired = list(db.scalars(select(MembershipDelivery).where(
+                MembershipDelivery.group_id == "access", MembershipDelivery.recipient_user_id == extra.user_id,
+            )))
+            assert {item.kind for item in retired} == {"welcome", "removed"}
+            assert all(item.acknowledged and item.payload == b"" and item.payload_digest for item in retired)
 
 
 def test_legacy_group_approval_requires_an_active_approved_device(engine: Engine) -> None:

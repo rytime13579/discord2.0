@@ -12,8 +12,8 @@ from ..core.config import get_settings
 from ..core.dependencies import browser_cookie
 from ..models import BrowserAccount, BrowserDevice
 from ..schemas.browser_identity import (
-    BrowserAccountView, BrowserDeviceView, BrowserSessionView, Credentials, DeviceLabelUpdate, DeviceProof,
-    GroupApprovalProof, LoginDecision, LoginRequestView,
+    ApprovedLoginHistory, BrowserAccountView, BrowserDeviceView, BrowserSessionView, Credentials,
+    DeviceEnrollmentProof, DeviceLabelUpdate, DeviceProof, GroupApprovalProof, LoginDecision, LoginRequestView,
 )
 from ..services import browser_auth
 from ..services.delivery_retention import lock_revocation
@@ -92,7 +92,8 @@ def session_view(db: Database, token: Cookie) -> BrowserSessionView:
 
 
 @router.post("/device")
-def bind_device(proof: DeviceProof, db: Database, token: Cookie, request: Request, response: Response) -> BrowserSessionView:
+def bind_device(proof: DeviceEnrollmentProof, db: Database, token: Cookie, request: Request,
+                response: Response) -> BrowserSessionView:
     with db.begin():
         lock_revocation(db)
         session = browser_auth.require_session(db, token, lock=True, allow_unbound=True)
@@ -140,6 +141,23 @@ def exchange_login(proof: DeviceProof, db: Database, token: Cookie, response: Re
         result, replacement = browser_auth.exchange_login(db, session, proof)
     _set_cookie(response, replacement)
     return result
+
+
+@router.get("/login-history", responses={401: {}, 403: {}, 410: {}})
+def login_history(db: Database, token: Cookie) -> ApprovedLoginHistory | None:
+    with db.begin():
+        lock_revocation(db)
+        session = browser_auth.require_session(db, token)
+        return browser_auth.login_history(db, session)
+
+
+@router.put("/login-history/{request_id}/ack", status_code=204, responses={401: {}, 403: {}, 404: {}, 410: {}})
+def acknowledge_login_history(request_id: UUID, db: Database, token: Cookie) -> Response:
+    with db.begin():
+        lock_revocation(db)
+        session = browser_auth.require_session(db, token, lock=True)
+        browser_auth.acknowledge_login_history(db, session, request_id)
+    return Response(status_code=204)
 
 
 @router.delete("/pending-login/{request_id}", status_code=204)
